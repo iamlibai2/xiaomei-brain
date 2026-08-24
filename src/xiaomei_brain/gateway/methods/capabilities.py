@@ -48,6 +48,7 @@ class CapabilityMethods:
             "capability.package.inspect": self.handle_package_inspect,
             "capability.package.list": self.handle_package_list,
             "capability.package.install": self.handle_package_install,
+            "capability.package.prepare": self.handle_package_prepare,
             "capability.package.activate": self.handle_package_activate,
             "capability.package.deactivate": self.handle_package_deactivate,
             "capability.package.uninstall": self.handle_package_uninstall,
@@ -191,6 +192,12 @@ class CapabilityMethods:
                 data,
                 file_name=parsed.file_name,
                 expected_sha256=parsed.sha256,
+                prepare_runtime=False,
+            )
+            package = result["package"]
+            result["runtime"] = service.start_prepare_runtimes(
+                str(package["id"]),
+                str(package["version"]),
             )
             return build_response(req_id, result={**result, "restart_required": False})
         except CapabilityPackageError as exc:
@@ -207,6 +214,20 @@ class CapabilityMethods:
         try:
             package = service.activate(parsed.package_id, parsed.version, parsed.sha256)
             return build_response(req_id, result={"package": package, "restart_required": True})
+        except CapabilityPackageError as exc:
+            return build_error(req_id, ErrorCode.INVALID_PARAMS, str(exc))
+
+    def handle_package_prepare(self, _conn_id: str, req_id: str, params: dict) -> dict:
+        try:
+            parsed = CapabilityPackageActivateParams.model_validate(params)
+        except Exception as exc:
+            return build_error(req_id, ErrorCode.INVALID_PARAMS, format_error(exc))
+        service, error = self._package_service(req_id)
+        if error:
+            return error
+        try:
+            runtime = service.start_prepare_runtimes(parsed.package_id, parsed.version)
+            return build_response(req_id, result={"runtime": runtime})
         except CapabilityPackageError as exc:
             return build_error(req_id, ErrorCode.INVALID_PARAMS, str(exc))
 

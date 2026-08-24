@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -63,6 +63,33 @@ class PackageRequirements(BaseModel):
     executables: list[str] = Field(default_factory=list, max_length=100)
 
 
+class PackageRuntime(BaseModel):
+    """A versioned host runtime prepared when the capability package is installed."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1, max_length=80)
+    kind: Literal["node"]
+    version: str = Field(..., min_length=1, max_length=64)
+    source: str = Field(..., min_length=1, max_length=240)
+    probe: str = Field(..., min_length=1, max_length=240)
+
+    @field_validator("id")
+    @classmethod
+    def validate_id(cls, value: str) -> str:
+        if not CAPABILITY_ID_PATTERN.fullmatch(value):
+            raise ValueError("运行组件 ID 必须使用稳定的小写字母、数字、短横线或下划线")
+        return value
+
+    @field_validator("source", "probe")
+    @classmethod
+    def validate_relative_path(cls, value: str) -> str:
+        normalized = value.replace("\\", "/").strip("/")
+        if not normalized or normalized.startswith("../") or "/../" in f"/{normalized}/" or ":" in normalized:
+            raise ValueError("运行组件路径必须是能力包内的安全相对路径")
+        return normalized
+
+
 class CapabilityPackageManifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -71,6 +98,7 @@ class CapabilityPackageManifest(BaseModel):
     capabilities: list[PackagedCapability] = Field(..., min_length=1, max_length=50)
     permissions: dict[str, list[str]] = Field(default_factory=dict)
     requirements: PackageRequirements = Field(default_factory=PackageRequirements)
+    runtimes: list[PackageRuntime] = Field(default_factory=list, max_length=20)
     contents: dict[str, list[str]] = Field(default_factory=dict)
 
     @field_validator("permissions")
@@ -105,5 +133,6 @@ class CapabilityPackageManifest(BaseModel):
                 for item in items
             ],
             "requirements": self.requirements.model_dump(),
+            "runtimes": [item.model_dump() for item in self.runtimes],
             "contents": {key: list(items) for key, items in self.contents.items()},
         }

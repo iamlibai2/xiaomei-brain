@@ -480,6 +480,13 @@ export interface CapabilityPackageInspection {
       node_packages: string[];
       executables: string[];
     };
+    runtimes?: Array<{
+      id: string;
+      kind: string;
+      version: string;
+      source: string;
+      probe: string;
+    }>;
     contents: Record<string, string[]>;
   };
 }
@@ -499,6 +506,24 @@ export interface InstalledCapabilityPackage {
   capabilities: Array<{ id: string; name: string; summary: string }>;
   permissions: Array<{ category: string; value: string }>;
   requirements: Record<string, unknown>;
+  runtime: CapabilityPackageRuntimeStatus;
+}
+
+export interface CapabilityPackageRuntimeStatus {
+  state: "not_prepared" | "preparing" | "ready" | "needs_setup";
+  phase: string;
+  progress: number;
+  error: string;
+  items: Array<{
+    id: string;
+    kind: string;
+    version: string;
+    state: string;
+    phase: string;
+    progress: number;
+    error: string;
+    path: string;
+  }>;
 }
 
 export type ChatInvocationKind = "capability" | "skill" | "execution";
@@ -868,6 +893,11 @@ export interface GatewayBridge {
   }): Promise<JsonRpcResponse>;
   listCapabilityPackages(args: { agentId: string }): Promise<JsonRpcResponse>;
   installCapabilityPackage(args: { agentId: string; sha256: string }): Promise<JsonRpcResponse>;
+  prepareCapabilityPackage(args: {
+    agentId: string;
+    packageId: string;
+    version: string;
+  }): Promise<JsonRpcResponse>;
   setCapabilityPackageActive(args: {
     agentId: string;
     packageId: string;

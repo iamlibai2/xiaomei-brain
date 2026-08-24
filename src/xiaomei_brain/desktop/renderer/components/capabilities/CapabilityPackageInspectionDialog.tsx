@@ -1,11 +1,12 @@
 import { useTranslation } from "react-i18next";
-import type { CapabilityPackageInspection } from "../../types";
+import type { CapabilityPackageInspection, CapabilityPackageRuntimeStatus } from "../../types";
 import { Button, Icon } from "../ui";
 
 export function CapabilityPackageInspectionDialog({
   inspection,
   installing,
   actionError,
+  runtimeProgress,
   updating,
   onInstall,
   onClose,
@@ -13,6 +14,7 @@ export function CapabilityPackageInspectionDialog({
   inspection: CapabilityPackageInspection;
   installing: boolean;
   actionError: string;
+  runtimeProgress?: CapabilityPackageRuntimeStatus | null;
   updating: boolean;
   onInstall: () => void;
   onClose: () => void;
@@ -26,7 +28,7 @@ export function CapabilityPackageInspectionDialog({
     ...(requirements?.node_packages || []).map((item) => `Node: ${item}`),
     ...(requirements?.executables || []).map((item) => `${t("capabilityUi.program")}: ${item}`),
   ];
-  const installable = inspection.valid && externalRequirements.length === 0;
+  const installable = inspection.valid;
 
   return (
     <div className="model-editor-backdrop" onMouseDown={() => !installing && onClose()}>
@@ -133,6 +135,15 @@ export function CapabilityPackageInspectionDialog({
               <span>{actionError}</span>
             </section>
           )}
+          {installing && runtimeProgress && (
+            <section className="capability-runtime-progress">
+              <div>
+                <strong>{runtimePhaseLabel(runtimeProgress.phase, t)}</strong>
+                <span>{runtimeProgress.progress}%</span>
+              </div>
+              <progress max={100} value={runtimeProgress.progress} />
+            </section>
+          )}
           <div className="capability-package-hash">SHA-256 · {inspection.sha256}</div>
         </div>
 
@@ -152,6 +163,18 @@ export function CapabilityPackageInspectionDialog({
       </section>
     </div>
   );
+}
+
+function runtimePhaseLabel(phase: string, t: (key: string) => string): string {
+  const key = {
+    queued: "capabilityUi.runtimePreparing",
+    copying: "capabilityUi.runtimeCopying",
+    installing: "capabilityUi.runtimeInstalling",
+    verifying: "capabilityUi.runtimeVerifying",
+    ready: "capabilityUi.runtimeReady",
+    failed: "capabilityUi.runtimeNeedsSetup",
+  }[phase];
+  return key ? t(key) : t("capabilityUi.runtimePreparing");
 }
 
 function permissionLabel(category: string, t: (key: string) => string): string {

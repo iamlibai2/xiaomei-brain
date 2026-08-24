@@ -66,14 +66,15 @@ class CapabilityPackageInspector:
                 if manifest is None:
                     return result
                 self._validate_declared_contents(manifest, file_names, errors)
+                self._validate_runtime_sources(manifest, file_names, errors)
                 self._validate_checksums(archive, entries, errors)
                 if errors:
                     result["manifest"] = manifest.public_dict()
                     return result
 
                 requirements = manifest.requirements
-                if requirements.python_packages or requirements.node_packages or requirements.executables:
-                    warnings.append("此能力包声明了外部依赖；当前安装器不会自动安装依赖")
+                if requirements.executables:
+                    warnings.append("此能力包需要本机已有程序；安装时会检查，但不会安装系统级程序")
                 result.update({
                     "valid": True,
                     "manifest": manifest.public_dict(),
@@ -162,6 +163,21 @@ class CapabilityPackageInspector:
                     errors.append(f"内容分类 {category} 声明了不安全路径: {path}")
                 elif safe not in archive_names:
                     errors.append(f"内容分类 {category} 引用了不存在的文件: {path}")
+
+    def _validate_runtime_sources(
+        self,
+        manifest: CapabilityPackageManifest,
+        archive_names: set[str],
+        errors: list[str],
+    ) -> None:
+        seen: set[str] = set()
+        for runtime in manifest.runtimes:
+            if runtime.id in seen:
+                errors.append(f"运行组件 ID 重复: {runtime.id}")
+            seen.add(runtime.id)
+            prefix = f"{runtime.source.rstrip('/')}/"
+            if not any(path.startswith(prefix) for path in archive_names):
+                errors.append(f"运行组件 {runtime.id} 引用了不存在的目录: {runtime.source}")
 
     @staticmethod
     def _validate_checksums(

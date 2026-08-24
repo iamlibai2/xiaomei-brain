@@ -1,8 +1,8 @@
 ---
 name: video-production
 description: 以项目方式策划、制作、验收和交付多阶段视频，适用于企业介绍、产品宣传、科普、汇报和图文短视频
-version: 1.0.13
-tags: [video, project, storyboard, ffmpeg, production]
+version: 1.1.2
+tags: [video, project, storyboard, ffmpeg, remotion, production]
 requires_tools:
   - accept_assignment
   - create_project
@@ -21,6 +21,7 @@ requires_tools:
   - inspect_video_media
   - create_video_contact_sheet
   - compose_video_timeline
+  - render_video
 ---
 
 # 视频制作
@@ -164,6 +165,59 @@ Project 和 Process 建立后，实际制作必须调用 `accept_assignment` 转
   `clip_durations` 交给 `compose_video_timeline`；不要反复提交无效参数。
 - `query_video_minimax` 成功后直接使用其 `media_path`，不要把项目资产 ID 当成附件 ID，
   也不要再次调用 `stage_video_asset`。
+
+## 可编程编排与 Remotion 渲染
+
+需要文字动画、数据动画、品牌化图文排版、图片运镜，或希望后续通过修改结构化规格反复重渲染时，使用 `render_video`。
+不要让用户编写 React，也不要把 npm、Chromium 和 Remotion 项目结构暴露给用户。先把已确认的创作方案整理为 VideoSpec，再由工具完成确定性渲染。
+安装能力包时会准备版本化 Remotion 运行组件；该运行组件由本机全部 Agent 共享，项目素材、规格和输出仍保存在当前 Agent 的项目工作区内。如果安装中断，请在能力设置中继续安装，不要在任务执行时调用 npm。
+
+VideoSpec 第一版结构：
+
+```json
+{
+  "background_color": "#0b1512",
+  "text_color": "#f5fbf8",
+  "accent_color": "#39d39f",
+  "music_path": "audio/background.mp3",
+  "music_volume": 0.18,
+  "scenes": [
+    {
+      "id": "scene-001",
+      "type": "title",
+      "duration": 3,
+      "eyebrow": "品牌名",
+      "title": "一句清晰的核心主张",
+      "text": "用于补充说明的短句",
+      "align": "left"
+    },
+    {
+      "id": "scene-002",
+      "type": "image",
+      "duration": 4,
+      "asset_path": "visual/product.png",
+      "title": "产品价值",
+      "caption": "画面字幕",
+      "fit": "cover"
+    },
+    {
+      "id": "scene-003",
+      "type": "metrics",
+      "duration": 4,
+      "title": "真实数据",
+      "metrics": [
+        {"label": "效率提升", "value": 42, "suffix": "%"}
+      ]
+    }
+  ]
+}
+```
+
+- 场景类型支持 `title`、`text`、`image`、`video`、`metrics`、`quote`。
+- `asset_path`、`music_path`、`narration_path` 必须使用当前视频项目工作区内已经登记或生成的相对路径。
+- 图片生成、视频生成、TTS 和音乐服务只负责产生素材；`render_video` 负责把这些素材编排成统一成片。
+- 修改成片时优先修改已有 `script/video-spec.json` 的结构和素材引用，再重新调用 `render_video`，不要重新生成无关素材。
+- `render_video` 和 `compose_video_timeline` 可以并存：前者负责可编程画面与动画，后者适合已有完整镜头的直接剪接、字幕烧录和简单音轨混合。
 
 ## 合成
 

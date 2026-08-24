@@ -1981,6 +1981,11 @@ export function registerIpcHandlers(
         sha256,
       });
       if (installed.error) return installed;
+      const installedRuntime = installed.result?.runtime as Record<string, unknown> | undefined;
+      if (installedRuntime?.state !== "ready") {
+        inspectedCapabilityPackages.delete(args.agentId);
+        return installed;
+      }
       const rawPackage = installed.result?.package;
       if (!rawPackage || typeof rawPackage !== "object" || Array.isArray(rawPackage)) {
         return { error: { code: -32603, message: "Agent 返回了无效的安装结果" } };
@@ -2011,6 +2016,19 @@ export function registerIpcHandlers(
         },
       };
     }
+  });
+
+  ipcMain.handle("gateway:prepareCapabilityPackage", async (_event, args: {
+    agentId: string;
+    packageId: string;
+    version: string;
+  }) => {
+    const client = getClient(args.agentId);
+    if (!client) return { error: { code: -32099, message: `Agent ${args.agentId} not connected` } };
+    return client.rpc("capability.package.prepare", {
+      package_id: args.packageId,
+      version: args.version,
+    });
   });
 
   ipcMain.handle("gateway:setCapabilityPackageActive", async (_event, args: {

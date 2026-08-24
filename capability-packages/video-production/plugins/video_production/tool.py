@@ -70,7 +70,12 @@ def _write_json(path: Path, value: Any) -> None:
     os.replace(temporary, path)
 
 
-def _run(args: list[str], *, timeout: int = 600) -> subprocess.CompletedProcess[str]:
+def _run(
+    args: list[str],
+    *,
+    timeout: int = 600,
+    cwd: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             args,
@@ -81,6 +86,7 @@ def _run(args: list[str], *, timeout: int = 600) -> subprocess.CompletedProcess[
             errors="replace",
             timeout=timeout,
             shell=False,
+            cwd=str(cwd) if cwd is not None else None,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(f"未找到 {Path(args[0]).name}，请先配置本机媒体运行环境") from exc
@@ -650,6 +656,313 @@ def compose_video_timeline(
     }, ensure_ascii=False)
 
 
+REMOTION_VERSION = "4.0.514"
+REMOTION_SCENE_TYPES = frozenset({"title", "text", "image", "video", "metrics", "quote"})
+REMOTION_RUNTIME_PACKAGE_ID = "xiaomei.video-production"
+
+
+def _remotion_runtime_root(*, base_dir: Path | None = None) -> Path:
+    """Return the immutable host runtime shared by every local Agent."""
+    host_root = (
+        Path(base_dir).expanduser().resolve()
+        if base_dir is not None
+        else (Path.home() / ".xiaomei-brain").resolve()
+    )
+    return (
+        host_root
+        / "runtime"
+        / "capabilities"
+        / REMOTION_RUNTIME_PACKAGE_ID
+        / f"remotion-{REMOTION_VERSION}"
+    )
+
+
+def _installed_remotion_version(runtime: Path) -> str:
+    package = runtime / "node_modules" / "remotion" / "package.json"
+    if not package.is_file():
+        return ""
+    try:
+        return str(json.loads(package.read_text(encoding="utf-8")).get("version") or "")
+    except (OSError, json.JSONDecodeError):
+        return ""
+
+
+def _require_remotion_runtime() -> Path:
+    """Use the shared runtime prepared by the capability package installer."""
+    runtime = _remotion_runtime_root()
+    if _installed_remotion_version(runtime) != REMOTION_VERSION:
+        raise RuntimeError("Remotion 运行组件尚未准备完成，请在能力设置中继续安装“视频制作”能力")
+    if not (runtime / "render.mjs").is_file():
+        raise RuntimeError("Remotion 运行组件文件不完整，请在能力设置中继续安装“视频制作”能力")
+    return runtime
+
+
+def _find_browser_executable() -> str:
+    configured = str(os.environ.get("XIAOMEI_CHROME_EXECUTABLE") or "").strip()
+    candidates = [
+        configured,
+        shutil.which("chrome-headless-shell") or "",
+        shutil.which("chromium") or "",
+        shutil.which("chromium-browser") or "",
+        shutil.which("google-chrome") or "",
+        shutil.which("chrome") or "",
+    ]
+    if os.name == "nt":
+        for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = str(os.environ.get(variable) or "").strip()
+            if base:
+                candidates.append(str(Path(base) / "Google/Chrome/Application/chrome.exe"))
+    for candidate in candidates:
+        if candidate and Path(candidate).expanduser().is_file():
+            return str(Path(candidate).expanduser().resolve())
+    return ""
+
+
+def _safe_remotion_media(
+    work_root: Path,
+    public_root: Path,
+    value: str,
+) -> str:
+    source = _within(work_root, value, must_exist=True)
+    relative = source.relative_to(work_root)
+    target = public_root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target.unlink()
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+    return relative.as_posix()
+
+
+def _normalize_video_spec(
+    raw: Any,
+    *,
+    work_root: Path,
+    public_root: Path,
+    width: int,
+    height: int,
+    fps: int,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("video_spec 必须是 JSON 对象")
+    raw_scenes = raw.get("scenes")
+    if not isinstance(raw_scenes, list) or not raw_scenes:
+        raise ValueError("video_spec.scenes 必须是非空数组")
+    if len(raw_scenes) > 100:
+        raise ValueError("第一版一次最多渲染 100 个场景")
+
+    scenes: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for index, item in enumerate(raw_scenes, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"第 {index} 个场景必须是对象")
+        scene_id = str(item.get("id") or f"scene-{index:03d}").strip()
+        scene_type = str(item.get("type") or "text").strip().lower()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", scene_id) or scene_id in seen:
+            raise ValueError(f"场景 ID 无效或重复: {scene_id}")
+        if scene_type not in REMOTION_SCENE_TYPES:
+            raise ValueError(
+                f"场景 {scene_id} 的 type 不受支持；可用值: {', '.join(sorted(REMOTION_SCENE_TYPES))}"
+            )
+        try:
+            duration = float(item.get("duration") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"场景 {scene_id} 的 duration 必须是数字") from exc
+        if not 0.2 <= duration <= 300:
+            raise ValueError(f"场景 {scene_id} 的 duration 必须在 0.2～300 秒之间")
+        normalized = {
+            "id": scene_id,
+            "type": scene_type,
+            "duration": duration,
+            "eyebrow": str(item.get("eyebrow") or "").strip(),
+            "title": str(item.get("title") or "").strip(),
+            "text": str(item.get("text") or "").strip(),
+            "caption": str(item.get("caption") or "").strip(),
+            "align": "center" if str(item.get("align") or "").lower() == "center" else "left",
+            "fit": "contain" if str(item.get("fit") or "").lower() == "contain" else "cover",
+        }
+        for key in (
+            "backgroundColor", "textColor", "mutedTextColor", "accentColor",
+            "titleSize", "textSize", "overlay", "volume", "maxTextWidth",
+        ):
+            if key in item:
+                normalized[key] = item[key]
+        asset_path = str(item.get("asset_path") or item.get("assetPath") or "").strip()
+        if asset_path:
+            normalized["assetPath"] = _safe_remotion_media(
+                work_root, public_root, asset_path,
+            )
+        elif scene_type in {"image", "video"}:
+            raise ValueError(f"场景 {scene_id} 缺少 asset_path")
+        metrics = item.get("metrics")
+        if metrics is not None:
+            if not isinstance(metrics, list) or len(metrics) > 12:
+                raise ValueError(f"场景 {scene_id} 的 metrics 必须是最多 12 项的数组")
+            normalized["metrics"] = [
+                {
+                    "label": str(metric.get("label") or "").strip(),
+                    "value": float(metric.get("value") or 0),
+                    "suffix": str(metric.get("suffix") or "").strip(),
+                }
+                for metric in metrics
+                if isinstance(metric, dict)
+            ]
+        scenes.append(normalized)
+        seen.add(scene_id)
+
+    result = {
+        "schemaVersion": 1,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "backgroundColor": str(raw.get("background_color") or raw.get("backgroundColor") or "#0b1512"),
+        "textColor": str(raw.get("text_color") or raw.get("textColor") or "#f5fbf8"),
+        "accentColor": str(raw.get("accent_color") or raw.get("accentColor") or "#39d39f"),
+        "scenes": scenes,
+    }
+    for source_key, target_key, default_volume in (
+        ("narration_path", "narrationPath", 1.0),
+        ("music_path", "musicPath", 0.18),
+    ):
+        value = str(raw.get(source_key) or raw.get(target_key) or "").strip()
+        if value:
+            result[target_key] = _safe_remotion_media(work_root, public_root, value)
+            volume_key = "narrationVolume" if target_key == "narrationPath" else "musicVolume"
+            snake_volume = "narration_volume" if target_key == "narrationPath" else "music_volume"
+            result[volume_key] = min(max(float(raw.get(snake_volume, default_volume)), 0.0), 2.0)
+    return result
+
+
+@tool(
+    name="render_video",
+    description=(
+        "根据结构化 VideoSpec 使用 Remotion 渲染当前视频项目，适合企业宣传片、数据动画、图文短视频和已有素材的可编程编排。"
+        "video_spec 是 JSON 对象字符串，必须包含 scenes 数组；场景支持 title、text、image、video、metrics、quote。"
+        "图片或视频场景通过 asset_path 引用项目工作区内的真实相对路径；全局可通过 narration_path 和 music_path 引用口播、音乐。"
+        "工具输出 H.264 MP4，并登记 VideoSpec、真实媒体信息和项目交付资产。Remotion 运行组件由能力安装器统一准备并由本机全部 Agent 共享。"
+    ),
+)
+def render_video(
+    video_spec: str,
+    filename: str = "final-video.mp4",
+    width: int = 1920,
+    height: int = 1080,
+    fps: int = 30,
+) -> str:
+    context, project, state_root, work_root = _context()
+    try:
+        raw = json.loads(video_spec)
+    except json.JSONDecodeError as exc:
+        return f"VideoSpec JSON 无效: {exc}"
+    width = min(max(int(width), 320), 4096)
+    height = min(max(int(height), 320), 4096)
+    fps = min(max(int(fps), 12), 60)
+    public_root = work_root / "tmp" / "remotion-public"
+    public_root.mkdir(parents=True, exist_ok=True)
+    normalized = _normalize_video_spec(
+        raw,
+        work_root=work_root,
+        public_root=public_root,
+        width=width,
+        height=height,
+        fps=fps,
+    )
+    spec_path = work_root / "script" / "video-spec.json"
+    _write_json(spec_path, normalized)
+
+    runtime = _require_remotion_runtime()
+    safe_name = Path(filename).name
+    if Path(safe_name).suffix.lower() != ".mp4":
+        safe_name = f"{Path(safe_name).stem}.mp4"
+    target = _within(state_root / "deliverables", safe_name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    render_args = [
+        _executable("node"),
+        str(runtime / "render.mjs"),
+        "--spec", str(spec_path),
+        "--work-root", str(public_root),
+        "--output", str(target),
+        "--cache", str(work_root / "tmp" / "remotion-bundle"),
+    ]
+    browser_executable = _find_browser_executable()
+    if browser_executable:
+        render_args.extend(["--browser-executable", browser_executable])
+    render_result = _run(
+        render_args,
+        cwd=runtime,
+        timeout=3600,
+    )
+    result_lines = [line.strip() for line in render_result.stdout.splitlines() if line.strip()]
+    try:
+        renderer = json.loads(result_lines[-1]) if result_lines else {}
+    except json.JSONDecodeError:
+        renderer = {"ok": True}
+
+    probe = json.loads(_run([
+        _executable("ffprobe"), "-v", "error",
+        "-show_entries", "format=duration,size:stream=codec_type,codec_name,width,height,r_frame_rate",
+        "-of", "json", str(target),
+    ], timeout=60).stdout or "{}")
+    actual_duration = float((probe.get("format") or {}).get("duration") or 0)
+    streams = [item for item in (probe.get("streams") or []) if isinstance(item, dict)]
+    evidence = {
+        "renderer": "remotion",
+        "renderer_version": REMOTION_VERSION,
+        "scene_count": len(normalized["scenes"]),
+        "planned_duration": sum(float(item["duration"]) for item in normalized["scenes"]),
+        "actual_duration": actual_duration,
+        "has_video": any(item.get("codec_type") == "video" for item in streams),
+        "has_audio": any(item.get("codec_type") == "audio" for item in streams),
+        "width": width,
+        "height": height,
+        "fps": fps,
+    }
+
+    spec_asset_id = ""
+    project_asset_id = ""
+    if context.project_service is not None:
+        from xiaomei_brain.projects import ProjectAssetRole
+
+        actor = _project_actor(context)
+        spec_asset = context.project_service.register_asset(
+            project.project_id,
+            actor=actor,
+            relative_uri=spec_path.relative_to(state_root).as_posix(),
+            role=ProjectAssetRole.WORKING,
+            kind="video_spec",
+            name=spec_path.name,
+            source_type="video.production",
+            producer="render_video",
+            metadata={"schema_version": 1, "scene_count": len(normalized["scenes"])},
+        )
+        spec_asset_id = spec_asset.id
+        asset = context.project_service.register_asset(
+            project.project_id,
+            actor=actor,
+            relative_uri=target.relative_to(state_root).as_posix(),
+            role=ProjectAssetRole.DELIVERABLE,
+            kind="video",
+            name=target.name,
+            source_type="video.production",
+            source_id=spec_asset.id,
+            producer="render_video",
+            metadata=evidence,
+        )
+        project_asset_id = asset.id
+    return json.dumps({
+        "status": "rendered",
+        "output_path": str(target),
+        "spec_path": spec_path.relative_to(work_root).as_posix(),
+        "spec_asset_id": spec_asset_id,
+        "project_asset_id": project_asset_id,
+        "renderer": renderer,
+        "probe": probe,
+        "evidence": evidence,
+    }, ensure_ascii=False)
+
+
 VIDEO_PRODUCTION_TOOLS = (
     initialize_video_project,
     save_video_storyboard,
@@ -657,4 +970,5 @@ VIDEO_PRODUCTION_TOOLS = (
     inspect_video_media,
     create_video_contact_sheet,
     compose_video_timeline,
+    render_video,
 )

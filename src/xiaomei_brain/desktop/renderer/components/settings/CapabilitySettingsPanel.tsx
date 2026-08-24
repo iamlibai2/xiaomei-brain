@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import type {
   AgentCapability,
   CapabilityPackageInspection,
+  CapabilityPackageRuntimeStatus,
   CapabilityStatus,
   InstalledCapabilityPackage,
 } from "../../types";
@@ -48,6 +49,7 @@ export function CapabilitySettingsPanel({
   const [packageNotice, setPackageNotice] = useState("");
   const [changingPackageId, setChangingPackageId] = useState("");
   const [packageInspection, setPackageInspection] = useState<CapabilityPackageInspection | null>(null);
+  const [runtimeProgress, setRuntimeProgress] = useState<CapabilityPackageRuntimeStatus | null>(null);
   const [highlightedId, setHighlightedId] = useState("");
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -146,10 +148,40 @@ export function CapabilitySettingsPanel({
     }
   }, [agentId]);
 
+  const waitForRuntime = useCallback(async (
+    packageId: string,
+    version: string,
+    initial?: CapabilityPackageRuntimeStatus,
+  ): Promise<CapabilityPackageRuntimeStatus> => {
+    let runtime = initial;
+    for (let attempt = 0; attempt < 2250; attempt += 1) {
+      if (runtime?.state === "ready") return runtime;
+      if (runtime?.state === "needs_setup") {
+        throw new Error(runtime.error || t("capabilityUi.runtimeInstallIncomplete"));
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 800));
+      const response = await window.gateway.listCapabilityPackages({ agentId });
+      if (response.error) throw new Error(response.error.message);
+      const values = response.result?.packages;
+      const current = Array.isArray(values)
+        ? (values as InstalledCapabilityPackage[]).find((item) => item.id === packageId && item.version === version)
+        : undefined;
+      runtime = current?.runtime;
+      if (runtime) {
+        setRuntimeProgress(runtime);
+        setPackages((items) => items.map((item) => (
+          item.id === packageId && item.version === version ? { ...item, runtime } : item
+        )));
+      }
+    }
+    throw new Error(t("capabilityUi.runtimeInstallTimeout"));
+  }, [agentId, t]);
+
   const installPackage = useCallback(async (inspection: CapabilityPackageInspection) => {
     setPackageBusy(true);
     setPackageError("");
     setPackageNotice("");
+    setRuntimeProgress({ state: "preparing", phase: "copying", progress: 10, error: "", items: [] });
     try {
       const response = await window.gateway.installCapabilityPackage({
         agentId,
@@ -157,21 +189,66 @@ export function CapabilitySettingsPanel({
       });
       if (response.error) throw new Error(response.error.message);
       const operation = response.result?.operation;
+      const runtime = response.result?.runtime as CapabilityPackageRuntimeStatus | undefined;
+      const packageValue = response.result?.package as Record<string, unknown> | undefined;
+      if (runtime?.state !== "ready" && packageValue) {
+        await waitForRuntime(String(packageValue.id || ""), String(packageValue.version || ""), runtime);
+        const activated = await window.gateway.setCapabilityPackageActive({
+          agentId,
+          packageId: String(packageValue.id || ""),
+          version: String(packageValue.version || ""),
+          sha256: String(packageValue.sha256 || ""),
+          active: true,
+        });
+        if (activated.error) throw new Error(activated.error.message);
+      }
       const affectedAgents = Array.isArray(response.result?.affected_agents)
         ? response.result.affected_agents.length
         : 0;
       setPackageInspection(null);
       await load();
       setPackageNotice(operation === "upgraded"
-        ? t("capabilityUi.upgradeNotice", { suffix: affectedAgents ? ` (${affectedAgents})` : "" })
-        : t("capabilityUi.installNotice"));
+          ? t("capabilityUi.upgradeNotice", { suffix: affectedAgents ? ` (${affectedAgents})` : "" })
+          : t("capabilityUi.installNotice"));
     } catch (installError) {
       setPackageError(installError instanceof Error ? installError.message : String(installError));
       await load();
     } finally {
+      setRuntimeProgress(null);
       setPackageBusy(false);
     }
-  }, [agentId, load]);
+  }, [agentId, load, t, waitForRuntime]);
+
+  const preparePackage = useCallback(async (item: InstalledCapabilityPackage) => {
+    setChangingPackageId(item.id);
+    setPackageError("");
+    setPackageNotice("");
+    try {
+      const response = await window.gateway.prepareCapabilityPackage({
+        agentId,
+        packageId: item.id,
+        version: item.version,
+      });
+      if (response.error) throw new Error(response.error.message);
+      const runtime = response.result?.runtime as CapabilityPackageRuntimeStatus | undefined;
+      await waitForRuntime(item.id, item.version, runtime);
+      const activated = await window.gateway.setCapabilityPackageActive({
+        agentId,
+        packageId: item.id,
+        version: item.version,
+        sha256: item.sha256,
+        active: true,
+      });
+      if (activated.error) throw new Error(activated.error.message);
+      await load();
+      setPackageNotice(t("capabilityUi.runtimeInstallComplete"));
+    } catch (prepareError) {
+      setPackageError(prepareError instanceof Error ? prepareError.message : String(prepareError));
+      await load();
+    } finally {
+      setChangingPackageId("");
+    }
+  }, [agentId, load, t, waitForRuntime]);
 
   const uninstallPackage = useCallback(async (item: InstalledCapabilityPackage) => {
     if (!window.confirm(t("capabilityUi.confirmUninstall", { name: item.name }))) return;
@@ -284,17 +361,37 @@ export function CapabilitySettingsPanel({
                   <span>{item.id} · {item.version}</span>
                   <small>{packageRuntimeLabel(item, t)}</small>
                   {item.issue && <small className="error">{item.issue}</small>}
+                  {item.runtime?.error && <small className="error">{item.runtime.error}</small>}
+                  {item.runtime?.state === "preparing" && (
+                    <progress className="capability-package-progress" max={100} value={item.runtime.progress} />
+                  )}
                 </div>
-                <span className={`capability-package-state ${item.active ? "active" : ""} ${item.runtime_valid ? "" : "error"}`}>
-                  {!item.runtime_valid ? t("capabilityUi.packageError") : item.active ? t("capabilityUi.packageEnabled") : t("capabilityUi.packageDisabled")}
+                <span className={`capability-package-state ${item.active ? "active" : ""} ${item.runtime_valid && item.runtime?.state === "ready" ? "" : "error"}`}>
+                  {!item.runtime_valid
+                    ? t("capabilityUi.packageError")
+                    : item.runtime?.state === "preparing"
+                      ? t("capabilityUi.runtimePreparing")
+                      : item.runtime?.state !== "ready"
+                        ? t("capabilityUi.runtimeNeedsSetup")
+                        : item.active ? t("capabilityUi.packageEnabled") : t("capabilityUi.packageDisabled")}
                 </span>
+                {item.runtime?.state !== "ready" && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={changingPackageId === item.id}
+                    onClick={() => void preparePackage(item)}
+                  >
+                    {changingPackageId === item.id ? t("capabilityUi.runtimePreparing") : t("capabilityUi.continueInstall")}
+                  </Button>
+                )}
                 <button
                   type="button"
                   className={`desktop-switch capability-toggle ${item.active ? "is-on" : ""}`}
                   role="switch"
                   aria-label={`${item.active ? t("capabilityUi.disable") : t("capabilityUi.enable")}${item.name}`}
                   aria-checked={item.active}
-                  disabled={changingPackageId === item.id || !item.runtime_valid}
+                  disabled={changingPackageId === item.id || !item.runtime_valid || item.runtime?.state !== "ready"}
                   onClick={() => void setPackageActive(item, !item.active)}
                 >
                   <span />
@@ -334,6 +431,7 @@ export function CapabilitySettingsPanel({
           inspection={packageInspection}
           installing={packageBusy}
           actionError={packageError}
+          runtimeProgress={runtimeProgress}
           updating={Boolean(
             packageInspection.manifest?.package.id
             && packages.some((item) => (

@@ -2,7 +2,7 @@ id: video_production
 name: 视频制作
 summary: 通过项目化流程完成视频策划、分镜、素材整理、技术检查、合成和交付
 category: creative
-version: "1.0.13"
+version: "1.1.2"
 source: xiaomei.video-production
 
 examples:
@@ -29,6 +29,12 @@ requirements:
     - target: ffprobe
       label: FFprobe 媒体检查
       outcomes: [prepared_assets, composed_video]
+    - target: node
+      label: Node.js 视频渲染运行环境
+      outcomes: [programmable_video]
+    - target: npm
+      label: Remotion 运行组件准备
+      outcomes: [programmable_video]
 
 components:
   - id: plugin_video_production
@@ -68,6 +74,10 @@ components:
     kind: tool
     target: compose_video_timeline
     label: 时间线合成
+  - id: tool_render_video
+    kind: tool
+    target: render_video
+    label: 结构化可编程视频渲染
 
 outcomes:
   - id: production_blueprint
@@ -82,3 +92,7 @@ outcomes:
     name: 合成视频
     description: 按镜头顺序合并画面，并可加入口播、音乐和字幕，输出 MP4
     components: [plugin_video_production, skill_video_production, tool_compose_video_timeline]
+  - id: programmable_video
+    name: 可编程视频
+    description: 将结构化 VideoSpec、项目图片、视频、口播和音乐通过 Remotion 渲染为可重复修改的 MP4
+    components: [plugin_video_production, skill_video_production, tool_render_video]

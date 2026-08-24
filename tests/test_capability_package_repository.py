@@ -126,10 +126,10 @@ def test_same_id_and_version_with_different_content_is_rejected(tmp_path: Path):
         service.install(build_installable_package(tool_marker="second"), file_name="sample.xmcap")
 
 
-def test_external_dependencies_are_not_installed(tmp_path: Path):
+def test_external_dependencies_require_a_declared_runtime(tmp_path: Path):
     service = CapabilityPackageService(base_dir=tmp_path, agent_id="test")
 
-    with pytest.raises(CapabilityPackageError, match="不会自动安装外部依赖"):
+    with pytest.raises(CapabilityPackageError, match="没有声明可安装的共享运行组件"):
         service.install(
             build_installable_package(external_dependency=True),
             file_name="dependencies.xmcap",

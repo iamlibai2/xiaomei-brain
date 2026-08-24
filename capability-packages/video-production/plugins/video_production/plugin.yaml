@@ -1,6 +1,6 @@
 name: video_production
-version: "1.0.13"
-description: 视频项目规划、素材检查和 FFmpeg 合成工具
+version: "1.1.2"
+description: 视频项目规划、素材检查、Remotion 可编程渲染和 FFmpeg 合成工具
 kind: tool
 entry: adapter:register
 provides_tools:
@@ -10,3 +10,4 @@ provides_tools:
   - inspect_video_media
   - create_video_contact_sheet
   - compose_video_timeline
+  - render_video

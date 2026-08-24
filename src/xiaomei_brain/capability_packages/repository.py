@@ -20,6 +20,7 @@ from xiaomei_brain.capabilities.loader import CapabilityManifestLoader
 
 from .inspector import CHECKSUMS_PATH, CapabilityPackageInspector
 from .models import PACKAGE_ID_PATTERN
+from .runtime import CapabilityRuntimeInstaller
 
 
 RUNTIME_CONTENT_KINDS = frozenset({
@@ -128,6 +129,7 @@ class CapabilityPackageService:
         self._repository_lock = self.repository_dir / ".repository.lock"
         self._thread_lock = threading.RLock()
         self._inspector = CapabilityPackageInspector()
+        self._runtime_installer = CapabilityRuntimeInstaller(self.base_dir)
         self._runtime_issues: dict[str, str] = {}
         self._loaded_packages: set[tuple[str, str, str]] = set()
         self._protected_skill_directories: set[Path] = set()
@@ -144,6 +146,7 @@ class CapabilityPackageService:
         *,
         file_name: str,
         expected_sha256: str = "",
+        prepare_runtime: bool = True,
     ) -> dict[str, Any]:
         inspection = self._inspector.inspect(data, file_name=file_name)
         if not inspection.get("valid"):
@@ -167,43 +170,74 @@ class CapabilityPackageService:
                     raise CapabilityPackageError(
                         "同一能力包 ID 和版本已存在，但内容不同；请使用新的版本号"
                     )
-                affected_agents = self._migrate_agent_locks(existing)
-                return {
-                    "package": existing.to_dict(),
-                    "already_installed": True,
-                    "operation": "upgraded" if previous and previous.version != version else "existing",
-                    "affected_agents": affected_agents,
-                }
-
-            target.parent.mkdir(parents=True, exist_ok=True)
-            staging = Path(tempfile.mkdtemp(prefix=f".{version}.", dir=target.parent))
-            try:
-                content_dir = staging / "content"
-                content_dir.mkdir()
-                self._extract_validated(data, content_dir)
-                self._validate_runtime_catalog(manifest, content_dir)
-                record = {
-                    "schema_version": 1,
-                    "sha256": sha256,
-                    "installed_at": time.time(),
-                    "manifest": manifest,
-                }
-                self._write_json(staging / "package.json", record)
-                self._write_cache(data, sha256)
-                os.replace(staging, target)
-            except Exception:
-                shutil.rmtree(staging, ignore_errors=True)
-                raise
-            installed = self._read_record(target)
-            if installed is None:
-                raise CapabilityPackageError("能力包安装记录写入失败")
+                installed = existing
+                already_installed = True
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                staging = Path(tempfile.mkdtemp(prefix=f".{version}.", dir=target.parent))
+                try:
+                    content_dir = staging / "content"
+                    content_dir.mkdir()
+                    self._extract_validated(data, content_dir)
+                    self._validate_runtime_catalog(manifest, content_dir)
+                    record = {
+                        "schema_version": 1,
+                        "sha256": sha256,
+                        "installed_at": time.time(),
+                        "manifest": manifest,
+                    }
+                    self._write_json(staging / "package.json", record)
+                    self._write_cache(data, sha256)
+                    os.replace(staging, target)
+                except Exception:
+                    shutil.rmtree(staging, ignore_errors=True)
+                    raise
+                installed = self._read_record(target)
+                if installed is None:
+                    raise CapabilityPackageError("能力包安装记录写入失败")
+                already_installed = False
             affected_agents = self._migrate_agent_locks(installed)
-            return {
-                "package": installed.to_dict(),
-                "already_installed": False,
-                "operation": "upgraded" if previous is not None else "installed",
-                "affected_agents": affected_agents,
-            }
+
+        runtime = (
+            self.prepare_runtimes(installed.package_id, installed.version)
+            if prepare_runtime
+            else self.runtime_status(installed)
+        )
+        return {
+            "package": installed.to_dict(),
+            "already_installed": already_installed,
+            "operation": "upgraded" if previous and previous.version != version else (
+                "existing" if already_installed else "installed"
+            ),
+            "affected_agents": affected_agents,
+            "runtime": runtime,
+        }
+
+    def prepare_runtimes(self, package_id: str, version: str) -> dict[str, Any]:
+        installed = self.get_installed(package_id, version)
+        if installed is None:
+            raise CapabilityPackageError("能力包尚未安装")
+        return self._runtime_installer.prepare_all(
+            package_id=installed.package_id,
+            content_dir=installed.content_dir,
+            manifest=installed.manifest,
+        )
+
+    def start_prepare_runtimes(self, package_id: str, version: str) -> dict[str, Any]:
+        installed = self.get_installed(package_id, version)
+        if installed is None:
+            raise CapabilityPackageError("能力包尚未安装")
+        return self._runtime_installer.start_prepare_all(
+            package_id=installed.package_id,
+            content_dir=installed.content_dir,
+            manifest=installed.manifest,
+        )
+
+    def runtime_status(self, installed: InstalledPackage) -> dict[str, Any]:
+        return self._runtime_installer.status_all(
+            package_id=installed.package_id,
+            manifest=installed.manifest,
+        )
 
     def activate(self, package_id: str, version: str, sha256: str = "") -> dict[str, Any]:
         with self._thread_lock, _RepositoryFileLock(self._repository_lock):
@@ -215,6 +249,9 @@ class CapabilityPackageService:
             valid, issue = self.verify(installed)
             if not valid:
                 raise CapabilityPackageError(issue)
+            runtime = self.runtime_status(installed)
+            if runtime["state"] != "ready":
+                raise CapabilityPackageError(runtime["error"] or "能力运行组件尚未准备完成")
             lock = self._read_activation_lock()
             self._validate_activation_collisions(installed, lock)
             packages = lock.setdefault("packages", {})
@@ -285,6 +322,11 @@ class CapabilityPackageService:
             if package_root.parent != installed_root:
                 raise CapabilityPackageError("能力包安装路径无效")
             shutil.rmtree(package_root)
+            runtime_root = (self.base_dir / "runtime" / "capabilities" / package_id).resolve()
+            capability_runtime_root = (self.base_dir / "runtime" / "capabilities").resolve()
+            if runtime_root.parent != capability_runtime_root:
+                raise CapabilityPackageError("能力运行组件路径无效")
+            shutil.rmtree(runtime_root, ignore_errors=True)
             for sha256 in cache_hashes:
                 try:
                     (self.cache_dir / f"{sha256}.xmcap").unlink()
@@ -331,7 +373,7 @@ class CapabilityPackageService:
                 runtime_valid=valid,
                 issue=issue,
                 loaded=loaded,
-            ))
+            ) | {"runtime": self.runtime_status(installed)})
             seen.add((installed.package_id, installed.version))
         for package_id, entry in activation.items():
             if not isinstance(entry, dict) or entry.get("enabled") is not True:
@@ -354,6 +396,13 @@ class CapabilityPackageService:
                 "capabilities": [],
                 "permissions": [],
                 "requirements": {},
+                "runtime": {
+                    "state": "needs_setup",
+                    "phase": "failed",
+                    "progress": 0,
+                    "error": "安装包不存在",
+                    "items": [],
+                },
             })
         return sorted(result, key=lambda item: (str(item["name"]), str(item["version"])))
 
@@ -561,14 +610,13 @@ class CapabilityPackageService:
 
     def _validate_installable_manifest(self, manifest: dict[str, Any]) -> None:
         requirements = manifest.get("requirements") or {}
-        external = [
+        unmanaged_packages = [
             *(requirements.get("python_packages") or []),
             *(requirements.get("node_packages") or []),
-            *(requirements.get("executables") or []),
         ]
-        if external:
+        if unmanaged_packages and not manifest.get("runtimes"):
             raise CapabilityPackageError(
-                "D2 不会自动安装外部依赖，请使用不依赖额外环境的能力包"
+                "能力包声明了依赖，但没有声明可安装的共享运行组件"
             )
         contents = manifest.get("contents") or {}
         unknown = sorted(set(contents) - RUNTIME_CONTENT_KINDS)

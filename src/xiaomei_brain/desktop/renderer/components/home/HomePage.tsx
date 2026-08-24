@@ -36,6 +36,7 @@ import type { PresentationStageLayout } from "../presentation-stage/Presentation
 import type {
   ChatArtifactReference,
   CapabilityPackageInspection,
+  CapabilityPackageRuntimeStatus,
   ContextTokenPressure,
   TokenUsageTurn,
 } from "../../types";
@@ -1663,6 +1664,7 @@ function ArtifactCard({
   const [packageInspection, setPackageInspection] = useState<CapabilityPackageInspection | null>(null);
   const [packageBusy, setPackageBusy] = useState(false);
   const [packageNotice, setPackageNotice] = useState("");
+  const [packageRuntimeProgress, setPackageRuntimeProgress] = useState<CapabilityPackageRuntimeStatus | null>(null);
   const [packageUpdating, setPackageUpdating] = useState(false);
   const previewSupported = supportsArtifactPreview(artifact);
   const isCapabilityPackage = artifact.name.toLowerCase().endsWith(".xmcap");
@@ -1810,6 +1812,38 @@ function ArtifactCard({
       });
       if (response.error) throw new Error(response.error.message);
       const operation = response.result?.operation;
+      const packageValue = response.result?.package as Record<string, unknown> | undefined;
+      let runtime = response.result?.runtime as CapabilityPackageRuntimeStatus | undefined;
+      if (packageValue && runtime?.state !== "ready") {
+        for (let attempt = 0; attempt < 2250; attempt += 1) {
+          setPackageRuntimeProgress(runtime || null);
+          if (runtime?.state === "needs_setup") {
+            throw new Error(runtime.error || t("capabilityUi.runtimeInstallIncomplete"));
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 800));
+          const listed = await window.gateway.listCapabilityPackages({ agentId });
+          if (listed.error) throw new Error(listed.error.message);
+          const packages = listed.result?.packages;
+          const current = Array.isArray(packages)
+            ? packages.find((item) => (
+              item && typeof item === "object" && !Array.isArray(item)
+              && (item as Record<string, unknown>).id === packageValue.id
+              && (item as Record<string, unknown>).version === packageValue.version
+            )) as Record<string, unknown> | undefined
+            : undefined;
+          runtime = current?.runtime as CapabilityPackageRuntimeStatus | undefined;
+          if (runtime?.state === "ready") break;
+        }
+        if (runtime?.state !== "ready") throw new Error(t("capabilityUi.runtimeInstallTimeout"));
+        const activated = await window.gateway.setCapabilityPackageActive({
+          agentId,
+          packageId: String(packageValue.id || ""),
+          version: String(packageValue.version || ""),
+          sha256: String(packageValue.sha256 || ""),
+          active: true,
+        });
+        if (activated.error) throw new Error(activated.error.message);
+      }
       setPackageInspection(null);
       setPackageUpdating(false);
       notifyCapabilityStatusChanged(agentId, packageInspection.manifest?.package.id || "");
@@ -1819,6 +1853,7 @@ function ArtifactCard({
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      setPackageRuntimeProgress(null);
       setPackageBusy(false);
     }
   };
@@ -1991,6 +2026,7 @@ function ArtifactCard({
           inspection={packageInspection}
           installing={packageBusy}
           actionError={error}
+          runtimeProgress={packageRuntimeProgress}
           updating={packageUpdating}
           onInstall={() => void installCapabilityPackage()}
           onClose={() => {

@@ -43,6 +43,7 @@ bak/
 test_result.txt
 todos.json
 tmp/
+.npm-cache/
 
 # Build artifacts
 dist/

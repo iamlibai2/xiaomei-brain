@@ -79,6 +79,7 @@ const CHANNEL_MAP = {
     inspectCapabilityArtifact: { invoke: "gateway:inspectCapabilityArtifact" },
     listCapabilityPackages: { invoke: "gateway:listCapabilityPackages" },
     installCapabilityPackage: { invoke: "gateway:installCapabilityPackage" },
+    prepareCapabilityPackage: { invoke: "gateway:prepareCapabilityPackage" },
     setCapabilityPackageActive: { invoke: "gateway:setCapabilityPackageActive" },
     uninstallCapabilityPackage: { invoke: "gateway:uninstallCapabilityPackage" },
     openAssignmentArtifact: { invoke: "gateway:openAssignmentArtifact" },

@@ -97,7 +97,16 @@ def test_video_production_package_exports_as_valid_xmcap(tmp_path):
     assert inspection["manifest"]["capabilities"][0]["id"] == "video_production"
 
 
-def test_installed_video_package_loads_complete_runtime(tmp_path):
+def test_installed_video_package_loads_complete_runtime(tmp_path, monkeypatch):
+    def fake_install_node(_installer, runtime):
+        package = runtime / "node_modules/remotion/package.json"
+        package.parent.mkdir(parents=True, exist_ok=True)
+        package.write_text('{"version":"4.0.514"}', encoding="utf-8")
+
+    monkeypatch.setattr(
+        "xiaomei_brain.capability_packages.runtime.CapabilityRuntimeInstaller._install_node",
+        fake_install_node,
+    )
     export = CapabilityPackageBuilder().pack(
         SOURCE,
         output_path=tmp_path / "video-production.xmcap",
@@ -107,7 +116,7 @@ def test_installed_video_package_loads_complete_runtime(tmp_path):
     installed = service.install(archive.read_bytes(), file_name=archive.name)
     service.activate(
         "xiaomei.video-production",
-        "1.0.13",
+        "1.1.2",
         installed["package"]["sha256"],
     )
 
@@ -127,6 +136,7 @@ def test_installed_video_package_loads_complete_runtime(tmp_path):
         "inspect_video_media",
         "create_video_contact_sheet",
         "compose_video_timeline",
+        "render_video",
     }
     assert [definition.id for definition in definitions] == ["video_production"]
     assert {item.target for item in definitions[0].requirements} >= {
@@ -146,6 +156,79 @@ def test_installed_video_package_loads_complete_runtime(tmp_path):
     assert "  - review_project" in skill_text
     for tool_name in {tool.name for tool in registry.get_agent_tools()}:
         assert f"  - {tool_name}" in skill_text
+
+
+def test_video_spec_normalization_stages_project_media(tmp_path):
+    module = _load_tool_module()
+    work_root = tmp_path / "work"
+    public_root = work_root / "tmp/remotion-public"
+    source = work_root / "visual/product.png"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"image")
+
+    normalized = module._normalize_video_spec(
+        {
+            "accent_color": "#22cc88",
+            "scenes": [
+                {"id": "intro", "type": "title", "duration": 2, "title": "开场"},
+                {
+                    "id": "product",
+                    "type": "image",
+                    "duration": 3.5,
+                    "asset_path": "visual/product.png",
+                    "title": "产品",
+                },
+            ],
+        },
+        work_root=work_root,
+        public_root=public_root,
+        width=1080,
+        height=1920,
+        fps=30,
+    )
+
+    assert normalized["schemaVersion"] == 1
+    assert normalized["width"] == 1080
+    assert normalized["height"] == 1920
+    assert normalized["accentColor"] == "#22cc88"
+    assert normalized["scenes"][1]["assetPath"] == "visual/product.png"
+    assert (public_root / "visual/product.png").read_bytes() == b"image"
+
+
+def test_remotion_runtime_is_shared_by_all_agents(tmp_path):
+    module = _load_tool_module()
+
+    runtime = module._remotion_runtime_root(base_dir=tmp_path / "host")
+
+    assert runtime == (
+        (tmp_path / "host").resolve()
+        / "runtime/capabilities/xiaomei.video-production/remotion-4.0.514"
+    )
+    assert ".runtime" not in runtime.parts
+    assert "workspace" not in runtime.parts
+
+
+def test_video_spec_rejects_media_outside_project(tmp_path):
+    module = _load_tool_module()
+    work_root = tmp_path / "work"
+    work_root.mkdir()
+
+    with pytest.raises(ValueError, match="相对路径|边界"):
+        module._normalize_video_spec(
+            {
+                "scenes": [{
+                    "id": "bad",
+                    "type": "image",
+                    "duration": 2,
+                    "asset_path": "../secret.png",
+                }],
+            },
+            work_root=work_root,
+            public_root=work_root / "tmp/public",
+            width=1920,
+            height=1080,
+            fps=30,
+        )
 
 
 def test_video_project_initialization_and_storyboard_are_durable(tmp_path):

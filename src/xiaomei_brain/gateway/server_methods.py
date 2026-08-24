@@ -261,6 +261,7 @@ class MethodRouter:
             "capability.package.lifecycle": {
                 "capability.package.list",
                 "capability.package.install",
+                "capability.package.prepare",
                 "capability.package.activate",
                 "capability.package.deactivate",
                 "capability.package.uninstall",

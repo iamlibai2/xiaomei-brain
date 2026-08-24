@@ -2,8 +2,8 @@ schema_version: 1
 package:
   id: xiaomei.video-production
   name: 视频制作
-  version: 1.0.13
-  description: 以项目方式完成视频策划、分镜、素材整理、技术检查和 FFmpeg 合成
+  version: 1.1.2
+  description: 以项目方式完成视频策划、分镜、素材整理、Remotion 可编程渲染、FFmpeg 合成和验收
   publisher: xiaomei-brain
   license: Apache-2.0
 capabilities:
@@ -16,12 +16,19 @@ permissions:
     - 读取当前消息中由 Agent 授权的媒体附件
   process:
     - 调用 Agent 所在机器已有的 FFmpeg 和 FFprobe
+    - 安装能力包时通过 npm 准备一套供本机全部 Agent 共享的版本化 Remotion 运行组件
 requirements:
   xiaomei_brain: ">=0.1.0"
   python: ">=3.11"
   python_packages: []
   node_packages: []
   executables: []
+runtimes:
+  - id: remotion
+    kind: node
+    version: 4.0.514
+    source: resources/remotion-renderer
+    probe: node_modules/remotion/package.json
 contents:
   capabilities:
     - capabilities/video_production.yaml
@@ -29,6 +36,13 @@ contents:
     - plugins/video_production/plugin.yaml
     - plugins/video_production/adapter.py
     - plugins/video_production/tool.py
+  resources:
+    - resources/remotion-renderer/package.json
+    - resources/remotion-renderer/package-lock.json
+    - resources/remotion-renderer/render.mjs
+    - resources/remotion-renderer/src/index.jsx
+    - resources/remotion-renderer/src/root.jsx
+    - resources/remotion-renderer/src/video.jsx
   processes:
     - processes/video-fast-3.yaml
     - processes/video-full-8.yaml

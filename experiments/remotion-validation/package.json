@@ -1,0 +1,17 @@
+{
+  "name": "xiaomei-remotion-validation",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "scripts": {
+    "render": "node render.mjs",
+    "validate": "node validate.mjs"
+  },
+  "dependencies": {
+    "@remotion/bundler": "4.0.514",
+    "@remotion/renderer": "4.0.514",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "remotion": "4.0.514"
+  }
+}

@@ -113,13 +113,13 @@ def test_package_rejects_undeclared_content_path():
     assert any("引用了不存在的文件" in error for error in result["errors"])
 
 
-def test_external_dependencies_are_reported_but_not_installed():
+def test_system_executables_are_reported_as_prerequisites():
     requirements = {
         "xiaomei_brain": ">=0.1.0",
         "python": ">=3.11",
-        "python_packages": ["pandas>=2"],
+        "python_packages": [],
         "node_packages": [],
-        "executables": [],
+        "executables": ["ffmpeg"],
     }
 
     result = CapabilityPackageInspector().inspect(
@@ -128,4 +128,4 @@ def test_external_dependencies_are_reported_but_not_installed():
     )
 
     assert result["valid"] is True
-    assert any("不会自动安装依赖" in warning for warning in result["warnings"])
+    assert any("不会安装系统级程序" in warning for warning in result["warnings"])

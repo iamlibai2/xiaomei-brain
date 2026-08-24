@@ -2121,7 +2121,7 @@
 
 .capability-package-row {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) auto auto auto;
+  grid-template-columns: 34px minmax(0, 1fr) auto auto auto auto;
   align-items: center;
   gap: 10px;
   min-height: 58px;
@@ -2142,6 +2142,30 @@
 .capability-package-row-copy span { margin-top: 2px; color: var(--ui-color-text-tertiary); font-size: 10px; }
 .capability-package-row-copy small { margin-top: 3px; color: var(--ui-color-text-secondary); font-size: 10px; }
 .capability-package-row-copy small.error { color: #a1261d; }
+
+.capability-package-progress,
+.capability-runtime-progress progress {
+  width: 100%;
+  height: 5px;
+  margin-top: 7px;
+  accent-color: var(--ui-color-accent);
+}
+
+.capability-runtime-progress {
+  display: grid;
+  gap: 8px;
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--ui-bg-secondary);
+}
+
+.capability-runtime-progress > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--ui-color-text-secondary);
+  font-size: 12px;
+}
 
 .capability-package-state {
   border-radius: 999px;
