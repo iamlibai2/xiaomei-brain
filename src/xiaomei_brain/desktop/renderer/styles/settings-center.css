@@ -2143,6 +2143,48 @@
 .capability-package-row-copy small { margin-top: 3px; color: var(--ui-color-text-secondary); font-size: 10px; }
 .capability-package-row-copy small.error { color: #a1261d; }
 
+.capability-package-runtime {
+  margin-top: 7px;
+  color: var(--ui-color-text-secondary);
+}
+
+.capability-package-runtime-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.capability-package-runtime-line::before {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ui-color-text-tertiary);
+  content: "";
+}
+
+.capability-package-runtime.is-ready .capability-package-runtime-line::before { background: #137253; }
+.capability-package-runtime.is-preparing .capability-package-runtime-line::before { background: var(--ui-color-accent); }
+.capability-package-runtime.is-error .capability-package-runtime-line::before { background: #a1261d; }
+
+.capability-package-runtime-line > span {
+  flex: 1;
+  margin-top: 0;
+  color: var(--ui-color-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.capability-package-runtime-line > small {
+  flex: none;
+  margin-top: 0;
+  color: var(--ui-color-text-tertiary);
+}
+
+.capability-package-runtime.is-ready .capability-package-runtime-line > small { color: #137253; }
+.capability-package-runtime.is-error .capability-package-runtime-line > small { color: #a1261d; }
+
 .capability-package-progress,
 .capability-runtime-progress progress {
   width: 100%;

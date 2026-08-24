@@ -361,10 +361,21 @@ export function CapabilitySettingsPanel({
                   <span>{item.id} · {item.version}</span>
                   <small>{packageRuntimeLabel(item, t)}</small>
                   {item.issue && <small className="error">{item.issue}</small>}
-                  {item.runtime?.error && <small className="error">{item.runtime.error}</small>}
-                  {item.runtime?.state === "preparing" && (
-                    <progress className="capability-package-progress" max={100} value={item.runtime.progress} />
-                  )}
+                  {item.runtime?.items?.map((runtime) => (
+                    <div
+                      key={`${runtime.id}:${runtime.version}`}
+                      className={`capability-package-runtime ${runtime.state === "ready" ? "is-ready" : runtime.state === "preparing" ? "is-preparing" : "is-error"}`}
+                    >
+                      <div className="capability-package-runtime-line">
+                        <span>{t("capabilityRuntimeUi.component")}: {formatRuntimeName(runtime.id)} {runtime.version}</span>
+                        <small>{runtimeItemStateLabel(runtime, t)}</small>
+                      </div>
+                      {runtime.state === "preparing" && (
+                        <progress className="capability-package-progress" max={100} value={runtime.progress} />
+                      )}
+                      {runtime.error && <small className="error">{runtime.error}</small>}
+                    </div>
+                  ))}
                 </div>
                 <span className={`capability-package-state ${item.active ? "active" : ""} ${item.runtime_valid && item.runtime?.state === "ready" ? "" : "error"}`}>
                   {!item.runtime_valid
@@ -453,6 +464,29 @@ function packageRuntimeLabel(item: InstalledCapabilityPackage, t: (key: string) 
   if (item.active) return t("capabilityUi.packageRestartLoad");
   if (item.loaded) return t("capabilityUi.packageRestartUnload");
   return t("capabilityUi.packageReady");
+}
+
+function runtimeItemStateLabel(
+  runtime: CapabilityPackageRuntimeStatus["items"][number],
+  t: (key: string) => string,
+): string {
+  if (runtime.state === "ready") return t("capabilityRuntimeUi.componentReady");
+  if (runtime.state !== "preparing") return t("capabilityRuntimeUi.componentNeedsSetup");
+  const key = {
+    queued: "capabilityUi.runtimePreparing",
+    copying: "capabilityUi.runtimeCopying",
+    installing: "capabilityUi.runtimeInstalling",
+    verifying: "capabilityUi.runtimeVerifying",
+  }[runtime.phase];
+  return key ? t(key) : t("capabilityUi.runtimePreparing");
+}
+
+function formatRuntimeName(id: string): string {
+  return id
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => `${part.charAt(0).toUpperCase()}${part.slice(1)}`)
+    .join(" ");
 }
 
 function CapabilityCard({
