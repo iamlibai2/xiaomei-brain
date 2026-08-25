@@ -1,4 +1,4 @@
-"""Project-scoped video planning and FFmpeg execution tools."""
+"""Video production tools for direct renders and managed projects."""
 
 from __future__ import annotations
 
@@ -41,6 +41,70 @@ def _context() -> tuple[ToolExecutionContext, Any, Path, Path]:
     state_root.mkdir(parents=True, exist_ok=True)
     work_root.mkdir(parents=True, exist_ok=True)
     return context, project, state_root, work_root
+
+
+def _render_context() -> tuple[
+    ToolExecutionContext, Any | None, Path, Path, Path,
+]:
+    """Resolve one render scope without forcing every video into a Project."""
+    context = current_tool_execution()
+    if context is None:
+        raise ValueError("视频渲染只能在 Agent 工具执行现场中运行")
+    project = context.project_context
+    if project is not None:
+        if project.project_type != "video.production":
+            raise ValueError("当前项目不是 video.production 类型")
+        state_root = Path(project.state_root).expanduser().resolve()
+        work_root = (
+            Path(project.work_root).expanduser().resolve()
+            if project.work_root else (state_root / "work").resolve()
+        )
+        output_root = (state_root / "deliverables").resolve()
+    else:
+        if not str(context.workspace_root or "").strip():
+            raise ValueError("当前工具执行现场没有可用的 Agent Workspace")
+        state_root = Path(context.workspace_root).expanduser().resolve()
+        scope_id = str(context.session_id or context.turn_id or "current")
+        safe_scope = re.sub(r"[^A-Za-z0-9_-]+", "-", scope_id).strip("-")[:64]
+        work_root = (state_root / "work" / "video" / (safe_scope or "current")).resolve()
+        output_root = (
+            Path(context.output_root).expanduser().resolve()
+            if str(context.output_root or "").strip()
+            else (state_root / "outputs").resolve()
+        )
+        for candidate in (work_root, output_root):
+            try:
+                candidate.relative_to(state_root)
+            except ValueError as exc:
+                raise ValueError("视频工作目录越过 Agent Workspace 边界") from exc
+    state_root.mkdir(parents=True, exist_ok=True)
+    work_root.mkdir(parents=True, exist_ok=True)
+    output_root.mkdir(parents=True, exist_ok=True)
+    return context, project, state_root, work_root, output_root
+
+
+def _resolve_video_media(
+    media_path: str,
+    *,
+    state_root: Path,
+    work_root: Path,
+) -> Path:
+    """Resolve a safe media reference returned by a video tool."""
+    relative = Path(str(media_path or ""))
+    if relative.is_absolute() or ".." in relative.parts or str(relative) in {"", "."}:
+        raise ValueError("media_path 必须是视频工具返回的具体文件相对路径")
+    candidates = ((work_root / relative).resolve(), (state_root / relative).resolve())
+    for candidate, boundary in ((candidates[0], work_root), (candidates[1], state_root)):
+        try:
+            candidate.relative_to(boundary.resolve())
+        except ValueError:
+            continue
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(
+        f"视频媒体文件不存在: {media_path}。请原样使用视频工具返回的 media_path；"
+        "该参数必须指向具体文件，不能传目录、`.` 或绝对路径。"
+    )
 
 
 def _within(root: Path, relative: str, *, must_exist: bool = False) -> Path:
@@ -316,13 +380,13 @@ def save_video_storyboard(storyboard_json: str) -> str:
 @tool(
     name="stage_video_asset",
     description=(
-        "把当前消息中的媒体附件复制进当前视频项目工作区。必须使用 attachment_id，"
+        "把当前消息中的媒体附件复制进当前视频工作区。必须使用 attachment_id，"
         "不能传本机绝对路径。后续工具必须原样使用返回的 media_path；"
         "不要传目录、`.`、本机绝对路径，也不要再用 Shell 或 Glob 搜索文件。"
     ),
 )
 def stage_video_asset(attachment_id: str, destination: str = "") -> str:
-    context, project, state_root, work_root = _context()
+    context, project, state_root, work_root, _output_root = _render_context()
     attachment = next(
         (item for item in context.attachments if str(item.get("id")) == attachment_id),
         None,
@@ -337,7 +401,7 @@ def stage_video_asset(attachment_id: str, destination: str = "") -> str:
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, target)
     project_asset_id = ""
-    if context.project_service is not None:
+    if project is not None and context.project_service is not None:
         from xiaomei_brain.projects import ProjectAssetRole
 
         asset = context.project_service.register_asset(
@@ -360,6 +424,7 @@ def stage_video_asset(attachment_id: str, destination: str = "") -> str:
         "attachment_id": attachment_id,
         "media_path": target.relative_to(work_root).as_posix(),
         "project_asset_id": project_asset_id,
+        "mode": "project" if project is not None else "direct",
         "name": target.name,
         "size": target.stat().st_size,
         "next_actions": {
@@ -376,14 +441,18 @@ def stage_video_asset(attachment_id: str, destination: str = "") -> str:
 @tool(
     name="inspect_video_media",
     description=(
-        "使用 FFprobe 检查当前视频项目中的一个媒体文件，返回格式、时长、分辨率、帧率和音视频流。"
-        "media_path 必须是 stage_video_asset 返回的 media_path 原值，例如 clips/shot-001.mp4；"
+        "使用 FFprobe 检查视频工具已登记的一个媒体文件，返回格式、时长、分辨率、帧率和音视频流。"
+        "media_path 必须是 stage_video_asset 或 render_video 返回的 media_path 原值；"
         "它必须指向文件，不能传目录、`.` 或本机绝对路径。"
     ),
 )
 def inspect_video_media(media_path: str) -> str:
-    _context_value, _project, _state_root, work_root = _context()
-    source = _within(work_root, media_path, must_exist=True)
+    _context_value, _project, state_root, work_root, _output_root = _render_context()
+    source = _resolve_video_media(
+        media_path,
+        state_root=state_root,
+        work_root=work_root,
+    )
     result = _run([
         _executable("ffprobe"),
         "-v", "error",
@@ -393,7 +462,10 @@ def inspect_video_media(media_path: str) -> str:
         str(source),
     ], timeout=60)
     payload = json.loads(result.stdout or "{}")
-    payload["media_path"] = source.relative_to(work_root).as_posix()
+    try:
+        payload["media_path"] = source.relative_to(work_root).as_posix()
+    except ValueError:
+        payload["media_path"] = source.relative_to(state_root).as_posix()
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -838,10 +910,11 @@ def _normalize_video_spec(
 @tool(
     name="render_video",
     description=(
-        "根据结构化 VideoSpec 使用 Remotion 渲染当前视频项目，适合企业宣传片、数据动画、图文短视频和已有素材的可编程编排。"
+        "根据结构化 VideoSpec 使用 Remotion 直接渲染视频，适合企业宣传片、数据动画、图文短视频和已有素材的可编程编排。"
         "video_spec 是 JSON 对象字符串，必须包含 scenes 数组；场景支持 title、text、image、video、metrics、quote。"
         "图片或视频场景通过 asset_path 引用项目工作区内的真实相对路径；全局可通过 narration_path 和 music_path 引用口播、音乐。"
-        "工具输出 H.264 MP4，并登记 VideoSpec、真实媒体信息和项目交付资产。Remotion 运行组件由能力安装器统一准备并由本机全部 Agent 共享。"
+        "工具输出 H.264 MP4 和真实媒体信息；当前会话已进入视频 Project 时同时登记项目资产，否则直接写入 Agent Workspace 产物目录。"
+        "Remotion 运行组件由能力安装器统一准备并由本机全部 Agent 共享。"
     ),
 )
 def render_video(
@@ -851,7 +924,7 @@ def render_video(
     height: int = 1080,
     fps: int = 30,
 ) -> str:
-    context, project, state_root, work_root = _context()
+    context, project, state_root, work_root, output_root = _render_context()
     try:
         raw = json.loads(video_spec)
     except json.JSONDecodeError as exc:
@@ -876,7 +949,7 @@ def render_video(
     safe_name = Path(filename).name
     if Path(safe_name).suffix.lower() != ".mp4":
         safe_name = f"{Path(safe_name).stem}.mp4"
-    target = _within(state_root / "deliverables", safe_name)
+    target = _within(output_root, safe_name)
     target.parent.mkdir(parents=True, exist_ok=True)
     render_args = [
         _executable("node"),
@@ -922,7 +995,7 @@ def render_video(
 
     spec_asset_id = ""
     project_asset_id = ""
-    if context.project_service is not None:
+    if project is not None and context.project_service is not None:
         from xiaomei_brain.projects import ProjectAssetRole
 
         actor = _project_actor(context)
@@ -953,7 +1026,9 @@ def render_video(
         project_asset_id = asset.id
     return json.dumps({
         "status": "rendered",
+        "mode": "project" if project is not None else "direct",
         "output_path": str(target),
+        "media_path": target.relative_to(state_root).as_posix(),
         "spec_path": spec_path.relative_to(work_root).as_posix(),
         "spec_asset_id": spec_asset_id,
         "project_asset_id": project_asset_id,

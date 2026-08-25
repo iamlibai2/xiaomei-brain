@@ -260,13 +260,38 @@ def test_uninstall_detaches_all_agents_and_keeps_imported_skills_hidden(tmp_path
         service.activate(
             "xiaomei.sample-analysis", "1.0.0", installed["package"]["sha256"],
         )
+    runtime_root = tmp_path / "runtime/capabilities/xiaomei.sample-analysis/sample-1.0.0"
+    runtime_root.mkdir(parents=True)
+    (runtime_root / "runtime.txt").write_text("shared", encoding="utf-8")
 
     result = xiaomei.uninstall("xiaomei.sample-analysis")
 
     assert result["affected_agents"] == ["xiaomei", "xiaoming"]
     assert result["removed_versions"] == ["1.0.0"]
+    assert result["runtime"]["removed"] is True
     assert xiaomei.list_packages() == []
     assert xiaoming.list_packages() == []
     assert xiaomei.inactive_skill_names() == {"sample-analysis"}
     assert xiaoming.inactive_skill_names() == {"sample-analysis"}
     assert not (tmp_path / "capability-packages" / "installed" / "xiaomei.sample-analysis").exists()
+    assert not (tmp_path / "runtime" / "capabilities" / "xiaomei.sample-analysis").exists()
+
+
+def test_uninstall_does_not_detach_agent_while_runtime_is_installing(tmp_path: Path):
+    service = CapabilityPackageService(base_dir=tmp_path, agent_id="test")
+    installed = service.install(build_installable_package(), file_name="sample.xmcap")
+    service.activate(
+        "xiaomei.sample-analysis",
+        "1.0.0",
+        installed["package"]["sha256"],
+    )
+    runtime_root = tmp_path / "runtime/capabilities/xiaomei.sample-analysis"
+    runtime_root.mkdir(parents=True)
+    (runtime_root / ".sample-1.0.0.install.lock").write_text("", encoding="utf-8")
+
+    with pytest.raises(CapabilityPackageError, match="仍在安装中"):
+        service.uninstall("xiaomei.sample-analysis")
+
+    lock = json.loads((tmp_path / "test/capabilities.lock").read_text(encoding="utf-8"))
+    assert lock["packages"]["xiaomei.sample-analysis"]["enabled"] is True
+    assert service.get_installed("xiaomei.sample-analysis", "1.0.0") is not None

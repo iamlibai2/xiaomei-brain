@@ -1,8 +1,8 @@
 id: video_production
 name: 视频制作
-summary: 通过项目化流程完成视频策划、分镜、素材整理、技术检查、合成和交付
+summary: 直接完成轻量视频，并通过 Project 持续完成复杂视频制作
 category: creative
-version: "1.1.2"
+version: "1.1.3"
 source: xiaomei.video-production
 
 examples:
@@ -12,16 +12,10 @@ examples:
 
 requirements:
   tools:
-    - target: accept_assignment
-      label: 后台委托执行
-    - target: create_project
-      label: 项目工作现场
-    - target: review_project
-      label: 项目复盘
-    - target: apply_project_process_template
-      label: 交付标准应用
-    - target: submit_process_stage
-      label: 交付阶段提交
+    - target: render_video
+      label: Remotion 视频渲染
+    - target: present_artifacts
+      label: 视频产物交付
   executables:
     - target: ffmpeg
       label: FFmpeg 媒体合成
@@ -45,8 +39,12 @@ components:
   - id: skill_video_production
     kind: skill
     target: video-production
-    label: 视频制作工作方法
+    label: 轻量视频制作方法
     required: true
+  - id: skill_video_project_production
+    kind: skill
+    target: video-project-production
+    label: 复杂视频项目制作方法
   - id: tool_initialize_video_project
     kind: tool
     target: initialize_video_project
@@ -80,18 +78,22 @@ components:
     label: 结构化可编程视频渲染
 
 outcomes:
+  - id: direct_video
+    name: 快速视频
+    description: 不创建 Project，直接将结构化 VideoSpec 渲染并交付为 MP4
+    components: [plugin_video_production, skill_video_production, tool_stage_video_asset, tool_render_video]
   - id: production_blueprint
     name: 视频制作蓝图
     description: 形成可继续执行的需求简报、适合当前目标的阶段地图和结构化分镜
-    components: [plugin_video_production, skill_video_production, tool_initialize_video_project, tool_save_video_storyboard]
+    components: [plugin_video_production, skill_video_project_production, tool_initialize_video_project, tool_save_video_storyboard]
   - id: prepared_assets
     name: 可追踪的项目素材
     description: 将当前附件安全纳入项目并形成真实媒体技术信息和联系表
-    components: [plugin_video_production, skill_video_production, tool_stage_video_asset, tool_inspect_video_media, tool_create_video_contact_sheet]
+    components: [plugin_video_production, skill_video_project_production, tool_stage_video_asset, tool_inspect_video_media, tool_create_video_contact_sheet]
   - id: composed_video
     name: 合成视频
     description: 按镜头顺序合并画面，并可加入口播、音乐和字幕，输出 MP4
-    components: [plugin_video_production, skill_video_production, tool_compose_video_timeline]
+    components: [plugin_video_production, skill_video_project_production, tool_compose_video_timeline]
   - id: programmable_video
     name: 可编程视频
     description: 将结构化 VideoSpec、项目图片、视频、口播和音乐通过 Remotion 渲染为可重复修改的 MP4

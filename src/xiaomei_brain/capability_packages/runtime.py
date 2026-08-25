@@ -38,6 +38,51 @@ class CapabilityRuntimeInstaller:
         ]
         return self._aggregate(statuses)
 
+    def remove_package(self, package_id: str) -> dict[str, Any]:
+        """Remove every runtime owned by one capability package.
+
+        Runtime directories are shared by local Agents, so this is only called
+        when the shared package itself is uninstalled. An active preparation is
+        rejected instead of racing the installer and silently recreating files
+        after the uninstall returns.
+        """
+        package_id = str(package_id).strip()
+        runtime_root = (self.root / package_id).resolve()
+        shared_root = self.root.resolve()
+        if runtime_root.parent != shared_root:
+            raise RuntimeError("能力运行组件路径无效")
+
+        with self._thread_lock:
+            preparing = any(
+                key[0] == package_id and thread.is_alive()
+                for key, thread in self._threads.items()
+            )
+        if preparing or self._has_active_install_lock(runtime_root):
+            raise RuntimeError("运行组件仍在安装中，请安装结束后再卸载能力包")
+
+        removed = runtime_root.exists()
+        if removed:
+            try:
+                shutil.rmtree(runtime_root)
+            except OSError as exc:
+                raise RuntimeError(f"共享运行组件清理失败：{exc}") from exc
+        return {"removed": removed, "path": str(runtime_root)}
+
+    @staticmethod
+    def _has_active_install_lock(runtime_root: Path) -> bool:
+        if not runtime_root.is_dir():
+            return False
+        for lock_path in runtime_root.glob(".*.install.lock"):
+            try:
+                if time.time() - lock_path.stat().st_mtime <= 3600:
+                    return True
+                lock_path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+        return False
+
     def start_prepare_all(
         self,
         *,

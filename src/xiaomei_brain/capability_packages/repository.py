@@ -304,6 +304,11 @@ class CapabilityPackageService:
                 skill_names.update(self._package_skill_names(installed))
                 cache_hashes.add(installed.sha256)
 
+            try:
+                runtime = self._runtime_installer.remove_package(package_id)
+            except RuntimeError as exc:
+                raise CapabilityPackageError(str(exc)) from exc
+
             affected_agents: list[str] = []
             agent_locks = list(self._iter_agent_locks())
             for lock_path, lock in agent_locks:
@@ -322,11 +327,6 @@ class CapabilityPackageService:
             if package_root.parent != installed_root:
                 raise CapabilityPackageError("能力包安装路径无效")
             shutil.rmtree(package_root)
-            runtime_root = (self.base_dir / "runtime" / "capabilities" / package_id).resolve()
-            capability_runtime_root = (self.base_dir / "runtime" / "capabilities").resolve()
-            if runtime_root.parent != capability_runtime_root:
-                raise CapabilityPackageError("能力运行组件路径无效")
-            shutil.rmtree(runtime_root, ignore_errors=True)
             for sha256 in cache_hashes:
                 try:
                     (self.cache_dir / f"{sha256}.xmcap").unlink()
@@ -337,6 +337,7 @@ class CapabilityPackageService:
                 "package_id": package_id,
                 "affected_agents": sorted(set(affected_agents)),
                 "removed_versions": sorted(item.version for item in installed_versions),
+                "runtime": runtime,
             }
 
     def list_packages(self) -> list[dict[str, Any]]:

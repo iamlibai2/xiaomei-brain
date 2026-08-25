@@ -116,7 +116,7 @@ def test_installed_video_package_loads_complete_runtime(tmp_path, monkeypatch):
     installed = service.install(archive.read_bytes(), file_name=archive.name)
     service.activate(
         "xiaomei.video-production",
-        "1.1.2",
+        "1.1.3",
         installed["package"]["sha256"],
     )
 
@@ -140,8 +140,8 @@ def test_installed_video_package_loads_complete_runtime(tmp_path, monkeypatch):
     }
     assert [definition.id for definition in definitions] == ["video_production"]
     assert {item.target for item in definitions[0].requirements} >= {
-        "accept_assignment",
-        "create_project",
+        "render_video",
+        "present_artifacts",
         "ffmpeg",
         "ffprobe",
     }
@@ -150,12 +150,19 @@ def test_installed_video_package_loads_complete_runtime(tmp_path, monkeypatch):
         ("video-fast-3", 3),
     ]
     assert len(directories["skills"]) == 1
-    installed_skill = Path(directories["skills"][0]) / "video-production" / "SKILL.md"
-    assert installed_skill.is_file()
-    skill_text = installed_skill.read_text(encoding="utf-8")
-    assert "  - review_project" in skill_text
+    skill_root = Path(directories["skills"][0])
+    direct_skill = (skill_root / "video-production" / "SKILL.md").read_text(
+        encoding="utf-8",
+    )
+    project_skill = (
+        skill_root / "video-project-production" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert "  - render_video" in direct_skill
+    assert "  - present_artifacts" in direct_skill
+    assert "  - create_project" not in direct_skill
+    assert "  - review_project" in project_skill
     for tool_name in {tool.name for tool in registry.get_agent_tools()}:
-        assert f"  - {tool_name}" in skill_text
+        assert f"  - {tool_name}" in project_skill
 
 
 def test_video_spec_normalization_stages_project_media(tmp_path):
@@ -291,6 +298,105 @@ def test_video_tools_explain_that_project_must_be_created_first():
             brief="测试视频",
             target_duration=6,
         )
+
+
+def test_render_video_runs_directly_in_agent_workspace(tmp_path, monkeypatch):
+    module = _load_tool_module()
+    workspace = tmp_path / "workspace"
+    outputs = workspace / "outputs"
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+
+    monkeypatch.setattr(module, "_require_remotion_runtime", lambda: runtime)
+    monkeypatch.setattr(module, "_executable", lambda name: name)
+
+    def fake_run(args, **_kwargs):
+        if args[0] == "node":
+            target = Path(args[args.index("--output") + 1])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"mp4")
+            return subprocess.CompletedProcess(args, 0, '{"ok": true}\n', "")
+        return subprocess.CompletedProcess(
+            args,
+            0,
+            json.dumps({
+                "format": {"duration": "6.000000", "size": "3"},
+                "streams": [{
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "r_frame_rate": "30/1",
+                }],
+            }),
+            "",
+        )
+
+    monkeypatch.setattr(module, "_run", fake_run)
+    with bind_tool_execution(
+        tool_call_id="call_direct",
+        tool_name="render_video",
+        arguments={},
+        artifact_callback=None,
+        session_id="session_direct",
+        workspace_root=str(workspace),
+        output_root=str(outputs),
+    ):
+        rendered = json.loads(module.render_video.execute(
+            video_spec=json.dumps({
+                "scenes": [{
+                    "id": "intro",
+                    "type": "title",
+                    "duration": 6,
+                    "title": "直接渲染",
+                }],
+            }, ensure_ascii=False),
+            filename="direct.mp4",
+        ))
+        inspected = json.loads(module.inspect_video_media.execute(
+            media_path=rendered["media_path"],
+        ))
+
+    assert rendered["mode"] == "direct"
+    assert rendered["project_asset_id"] == ""
+    assert rendered["media_path"] == "outputs/direct.mp4"
+    assert Path(rendered["output_path"]).read_bytes() == b"mp4"
+    assert (workspace / "work/video/session_direct/script/video-spec.json").is_file()
+    assert inspected["media_path"] == "outputs/direct.mp4"
+
+
+def test_stage_video_asset_runs_directly_in_agent_workspace(tmp_path):
+    module = _load_tool_module()
+    workspace = tmp_path / "workspace"
+    source = tmp_path / "incoming" / "logo.png"
+    source.parent.mkdir()
+    source.write_bytes(b"logo")
+
+    with bind_tool_execution(
+        tool_call_id="call_stage_direct",
+        tool_name="stage_video_asset",
+        arguments={},
+        artifact_callback=None,
+        session_id="session_direct",
+        workspace_root=str(workspace),
+        attachments=({
+            "id": "attachment_1",
+            "name": "logo.png",
+            "mime_type": "image/png",
+            "local_path": str(source),
+        },),
+    ):
+        staged = json.loads(module.stage_video_asset.execute(
+            attachment_id="attachment_1",
+            destination="visual/logo.png",
+        ))
+
+    assert staged["mode"] == "direct"
+    assert staged["project_asset_id"] == ""
+    assert staged["media_path"] == "visual/logo.png"
+    assert (
+        workspace / "work/video/session_direct/visual/logo.png"
+    ).read_bytes() == b"logo"
 
 
 def test_stage_asset_copies_only_current_attachment_into_project(tmp_path):

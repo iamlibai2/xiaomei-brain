@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from xiaomei_brain.capability_packages.runtime import CapabilityRuntimeInstaller
 
 
@@ -85,3 +87,36 @@ def test_failed_runtime_can_be_prepared_again(tmp_path, monkeypatch):
     assert "network unavailable" in failed["error"]
     assert recovered["state"] == "ready"
     assert attempts == 2
+
+
+def test_remove_package_deletes_shared_runtime_tree(tmp_path):
+    installer = CapabilityRuntimeInstaller(tmp_path / "host")
+    runtime = (
+        tmp_path
+        / "host/runtime/capabilities/xiaomei.video-production/remotion-4.0.514"
+    )
+    (runtime / "node_modules/remotion").mkdir(parents=True)
+    (runtime / "node_modules/remotion/package.json").write_text(
+        '{"version":"4.0.514"}',
+        encoding="utf-8",
+    )
+
+    result = installer.remove_package("xiaomei.video-production")
+
+    assert result == {
+        "removed": True,
+        "path": str((tmp_path / "host/runtime/capabilities/xiaomei.video-production").resolve()),
+    }
+    assert not runtime.parent.exists()
+
+
+def test_remove_package_refuses_active_runtime_install(tmp_path):
+    installer = CapabilityRuntimeInstaller(tmp_path / "host")
+    runtime_root = tmp_path / "host/runtime/capabilities/xiaomei.video-production"
+    runtime_root.mkdir(parents=True)
+    (runtime_root / ".remotion-4.0.514.install.lock").write_text("", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="仍在安装中"):
+        installer.remove_package("xiaomei.video-production")
+
+    assert runtime_root.exists()
