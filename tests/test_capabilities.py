@@ -156,9 +156,12 @@ def test_builtin_manifests_describe_user_facing_capabilities():
         "feishu_office",
         "gmail",
         "image_generation",
+        "music_generation",
         "office_documents",
         "qq_mail",
+        "speech_generation",
         "visualize",
+        "web_browser",
         "web_search",
     ]
     office = next(item for item in definitions if item.id == "office_documents")
@@ -174,6 +177,18 @@ def test_builtin_manifests_describe_user_facing_capabilities():
     assert [(item.kind, item.target, item.required) for item in data.requirements] == [
         ("capability", "office_documents", False),
     ]
+    speech = next(item for item in definitions if item.id == "speech_generation")
+    assert {outcome.id for outcome in speech.outcomes} == {
+        "local_speech_file",
+        "cloud_speech_file",
+    }
+    assert {component.target for component in speech.components} == {
+        "vox_speak_to_file",
+        "speak_to_file",
+    }
+    music = next(item for item in definitions if item.id == "music_generation")
+    assert [component.target for component in music.components] == ["generate_music"]
+    assert music.components[0].required is True
 
 
 def test_data_analysis_capability_is_backed_by_real_plugin_tool_and_skill():
@@ -559,9 +574,12 @@ def test_agent_exposes_read_only_capability_queries():
         "feishu_office",
         "gmail",
         "image_generation",
+        "music_generation",
         "office_documents",
         "qq_mail",
+        "speech_generation",
         "visualize",
+        "web_browser",
         "web_search",
     ]
     assert office is not None

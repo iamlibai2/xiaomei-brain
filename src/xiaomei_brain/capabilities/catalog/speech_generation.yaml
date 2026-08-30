@@ -1,0 +1,47 @@
+id: speech_generation
+name: 语音生成
+summary: 将文案生成可保存的口播、旁白和配音音频文件
+category: media
+version: "1.0.0"
+source: xiaomei-brain
+
+examples:
+  - 把这段文案生成中文口播文件
+  - 为宣传视频制作旁白音频
+  - 将这段文字配成自然的人声
+
+aliases:
+  - TTS
+  - 文本转语音
+  - 语音合成
+  - 口播生成
+  - 旁白生成
+  - 配音
+
+components:
+  - id: tool_vox_speak_to_file
+    kind: tool
+    target: vox_speak_to_file
+    label: 本机语音生成
+    setup_section: media
+  - id: tool_speak_to_file
+    kind: tool
+    target: speak_to_file
+    label: MiniMax 语音生成
+    setup_section: media
+
+outcomes:
+  - id: local_speech_file
+    name: 本机口播与旁白
+    description: 使用当前可用的本机语音模型，将文案生成可供视频使用的口播、旁白或配音文件
+    examples:
+      - 生成一段中文企业宣传片口播
+      - 把这段旁白保存为 WAV 文件
+    components: [tool_vox_speak_to_file]
+  - id: cloud_speech_file
+    name: 云端口播与旁白
+    description: 使用已配置的云端语音服务，将文案生成带音色、语速和情感控制的口播或配音文件
+    examples:
+      - 用 MiniMax 生成一段温暖的中文旁白
+      - 生成带指定音色和语速的配音文件
+    components: [tool_speak_to_file]

@@ -15,12 +15,17 @@ from xiaomei_brain.tools.base import tool
 from xiaomei_brain.tools.execution_context import (
     ToolExecutionContext,
     current_tool_execution,
+    resolve_current_workspace_asset,
 )
 
 
 WORK_DIRECTORIES = (
     "script", "storyboard", "visual", "motion", "audio", "subtitles", "tmp",
 )
+
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
+VIDEO_SUFFIXES = (".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv")
+AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac")
 
 
 def _context() -> tuple[ToolExecutionContext, Any, Path, Path]:
@@ -808,6 +813,78 @@ def _safe_remotion_media(
     return relative.as_posix()
 
 
+def _materialize_workspace_media(
+    asset_id: str,
+    *,
+    workspace_id: str,
+    work_root: Path,
+    public_root: Path,
+    allowed_suffixes: tuple[str, ...],
+) -> tuple[str, dict[str, str]]:
+    """Resolve one authorized Workspace Asset into the current render scope."""
+    item = resolve_current_workspace_asset(
+        asset_id,
+        workspace_id=workspace_id,
+        allowed_suffixes=allowed_suffixes,
+    )
+    source = Path(str(item.get("local_path") or "")).resolve(strict=True)
+    resolved_id = str(item.get("workspace_asset_id") or item.get("id") or asset_id).strip()
+    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "-", resolved_id).strip("-")[:80]
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", source.name).strip(".-")
+    if not safe_name:
+        safe_name = f"media{source.suffix.lower()}"
+    relative = Path("assets") / "workspace" / (safe_id or "asset") / safe_name
+    target = _within(work_root, relative.as_posix())
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target.unlink()
+    try:
+        os.link(source, target)
+    except OSError:
+        shutil.copy2(source, target)
+    media_path = _safe_remotion_media(work_root, public_root, relative.as_posix())
+    source_ref = {
+        "assetId": resolved_id,
+        "workspaceId": str(item.get("workspace_id") or workspace_id or "").strip(),
+        "name": str(item.get("name") or source.name),
+        "mimeType": str(item.get("mime_type") or ""),
+    }
+    return media_path, {key: value for key, value in source_ref.items() if value}
+
+
+def _resolve_spec_media(
+    raw: dict[str, Any],
+    *,
+    path_keys: tuple[str, ...],
+    asset_keys: tuple[str, ...],
+    workspace_id: str,
+    work_root: Path,
+    public_root: Path,
+    allowed_suffixes: tuple[str, ...],
+) -> tuple[str, dict[str, str] | None]:
+    asset_id = next(
+        (str(raw.get(key) or "").strip() for key in asset_keys if raw.get(key)),
+        "",
+    )
+    path = next(
+        (str(raw.get(key) or "").strip() for key in path_keys if raw.get(key)),
+        "",
+    )
+    if asset_id and path:
+        raise ValueError("同一媒体只能使用 asset_id 或相对路径，不能同时提供")
+    if asset_id:
+        return _materialize_workspace_media(
+            asset_id,
+            workspace_id=str(raw.get("workspace_id") or raw.get("workspaceId") or workspace_id),
+            work_root=work_root,
+            public_root=public_root,
+            allowed_suffixes=allowed_suffixes,
+        )
+    if path:
+        return _safe_remotion_media(work_root, public_root, path), None
+    return "", None
+
+
 def _normalize_video_spec(
     raw: Any,
     *,
@@ -825,6 +902,7 @@ def _normalize_video_spec(
     if len(raw_scenes) > 100:
         raise ValueError("第一版一次最多渲染 100 个场景")
 
+    workspace_id = str(raw.get("workspace_id") or raw.get("workspaceId") or "").strip()
     scenes: list[dict[str, Any]] = []
     seen: set[str] = set()
     for index, item in enumerate(raw_scenes, start=1):
@@ -861,13 +939,22 @@ def _normalize_video_spec(
         ):
             if key in item:
                 normalized[key] = item[key]
-        asset_path = str(item.get("asset_path") or item.get("assetPath") or "").strip()
+        suffixes = IMAGE_SUFFIXES if scene_type == "image" else VIDEO_SUFFIXES
+        asset_path, source_ref = _resolve_spec_media(
+            item,
+            path_keys=("asset_path", "assetPath"),
+            asset_keys=("asset_id", "assetId"),
+            workspace_id=workspace_id,
+            work_root=work_root,
+            public_root=public_root,
+            allowed_suffixes=suffixes,
+        )
         if asset_path:
-            normalized["assetPath"] = _safe_remotion_media(
-                work_root, public_root, asset_path,
-            )
+            normalized["assetPath"] = asset_path
+            if source_ref is not None:
+                normalized["sourceAsset"] = source_ref
         elif scene_type in {"image", "video"}:
-            raise ValueError(f"场景 {scene_id} 缺少 asset_path")
+            raise ValueError(f"场景 {scene_id} 缺少 asset_id 或 asset_path")
         metrics = item.get("metrics")
         if metrics is not None:
             if not isinstance(metrics, list) or len(metrics) > 12:
@@ -894,13 +981,23 @@ def _normalize_video_spec(
         "accentColor": str(raw.get("accent_color") or raw.get("accentColor") or "#39d39f"),
         "scenes": scenes,
     }
-    for source_key, target_key, default_volume in (
-        ("narration_path", "narrationPath", 1.0),
-        ("music_path", "musicPath", 0.18),
+    for path_keys, asset_keys, target_key, source_target_key, default_volume in (
+        (("narration_path", "narrationPath"), ("narration_asset_id", "narrationAssetId"), "narrationPath", "narrationSourceAsset", 1.0),
+        (("music_path", "musicPath"), ("music_asset_id", "musicAssetId"), "musicPath", "musicSourceAsset", 0.18),
     ):
-        value = str(raw.get(source_key) or raw.get(target_key) or "").strip()
+        value, source_ref = _resolve_spec_media(
+            raw,
+            path_keys=path_keys,
+            asset_keys=asset_keys,
+            workspace_id=workspace_id,
+            work_root=work_root,
+            public_root=public_root,
+            allowed_suffixes=AUDIO_SUFFIXES,
+        )
         if value:
-            result[target_key] = _safe_remotion_media(work_root, public_root, value)
+            result[target_key] = value
+            if source_ref is not None:
+                result[source_target_key] = source_ref
             volume_key = "narrationVolume" if target_key == "narrationPath" else "musicVolume"
             snake_volume = "narration_volume" if target_key == "narrationPath" else "music_volume"
             result[volume_key] = min(max(float(raw.get(snake_volume, default_volume)), 0.0), 2.0)
@@ -912,7 +1009,8 @@ def _normalize_video_spec(
     description=(
         "根据结构化 VideoSpec 使用 Remotion 直接渲染视频，适合企业宣传片、数据动画、图文短视频和已有素材的可编程编排。"
         "video_spec 是 JSON 对象字符串，必须包含 scenes 数组；场景支持 title、text、image、video、metrics、quote。"
-        "图片或视频场景通过 asset_path 引用项目工作区内的真实相对路径；全局可通过 narration_path 和 music_path 引用口播、音乐。"
+        "图片或视频优先通过受控 Workspace Asset 的 asset_id 引用，也可通过 asset_path 引用当前视频工作区内已暂存的相对路径；"
+        "口播和音乐对应使用 narration_asset_id、music_asset_id，或已暂存的 narration_path、music_path。"
         "工具输出 H.264 MP4 和真实媒体信息；当前会话已进入视频 Project 时同时登记项目资产，否则直接写入 Agent Workspace 产物目录。"
         "Remotion 运行组件由能力安装器统一准备并由本机全部 Agent 共享。"
     ),
@@ -988,10 +1086,16 @@ def render_video(
         "actual_duration": actual_duration,
         "has_video": any(item.get("codec_type") == "video" for item in streams),
         "has_audio": any(item.get("codec_type") == "audio" for item in streams),
+        "audio_expected": bool(
+            normalized.get("narrationPath") or normalized.get("musicPath")
+        ),
         "width": width,
         "height": height,
         "fps": fps,
     }
+    evidence["audio_matches_spec"] = (
+        not evidence["audio_expected"] or evidence["has_audio"]
+    )
 
     spec_asset_id = ""
     project_asset_id = ""

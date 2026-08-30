@@ -116,7 +116,7 @@ def test_installed_video_package_loads_complete_runtime(tmp_path, monkeypatch):
     installed = service.install(archive.read_bytes(), file_name=archive.name)
     service.activate(
         "xiaomei.video-production",
-        "1.1.3",
+        "1.1.5",
         installed["package"]["sha256"],
     )
 
@@ -139,6 +139,21 @@ def test_installed_video_package_loads_complete_runtime(tmp_path, monkeypatch):
         "render_video",
     }
     assert [definition.id for definition in definitions] == ["video_production"]
+    outcomes = {item.id: item for item in definitions[0].outcomes}
+    assert outcomes["direct_video"].components == (
+        "plugin_video_production",
+        "skill_video_production",
+        "tool_stage_video_asset",
+        "tool_render_video",
+    )
+    assert "tool_initialize_video_project" not in outcomes["direct_video"].components
+    assert "tool_save_video_storyboard" not in outcomes["direct_video"].components
+    assert outcomes["production_blueprint"].components == (
+        "plugin_video_production",
+        "skill_video_project_production",
+        "tool_initialize_video_project",
+        "tool_save_video_storyboard",
+    )
     assert {item.target for item in definitions[0].requirements} >= {
         "render_video",
         "present_artifacts",
@@ -160,6 +175,10 @@ def test_installed_video_package_loads_complete_runtime(tmp_path, monkeypatch):
     assert "  - render_video" in direct_skill
     assert "  - present_artifacts" in direct_skill
     assert "  - create_project" not in direct_skill
+    assert "图片生成" in direct_skill
+    assert "语音生成" in direct_skill
+    assert "音乐生成" in direct_skill
+    assert "不得在任务执行过程中调用 pip、npm、winget" in direct_skill
     assert "  - review_project" in project_skill
     for tool_name in {tool.name for tool in registry.get_agent_tools()}:
         assert f"  - {tool_name}" in project_skill
@@ -200,6 +219,115 @@ def test_video_spec_normalization_stages_project_media(tmp_path):
     assert normalized["accentColor"] == "#22cc88"
     assert normalized["scenes"][1]["assetPath"] == "visual/product.png"
     assert (public_root / "visual/product.png").read_bytes() == b"image"
+
+
+def test_video_spec_resolves_controlled_workspace_assets(tmp_path):
+    module = _load_tool_module()
+    work_root = tmp_path / "work"
+    public_root = work_root / "tmp/remotion-public"
+    image = tmp_path / "managed" / "product hero.png"
+    music = tmp_path / "managed" / "brand.mp3"
+    image.parent.mkdir(parents=True)
+    image.write_bytes(b"image")
+    music.write_bytes(b"music")
+    assets = {
+        "asset_image": (image, "image/png"),
+        "asset_music": (music, "audio/mpeg"),
+    }
+
+    def resolve_asset(asset_id, **kwargs):
+        path, mime_type = assets[asset_id]
+        assert kwargs["person_id"] == "person_1"
+        assert kwargs["session_id"] == "session_1"
+        assert kwargs["workspace_id"] == "workspace_1"
+        return {
+            "id": asset_id,
+            "workspace_asset_id": asset_id,
+            "workspace_id": "workspace_1",
+            "name": path.name,
+            "mime_type": mime_type,
+            "local_path": str(path),
+        }
+
+    with bind_tool_execution(
+        tool_call_id="call_assets",
+        tool_name="render_video",
+        arguments={},
+        artifact_callback=None,
+        person_id="person_1",
+        session_id="session_1",
+        workspace_asset_resolver=resolve_asset,
+    ):
+        normalized = module._normalize_video_spec(
+            {
+                "workspace_id": "workspace_1",
+                "music_asset_id": "asset_music",
+                "scenes": [{
+                    "id": "product",
+                    "type": "image",
+                    "duration": 3,
+                    "asset_id": "asset_image",
+                }],
+            },
+            work_root=work_root,
+            public_root=public_root,
+            width=1920,
+            height=1080,
+            fps=30,
+        )
+
+    scene = normalized["scenes"][0]
+    assert scene["assetPath"].startswith("assets/workspace/asset_image/")
+    assert scene["sourceAsset"] == {
+        "assetId": "asset_image",
+        "workspaceId": "workspace_1",
+        "name": "product hero.png",
+        "mimeType": "image/png",
+    }
+    assert normalized["musicSourceAsset"]["assetId"] == "asset_music"
+    assert (public_root / scene["assetPath"]).read_bytes() == b"image"
+    assert (public_root / normalized["musicPath"]).read_bytes() == b"music"
+
+
+def test_video_spec_rejects_wrong_workspace_asset_media_type(tmp_path):
+    module = _load_tool_module()
+    document = tmp_path / "managed" / "not-an-image.pdf"
+    document.parent.mkdir(parents=True)
+    document.write_bytes(b"pdf")
+
+    with bind_tool_execution(
+        tool_call_id="call_bad_asset",
+        tool_name="render_video",
+        arguments={},
+        artifact_callback=None,
+        person_id="person_1",
+        session_id="session_1",
+        workspace_asset_resolver=lambda *_args, **_kwargs: {
+            "id": "asset_pdf",
+            "workspace_asset_id": "asset_pdf",
+            "workspace_id": "workspace_1",
+            "name": document.name,
+            "mime_type": "application/pdf",
+            "local_path": str(document),
+        },
+    ):
+        with pytest.raises(ValueError, match="format.*not supported"):
+            module._normalize_video_spec(
+                {
+                    "workspace_id": "workspace_1",
+                    "scenes": [{
+                        "id": "bad",
+                        "type": "image",
+                        "duration": 2,
+                        "asset_id": "asset_pdf",
+                    }],
+                },
+                work_root=tmp_path / "work",
+                public_root=tmp_path / "work/tmp/public",
+                width=1920,
+                height=1080,
+                fps=30,
+            )
 
 
 def test_remotion_runtime_is_shared_by_all_agents(tmp_path):

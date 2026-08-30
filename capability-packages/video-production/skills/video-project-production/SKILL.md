@@ -1,7 +1,7 @@
 ---
 name: video-project-production
 description: 以 Project 持续策划、制作、验收和交付复杂视频，适用于跨轮次、多素材、阶段确认或正式交付标准的视频任务
-version: 1.1.3
+version: 1.1.5
 tags: [video, project, storyboard, ffmpeg, remotion, production]
 requires_tools:
   - accept_assignment
@@ -178,7 +178,7 @@ VideoSpec 第一版结构：
   "background_color": "#0b1512",
   "text_color": "#f5fbf8",
   "accent_color": "#39d39f",
-  "music_path": "audio/background.mp3",
+  "music_asset_id": "asset_music_001",
   "music_volume": 0.18,
   "scenes": [
     {
@@ -194,7 +194,7 @@ VideoSpec 第一版结构：
       "id": "scene-002",
       "type": "image",
       "duration": 4,
-      "asset_path": "visual/product.png",
+      "asset_id": "asset_product_image_001",
       "title": "产品价值",
       "caption": "画面字幕",
       "fit": "cover"
@@ -213,7 +213,8 @@ VideoSpec 第一版结构：
 ```
 
 - 场景类型支持 `title`、`text`、`image`、`video`、`metrics`、`quote`。
-- `asset_path`、`music_path`、`narration_path` 必须使用当前视频项目工作区内已经登记或生成的相对路径。
+- 已进入 Workspace 的素材优先使用 `asset_id`、`music_asset_id`、`narration_asset_id`；`render_video` 会校验当前 Person 和 Workspace 的访问权并保存来源引用。
+- `asset_path`、`music_path`、`narration_path` 只用于当前视频项目工作区内已经暂存或生成的相对路径。
 - 图片生成、视频生成、TTS 和音乐服务只负责产生素材；`render_video` 负责把这些素材编排成统一成片。
 - 修改成片时优先修改已有 `script/video-spec.json` 的结构和素材引用，再重新调用 `render_video`，不要重新生成无关素材。
 - `render_video` 和 `compose_video_timeline` 可以并存：前者负责可编程画面与动画，后者适合已有完整镜头的直接剪接、字幕烧录和简单音轨混合。

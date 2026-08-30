@@ -2,7 +2,7 @@ id: video_production
 name: 视频制作
 summary: 直接完成轻量视频，并通过 Project 持续完成复杂视频制作
 category: creative
-version: "1.1.3"
+version: "1.1.5"
 source: xiaomei.video-production
 
 examples:
@@ -79,12 +79,18 @@ components:
 
 outcomes:
   - id: direct_video
-    name: 快速视频
-    description: 不创建 Project，直接将结构化 VideoSpec 渲染并交付为 MP4
+    name: 直接制作视频
+    description: 制作一次可完成的短视频、企业宣传片或图文动画；可组合图片、口播和音乐，直接渲染并交付 MP4，不创建 Project
+    examples:
+      - 制作一个包含图片、口播和音乐的 20 秒企业宣传视频
+      - 直接生成一段十秒产品介绍视频
     components: [plugin_video_production, skill_video_production, tool_stage_video_asset, tool_render_video]
   - id: production_blueprint
-    name: 视频制作蓝图
-    description: 形成可继续执行的需求简报、适合当前目标的阶段地图和结构化分镜
+    name: 复杂视频项目蓝图
+    description: 仅用于用户明确要求项目方式、跨轮次持续制作、分阶段确认或正式交付标准的视频项目，形成需求简报、阶段地图和结构化分镜
+    examples:
+      - 以项目方式分阶段制作一部宣传片
+      - 建立八阶段视频交付标准并持续推进
     components: [plugin_video_production, skill_video_project_production, tool_initialize_video_project, tool_save_video_storyboard]
   - id: prepared_assets
     name: 可追踪的项目素材
@@ -96,5 +102,5 @@ outcomes:
     components: [plugin_video_production, skill_video_project_production, tool_compose_video_timeline]
   - id: programmable_video
     name: 可编程视频
-    description: 将结构化 VideoSpec、项目图片、视频、口播和音乐通过 Remotion 渲染为可重复修改的 MP4
+    description: 通过受控 Asset 引用将结构化 VideoSpec、图片、视频、口播和音乐渲染为可重复修改的 MP4
     components: [plugin_video_production, skill_video_production, tool_render_video]
