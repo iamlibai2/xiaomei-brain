@@ -23,6 +23,7 @@ import time
 from typing import Any
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
+from .scope import MemoryScope, WORLD, visible_sql
 
 logger = logging.getLogger(__name__)
 
@@ -529,7 +530,7 @@ class LongTermMemory(SQLiteStore):
         # Build LanceDB filter
         if user_id:
             safe_user_id = self._safe_user_id(user_id)
-            lance_filter = f"user_id = '{safe_user_id}' OR user_id = 'global'"
+            lance_filter = f"user_id IN ('{safe_user_id}', '{WORLD.key}')"
         else:
             lance_filter = None
 
@@ -551,6 +552,9 @@ class LongTermMemory(SQLiteStore):
         placeholders = ",".join("?" * len(cs_ids))
         sql = f"SELECT * FROM consciousness_stream WHERE id IN ({placeholders})"
         params = list(cs_ids)
+        if user_id:
+            sql += " AND user_id IN (?, ?)"
+            params.extend([user_id, WORLD.key])
         if trigger:
             sql += " AND trigger = ?"
             params.append(trigger)
@@ -605,7 +609,7 @@ class LongTermMemory(SQLiteStore):
         safe_user_id = self._safe_user_id(user_id)
         results = table.search(query_vector) \
             .metric("cosine") \
-            .where(f"user_id = '{safe_user_id}' OR user_id = 'global'") \
+            .where(f"user_id IN ('{safe_user_id}', '{WORLD.key}')") \
             .limit(top_k * 3) \
             .to_list()
 
@@ -622,6 +626,8 @@ class LongTermMemory(SQLiteStore):
         placeholders = ",".join("?" * len(nm_ids))
         sql = f"SELECT * FROM narrative_memories WHERE id IN ({placeholders}) AND status = 'active'"
         params = list(nm_ids)
+        sql += " AND user_id IN (?, ?)"
+        params.extend([user_id, WORLD.key])
         if category:
             sql += " AND category = ?"
             params.append(category)
@@ -935,6 +941,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         if current_version < 5:
             self._migrate_v5(conn)
 
+        if current_version < 6:
+            self._migrate_v6(conn)
+
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_strength ON memories(strength)")
 
@@ -1075,6 +1084,21 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         self._set_schema_version("longterm", 5)
         logger.info("[LongTerm] Schema migrated to v5")
 
+    def _migrate_v6(self, conn: sqlite3.Connection) -> None:
+        """Represent existing ownership without guessing who owns old global rows."""
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
+        if "scope_type" not in columns:
+            conn.execute("ALTER TABLE memories ADD COLUMN scope_type TEXT NOT NULL DEFAULT 'agent'")
+            conn.execute("ALTER TABLE memories ADD COLUMN scope_id TEXT NOT NULL DEFAULT 'global'")
+            conn.execute(
+                """UPDATE memories SET scope_type = 'person', scope_id = user_id
+                   WHERE user_id NOT IN ('global', 'system', '')"""
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(scope_type, scope_id, status)"
+        )
+        self._set_schema_version("longterm", 6)
+
     # ── Public API ──────────────────────────────────────────────
 
     def store(
@@ -1091,6 +1115,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         confidence: float | None = None,
         skill_domain: str | None = None,
         event_time_end: float | None = None,
+        *,
+        scope: MemoryScope | None = None,
     ) -> int:
         """Store a memory entry. Returns the ID.
 
@@ -1099,6 +1125,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             confidence: skill confidence (0.0-1.0), only meaningful for type='skill'
             skill_domain: domain label for skills (e.g. '技术问答')
         """
+        owner = scope.checked() if scope is not None else MemoryScope.from_key(user_id)
+        user_id = owner.key
         # Clean surrogate characters from content
         try:
             content = content.encode("utf-8", "surrogatepass").decode("utf-8", "replace")
@@ -1114,9 +1142,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         now = time.time()
 
         cur = conn.execute(
-            """INSERT INTO memories (user_id, content, source, importance, created_at, strength, last_strengthen, scene_tags, event_time, event_time_end, valid_until, type, confidence, skill_domain)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (user_id, content, source, importance, now, 1.0, now, json.dumps(scene_tags or []), event_time, event_time_end, valid_until, mem_type, confidence, skill_domain),
+            """INSERT INTO memories (user_id, scope_type, scope_id, content, source, importance, created_at, strength, last_strengthen, scene_tags, event_time, event_time_end, valid_until, type, confidence, skill_domain)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (user_id, *owner, content, source, importance, now, 1.0, now, json.dumps(scene_tags or []), event_time, event_time_end, valid_until, mem_type, confidence, skill_domain),
         )
         memory_id = cur.lastrowid
 
@@ -1248,8 +1276,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         sql = "SELECT * FROM consciousness_stream WHERE 1=1"
         params: list = []
         if user_id:
-            sql += " AND (user_id = ? OR user_id = 'global')"
-            params.append(user_id)
+            sql += " AND user_id IN (?, ?)"
+            params.extend([user_id, WORLD.key])
         if trigger:
             sql += " AND trigger = ?"
             params.append(trigger)
@@ -1512,7 +1540,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         """召回用户称呼（别名、绰号、昵称等）。
 
         语义搜索关于"怎么称呼这个用户"的记忆，仅保留高置信度结果。
-        注意：向量召回不做 user_id 过滤（记忆归 agent），此处后过滤。
+        昵称必须来自当前人物，不能取自共享知识。
         """
         try:
             results = self.recall(
@@ -1544,14 +1572,14 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         conn = self._get_conn()
         now = _time.time()
 
-        rows = conn.execute("""
+        rows = conn.execute(f"""
             SELECT * FROM memories
-            WHERE (user_id = ? OR user_id = 'global')
+            WHERE {visible_sql()}
               AND status != 'extinct'
               AND type = 'common'
             ORDER BY strength * importance DESC
             LIMIT ?
-        """, (user_id, top_k * 2)).fetchall()
+        """, (*MemoryScope.from_key(user_id), top_k * 2)).fetchall()
 
         memories = []
         for row in rows:
@@ -1593,8 +1621,10 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         )
         table = self._get_lance_table()
 
+        caller = self._safe_user_id(MemoryScope.from_key(user_id).key)
         results = table.search(query_vector) \
             .metric("cosine") \
+            .where(f"user_id IN ('{caller}', '{WORLD.key}')") \
             .limit(top_k * 3) \
             .to_list()
         search_elapsed_ms = round((time.perf_counter() - recall_started) * 1000)
@@ -1610,10 +1640,11 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             for item in results
         }
 
-        # Fetch full metadata from SQLite (exclude extinct, filter by user_id + global)
+        # SQLite, not cached vector metadata, is authoritative for ownership.
         placeholders = ",".join("?" * len(mem_ids))
-        sql = f"""SELECT * FROM memories WHERE id IN ({placeholders}) AND status != '{STATUS_EXTINCT}' AND (user_id = ? OR user_id = 'global')"""
-        params = list(mem_ids) + [user_id]
+        sql = f"""SELECT * FROM memories WHERE id IN ({placeholders})
+                  AND status != '{STATUS_EXTINCT}' AND {visible_sql()}"""
+        params = [*mem_ids, *MemoryScope.from_key(user_id)]
         if mem_type:
             sql += " AND type = ?"
             params.append(mem_type)
@@ -1804,7 +1835,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             placeholders = ",".join("?" * len(tags))
             rows = conn.execute(
                 f"""SELECT m.* FROM memories m
-                    WHERE (m.user_id = ? OR m.user_id = 'global')
+                    WHERE {visible_sql("m")}
                       AND m.status != '{STATUS_EXTINCT}'
                       AND m.id IN (
                           SELECT memory_id FROM memory_tags
@@ -1813,18 +1844,18 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                           HAVING COUNT(DISTINCT tag) = ?
                       )
                     ORDER BY m.importance DESC""",
-                [user_id] + tags + [len(tags)],
+                [*MemoryScope.from_key(user_id), *tags, len(tags)],
             ).fetchall()
         else:
             placeholders = ",".join("?" * len(tags))
             rows = conn.execute(
                 f"""SELECT DISTINCT m.* FROM memories m
                     JOIN memory_tags mt ON m.id = mt.memory_id
-                    WHERE (m.user_id = ? OR m.user_id = 'global')
+                    WHERE {visible_sql("m")}
                       AND m.status != '{STATUS_EXTINCT}'
                       AND mt.tag IN ({placeholders})
                     ORDER BY m.importance DESC""",
-                [user_id] + tags,
+                [*MemoryScope.from_key(user_id), *tags],
             ).fetchall()
 
         result = []
@@ -1885,11 +1916,26 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
     # Relation types: 因果:causal, 时序:temporal, 对比:contrast, 包含:contains
     VALID_RELATION_TYPES = {"causal", "temporal", "contrast", "contains"}
 
+    def _relation_owner(self, memory_id: int, user_id: str | None) -> MemoryScope | None:
+        """Unscoped maintenance reads stay within the seed's own scope."""
+        seed = self._get_conn().execute(
+            "SELECT scope_type, scope_id FROM memories WHERE id = ? AND status != ?",
+            (memory_id, STATUS_EXTINCT),
+        ).fetchone()
+        if not seed:
+            return None
+        owner = MemoryScope(*seed)
+        if user_id is None:
+            return owner
+        caller = MemoryScope.from_key(user_id)
+        return caller if owner in (caller, WORLD) else None
+
     def get_related(
         self,
         memory_id: int,
         relation_type: str | None = None,
         direction: str = "both",
+        *, user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Get memories related to a given memory.
 
@@ -1902,6 +1948,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             List of related memory dicts with {id, content, relation_type, context}
         """
         conn = self._get_conn()
+        owner = self._relation_owner(memory_id, user_id)
+        if not owner:
+            return []
 
         if direction == "outgoing":
             where = "r.from_memory_id = ?"
@@ -1948,8 +1997,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         mem_rows = conn.execute(
             f"""SELECT id, user_id, content, created_at, importance
                 FROM memories
-                WHERE id IN ({placeholders}) AND status != '{STATUS_EXTINCT}'""",
-            list(other_ids),
+                WHERE id IN ({placeholders}) AND status != '{STATUS_EXTINCT}' AND {visible_sql()}""",
+            [*other_ids, *owner],
         ).fetchall()
         mem_map = {r["id"]: dict(r) for r in mem_rows}
 
@@ -1971,6 +2020,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         memory_id: int,
         min_weight: float = 0.0,
         direction: str = "both",
+        *, user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Get related memories with weight threshold and sorting.
 
@@ -1983,6 +2033,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             List of related memory dicts with weight field
         """
         conn = self._get_conn()
+        owner = self._relation_owner(memory_id, user_id)
+        if not owner:
+            return []
 
         if direction == "outgoing":
             where = "r.from_memory_id = ?"
@@ -2015,8 +2068,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         mem_rows = conn.execute(
             f"""SELECT id, content, user_id, created_at, importance
                 FROM memories
-                WHERE id IN ({placeholders}) AND status != '{STATUS_EXTINCT}'""",
-            list(other_ids),
+                WHERE id IN ({placeholders}) AND status != '{STATUS_EXTINCT}' AND {visible_sql()}""",
+            [*other_ids, *owner],
         ).fetchall()
         mem_map = {r["id"]: dict(r) for r in mem_rows}
 
@@ -2061,7 +2114,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             )
         conn.commit()
 
-    def get_co_occurrence(self, memory_id: int, top_n: int = 20) -> list[dict[str, Any]]:
+    def get_co_occurrence(
+        self, memory_id: int, top_n: int = 20, *, user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Get most frequently co-occurring memories with this memory.
 
         Args:
@@ -2072,18 +2127,20 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             List of {memory_id, content, co_count, last_seen} dicts
         """
         conn = self._get_conn()
+        owner = self._relation_owner(memory_id, user_id)
+        if not owner:
+            return []
         rows = conn.execute(
-            """SELECT other_id, co_count, last_seen FROM (
+            f"""SELECT other_id, co_count, last_seen FROM (
                 SELECT CASE WHEN memory_a_id = ? THEN memory_b_id ELSE memory_a_id END as other_id,
                        co_count, last_seen
                 FROM memory_co_occurrence
                 WHERE memory_a_id = ? OR memory_b_id = ?
-                ORDER BY co_count DESC
-                LIMIT ?
             ) sub
             JOIN memories m ON m.id = sub.other_id
-            WHERE m.status != ?""",
-            (memory_id, memory_id, memory_id, top_n, STATUS_EXTINCT),
+            WHERE m.status != ? AND {visible_sql("m")}
+            ORDER BY co_count DESC LIMIT ?""",
+            (memory_id, memory_id, memory_id, STATUS_EXTINCT, *owner, top_n),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -2193,6 +2250,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         memory_id: int,
         depth: int = 2,
         relation_type: str | None = None,
+        *, user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """Get a chain of related memories up to N hops.
 
@@ -2208,6 +2266,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             return []
         try:
             conn = self._get_conn()
+            owner = self._relation_owner(memory_id, user_id)
+            if not owner:
+                return []
             visited: set[int] = {memory_id}
             frontier: set[int] = {memory_id}
             chain: list[dict[str, Any]] = []
@@ -2254,19 +2315,19 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                     mem_rows = conn.execute(
                         f"""SELECT id, content, created_at, event_time, event_time_end, type FROM memories
                             WHERE id IN ({mem_placeholders})
-                              AND status != '{STATUS_EXTINCT}'""",
-                        list(next_ids),
+                              AND status != '{STATUS_EXTINCT}' AND {visible_sql()}""",
+                        [*next_ids, *owner],
                     ).fetchall()
                     mem_map = {r["id"]: dict(r) for r in mem_rows}
 
                     for rr in rows:
                         from_id, to_id = rr["from_memory_id"], rr["to_memory_id"]
                         other_id = to_id if from_id in frontier else from_id
-                        if other_id in visited:
+                        if other_id in visited or other_id not in mem_map:
                             continue
                         visited.add(other_id)
                         next_frontier.add(other_id)
-                        memory = mem_map.get(other_id, {})
+                        memory = mem_map[other_id]
                         content = memory.get("content", "")
                         chain.append({
                             "memory_id": other_id,
@@ -2381,35 +2442,35 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
 
         if has_cjk:
             rows = conn.execute(
-                """SELECT * FROM memories
+                f"""SELECT * FROM memories
                    WHERE status = ?
-                     AND (user_id = ?)
+                     AND {visible_sql()}
                      AND content LIKE ?
                    ORDER BY created_at DESC LIMIT ?""",
-                (STATUS_EXTINCT, user_id, f"%{keyword}%", limit),
+                (STATUS_EXTINCT, *MemoryScope.from_key(user_id), f"%{keyword}%", limit),
             ).fetchall()
         else:
             safe_kw = keyword.replace('"', '""')
             try:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT m.* FROM memories m
                     JOIN memories_fts fts ON m.id = fts.rowid
                     WHERE m.status = ?
-                      AND (m.user_id = ? OR m.user_id = 'global')
+                      AND {visible_sql("m")}
                       AND memories_fts MATCH ?
                     ORDER BY m.created_at DESC LIMIT ?
                     """,
-                    (STATUS_EXTINCT, user_id, f'"{safe_kw}"', limit),
+                    (STATUS_EXTINCT, *MemoryScope.from_key(user_id), f'"{safe_kw}"', limit),
                 ).fetchall()
             except Exception:
                 rows = conn.execute(
-                    """SELECT * FROM memories
+                    f"""SELECT * FROM memories
                        WHERE status = ?
-                         AND (user_id = ?)
+                         AND {visible_sql()}
                          AND content LIKE ?
                        ORDER BY created_at DESC LIMIT ?""",
-                    (STATUS_EXTINCT, user_id, f"%{keyword}%", limit),
+                    (STATUS_EXTINCT, *MemoryScope.from_key(user_id), f"%{keyword}%", limit),
                 ).fetchall()
 
         result = []
@@ -2448,8 +2509,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         """
         conn = self._get_conn()
         sql = f"""SELECT * FROM memories
-               WHERE status != '{STATUS_EXTINCT}' AND user_id = ?"""
-        params: list = [user_id]
+               WHERE status != '{STATUS_EXTINCT}' AND {visible_sql()}"""
+        params: list = list(MemoryScope.from_key(user_id))
         if sources:
             src_placeholders = ",".join("?" * len(sources))
             sql += f" AND source IN ({src_placeholders})"
@@ -2485,11 +2546,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
     ) -> list[dict[str, Any]]:
         """List ordinary long-term memories belonging to exactly one Person.
 
-        This observation path deliberately excludes global knowledge and
-        private internal narratives. Person-scoped dream memories and the
-        Agent's own dream memories are observable; world/global knowledge is
-        still excluded. This does not count as a recall and does not mutate
-        access stats.
+        Excludes Agent-internal and shared knowledge. Does not mutate access stats.
         """
         person_id = str(person_id or "").strip()
         if not person_id:
@@ -2501,10 +2558,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         rows = self._get_conn().execute(
             f"""SELECT id, user_id, content, source, created_at, last_accessed, type
                 FROM memories
-                WHERE (
-                    (user_id = ? AND source IN ({placeholders}))
-                    OR (user_id = 'global' AND source = 'dream')
-                )
+                WHERE scope_type = 'person' AND scope_id = ?
+                  AND source IN ({placeholders})
                   AND status = ?
                   AND type = 'common'
                 -- "Latest memory" means when a memory was formed. Recall is
@@ -2524,9 +2579,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             {
                 **dict(row),
                 "tags": tag_map.get(int(row["id"]), []),
-                "memory_scope": (
-                    "agent" if row["user_id"] == "global" else "person"
-                ),
+                "memory_scope": "person",
             }
             for row in rows
         ]
@@ -2562,10 +2615,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         underscores, hyphens, and spaces. Blocks SQL injection chars.
         """
         import re
-        if not re.fullmatch(r"[\w\u4e00-\u9fff\u3040-\u30ff\u0400-\u04ff\s\-]+", user_id):
-            # Unsafe characters detected — fall back to safe default
-            logger.info("[Security] no user_id, using 'global'")
-            return "global"
+        if not re.fullmatch(r"[\w\s:.@/-]+", user_id):
+            raise ValueError("invalid owner key for vector lookup")
         return user_id
 
     def _match_scene_tag(self, scene_tags_json: str, scene: str) -> bool:
@@ -2627,9 +2678,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             if has_cjk:
                 try:
                     sql = f"""SELECT m.* FROM memories m
-                           WHERE (m.user_id = ? OR m.user_id = 'global')
+                           WHERE {visible_sql("m")}
                              AND m.status != '{STATUS_EXTINCT}'"""
-                    params: list = [user_id]
+                    params: list = list(MemoryScope.from_key(user_id))
                     if sources:
                         src_placeholders = ",".join("?" * len(sources))
                         sql += f" AND m.source IN ({src_placeholders})"

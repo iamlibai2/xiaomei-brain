@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
+from .scope import MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +98,9 @@ class TurnBatchMemoryReviewer:
         if not batch:
             return MemoryReviewResult(person_id=person_id, session_id=session_id)
 
+        owner = conversation_owner(self.db._get_conn(), person_id, session_id)
+        if not owner:
+            return MemoryReviewResult(person_id=person_id, session_id=session_id)
         messages_text, evidence_by_turn = self._format_batch(batch)
         query = "\n".join(
             str(message.get("content") or "")
@@ -112,12 +116,12 @@ class TurnBatchMemoryReviewer:
         query_vector = query_vectors[0] if query_vectors else None
         short_candidates = self._short_term_candidates(
             query,
-            person_id=person_id,
+            person_id=owner,
             session_id=session_id,
             embedder=embedder,
             query_vector=query_vector,
         )
-        long_candidates = self._long_term_candidates(query, person_id=person_id)
+        long_candidates = self._long_term_candidates(query, person_id=owner)
         prompt = TURN_BATCH_MEMORY_REVIEW_PROMPT.format(
             user_name=user_name or "对方",
             short_term_memories=self._format_short_candidates(short_candidates),
@@ -165,7 +169,7 @@ class TurnBatchMemoryReviewer:
                 counts["rejected"] += 1
                 continue
             if operation == "ADD":
-                duplicate = self._high_similarity_add_target(raw, short_candidates)
+                duplicate = self._high_similarity_add_target(short_candidates)
                 if duplicate is not None:
                     operation = "MERGE"
                     raw["operation"] = "MERGE"
@@ -173,7 +177,7 @@ class TurnBatchMemoryReviewer:
             results = self.formation.form_actions(
                 [raw],
                 source="turn_batch_review",
-                user_id=person_id,
+                user_id=owner,
                 session_id=session_id,
                 default_importance=0.5,
                 evidence_by_turn=evidence_by_turn,
@@ -217,14 +221,10 @@ class TurnBatchMemoryReviewer:
 
     @staticmethod
     def _high_similarity_add_target(
-        action: dict[str, Any],
         candidates: list[dict[str, Any]],
     ) -> dict[str, Any] | None:
         """Turn an obviously duplicate ADD into a merge of its nearest match."""
-        requested_scope = str(action.get("scope_type") or "person").strip().lower()
         for candidate in candidates:
-            if str(candidate.get("scope_type") or "") != requested_scope:
-                continue
             if float(candidate.get("similarity") or 0.0) >= 0.82:
                 return candidate
         return None
@@ -270,25 +270,11 @@ class TurnBatchMemoryReviewer:
         embedder: Any,
         query_vector: list[float] | None,
     ) -> list[dict[str, Any]]:
-        combined: dict[int, dict[str, Any]] = {}
-        for scope_type, scope_id in (
-            ("person", person_id),
-            ("agent", "global"),
-        ):
-            for item in self.short_term.find_similar(
-                query,
-                scope_type=scope_type,
-                scope_id=scope_id,
-                embedder=embedder,
-                query_vector=query_vector,
-                limit=6,
-            ):
-                combined[int(item["id"])] = item
-        return sorted(
-            combined.values(),
-            key=lambda item: float(item.get("similarity") or 0.0),
-            reverse=True,
-        )[:10]
+        owner = MemoryScope.from_key(person_id)
+        return self.short_term.find_similar(
+            query, scope_type=owner.kind, scope_id=owner.id,
+            embedder=embedder, query_vector=query_vector, limit=6,
+        )
 
     def _long_term_candidates(self, query: str, *, person_id: str) -> list[dict[str, Any]]:
         if not query.strip() or self.longterm is None:

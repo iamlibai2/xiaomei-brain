@@ -13,7 +13,7 @@ class _Memory:
         self.calls.append({"query": query, "user_id": user_id, "top_k": top_k})
         return []
 
-    def get_relation_chain(self, memory_id: int, depth: int):
+    def get_relation_chain(self, memory_id: int, depth: int, *, user_id: str):
         return []
 
 

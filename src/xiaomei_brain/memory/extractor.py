@@ -15,6 +15,7 @@ from typing import Any
 
 from .conversation_db import ConversationDB
 from .longterm import LongTermMemory
+from .scope import conversation_owner
 from .review import MemoryReviewResult, TurnBatchMemoryReviewer
 
 # 集中化提示词
@@ -278,6 +279,13 @@ class MemoryExtractor:
         )
         return bool(technical_subject and transient_failure)
 
+    def _owned_matches(self, text: str, user_id: str, top_k: int) -> list[dict]:
+        # Shared knowledge can inform a reply but is not a private edit target.
+        return [
+            row for row in self.ltm.recall(text, user_id=user_id, top_k=top_k)
+            if row.get("user_id") == user_id
+        ]
+
     def _execute_actions(
         self, llm_output: str, source: str = "manual",
         importance: float = 0.5, user_id: str = "global",
@@ -294,6 +302,10 @@ class MemoryExtractor:
         if not llm_output or llm_output.strip() in ("无", "无\n", "无\r"):
             return []
 
+        if isinstance(self.db, ConversationDB) and session_id:
+            user_id = conversation_owner(self.db._get_conn(), user_id, session_id)
+        if not user_id:
+            return []
         # ── 尝试 JSON 格式 ──────────────────────────────────────────────
         parsed = self._parse_json_actions(llm_output)
         if parsed:
@@ -435,11 +447,6 @@ class MemoryExtractor:
             if not isinstance(action_item, dict):
                 continue
 
-            # 涉及自己 → 存 global，只关于对方 → 存 user_id
-            effective_user_id = "global" if action_item.get("self") else user_id
-            if effective_user_id != user_id:
-                logger.debug("[Memory JSON] 'self' flag → user_id=%s", effective_user_id)
-
             action_type = action_item.get("type", "").upper()
             tag = action_item.get("tag", "事实")
             content = action_item.get("content", "").strip()
@@ -465,7 +472,7 @@ class MemoryExtractor:
             if action_type == "ADD":
                 is_dup = False
                 try:
-                    existing = self.ltm.recall(content, user_id=effective_user_id, top_k=3)
+                    existing = self._owned_matches(content, user_id=user_id, top_k=3)
                     if existing and existing[0].get("score", 0) > 0.85:
                         old = existing[0]
                         logger.info(
@@ -483,7 +490,7 @@ class MemoryExtractor:
                 if not is_dup:
                     memory_id = self.ltm.store(
                         content=content, source=source, tags=[tag],
-                        importance=imp, user_id=effective_user_id,
+                        importance=imp, user_id=user_id,
                         scene_tags=scene_tags, mem_type="common",
                     )
                     logger.info("[Memory ADD JSON] #%d: %.50s scenes=%s", memory_id, content, scene_tags)
@@ -492,11 +499,11 @@ class MemoryExtractor:
                         content_to_id[content[:50]] = memory_id
 
             elif action_type in ("UPDATE", "MERGE", "DELETE"):
-                similar = self.ltm.recall(content, user_id=effective_user_id, top_k=3)
+                similar = self._owned_matches(content, user_id=user_id, top_k=3)
                 if not similar:
                     memory_id = self.ltm.store(
                         content=content, source=source, tags=[tag],
-                        importance=imp, user_id=effective_user_id,
+                        importance=imp, user_id=user_id,
                         scene_tags=scene_tags, mem_type="common",
                     )
                     logger.info("[Memory ADD JSON(fallback)] #%d: %.50s scenes=%s", memory_id, content, scene_tags)
@@ -571,13 +578,13 @@ class MemoryExtractor:
                 from_memory_id = mid
                 break
         if from_memory_id is None:
-            similar = self.ltm.recall(from_content, user_id=user_id, top_k=1)
+            similar = self._owned_matches(from_content, user_id=user_id, top_k=1)
             if similar:
                 from_memory_id = similar[0]["id"]
 
         # 找 to_memory_id（只找最匹配的1个用于建立关系）
         to_memory_id: int | None = None
-        similar_to = self.ltm.recall(to_content, user_id=user_id, top_k=1)
+        similar_to = self._owned_matches(to_content, user_id=user_id, top_k=1)
         if similar_to:
             to_memory_id = similar_to[0]["id"]
 
@@ -672,7 +679,7 @@ class MemoryExtractor:
             if action == "ADD":
                 is_dup = False
                 try:
-                    existing = self.ltm.recall(content, user_id=user_id, top_k=3)
+                    existing = self._owned_matches(content, user_id=user_id, top_k=3)
                     if existing and existing[0].get("score", 0) > 0.85:
                         old = existing[0]
                         logger.info(
@@ -699,7 +706,7 @@ class MemoryExtractor:
                         content_to_id[content[:50]] = memory_id
 
             elif action in ("UPDATE", "MERGE", "DELETE"):
-                similar = self.ltm.recall(content, user_id=user_id, top_k=3)
+                similar = self._owned_matches(content, user_id=user_id, top_k=3)
                 if not similar:
                     memory_id = self.ltm.store(
                         content=content, source=source, tags=[tag],
@@ -828,13 +835,13 @@ class MemoryExtractor:
 
         if from_memory_id is None:
             # 降级：从 to_content 的相似记忆反推，或直接 recall from_content
-            similar = self.ltm.recall(from_content, user_id=user_id, top_k=1)
+            similar = self._owned_matches(from_content, user_id=user_id, top_k=1)
             if similar:
                 from_memory_id = similar[0]["id"]
 
         # 找 to_memory_id：recall（只找最匹配的1个用于建立关系）
         to_memory_id: int | None = None
-        similar_to = self.ltm.recall(to_content, user_id=user_id, top_k=1)
+        similar_to = self._owned_matches(to_content, user_id=user_id, top_k=1)
         if similar_to:
             to_memory_id = similar_to[0]["id"]
 

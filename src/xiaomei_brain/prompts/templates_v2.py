@@ -47,7 +47,7 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """复盘下面一组完整对话轮次，整�
 - UPDATE、MERGE、REINFORCE 必须填写候选中的 target_memory_id。
 - 每个动作必须填写 evidence_turn_ids，且只能引用本批对话标出的 turn_id。
 - 只记录关于当前人物或 Agent 自身、脱离本次会话后仍然完整且有用的认识。
-- 关于当前人物使用 scope_type="person"；关于 Agent 自身才使用 scope_type="agent"。
+- self 仅描述你是否参与了这段经历。记忆归属由当前会话决定，不要填写 scope_type 或 scope_id。
 - 当前文件、当前任务步骤、临时操作要求以及依赖“这个、第二个、上一段”等现场指代的内容属于会话上下文，输出 NOOP，不写入记忆。
 
 只输出一个 JSON 对象，不要 Markdown，不要解释：
@@ -58,7 +58,6 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """复盘下面一组完整对话轮次，整�
       "target_memory_id": null,
       "kind": "event|temporary_plan|unfinished_item|preference_signal|relationship_signal|context",
       "content": "完整、独立、可理解的记忆表述",
-      "scope_type": "person|agent",
       "self": false,
       "confidence": 0.0,
       "importance": 0.0,
@@ -157,7 +156,7 @@ MEMORY_DECISION_PROMPT = """\
 - 每条记忆必须有 retention：默认使用 short_term。只有对方明确说“请记住”、稳定身份信息、长期安全事实，或明确纠正已有长期记忆时，才使用 long_term
 - 普通聊天细节、临时计划、偏好线索、关系线索和近期事件都先进入 short_term，等待重复强化或梦境整理
 - tag 优先使用 temporary_plan、unfinished、event、preference_signal、relationship_signal、emotion_event；明确长期事实可继续使用事实、偏好、关系等标签
-- **每条记忆都必须有 "self" 字段**：涉及你自己（与你有关的就算，比如：博士说明天晚上我们一起去上海）→ true，只关于对方 → false
+- **每条记忆都必须有 "self" 字段**：涉及你自己（与你有关的就算，比如：博士说明天晚上我们一起去上海）→ true，只关于对方 → false。self 不代表公开或共享。
 - 每条记忆都要标注 scenes（场景标签，1~3个），反映这条记忆在什么场景下会被唤起
 - **场景标签用中文，具体且有画面感，如：家、院子、工作、学习、编程、休闲、社交、美食、旅行、出行、健康、创作、家庭、生活、童年、购物 等。一个场景就是一个能被唤起的情境——请认真思考这条记忆会在什么情境下被用到。如果实在想不出合适的，可以空着，不要用"日常"兜底。**
 - 如果{user_name}的输入中没有值得提炼的内容，输出：无

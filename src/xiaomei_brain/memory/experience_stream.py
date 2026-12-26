@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
+from .scope import WORLD
 
 logger = logging.getLogger(__name__)
 
@@ -175,8 +176,8 @@ class ExperienceStream(SQLiteStore):
         params: list[Any] = []
 
         if user_id:
-            sql += " AND (user_id = ? OR user_id = 'global')"
-            params.append(user_id)
+            sql += " AND user_id IN (?, ?)"
+            params.extend([user_id, WORLD.key])
 
         if session_id:
             sql += " AND session_id = ?"

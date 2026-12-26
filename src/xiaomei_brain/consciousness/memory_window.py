@@ -354,7 +354,7 @@ def refresh_memory_window(
                     continue
                 if seed_id in chain_map:
                     continue
-                chain = longterm.get_relation_chain(seed_id, depth=2)
+                chain = longterm.get_relation_chain(seed_id, depth=2, user_id=user_id)
                 if not chain:
                     continue
                 for item in chain:
@@ -453,7 +453,7 @@ def refresh_memory_window(
             current_goal = purpose.get_current() if purpose else None
             goal_desc = current_goal.description if current_goal else ""
             if goal_desc:
-                experience = exp_mem.recall(goal_desc, top_k=5) or []
+                experience = exp_mem.recall(goal_desc, top_k=5, user_id=user_id) or []
         except Exception as e:
             logger.warning("[MemoryWindow] 经验记忆获取失败: %s", e)
 
@@ -479,7 +479,7 @@ def refresh_memory_window(
     # ── 12. 模式记忆（top-5 高置信度）────────────────────
     if longterm:
         try:
-            raw_patterns = longterm.search_by_tags(["pattern"], user_id="global")
+            raw_patterns = longterm.search_by_tags(["pattern"], user_id=user_id)
             raw_patterns.sort(key=lambda p: p.get("confidence", 0) or 0, reverse=True)
             patterns = raw_patterns[:5]
         except Exception as e:

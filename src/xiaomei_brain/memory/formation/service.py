@@ -8,6 +8,7 @@ from typing import Any
 from .models import FormationResult, MemoryCandidate
 from .policies import retention_seconds
 from ..short_term import ShortTermMemoryCandidate, ShortTermMemoryStore
+from ..scope import MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,10 @@ class MemoryFormationService:
         allowed_target_ids: set[int] | None = None,
         embedder: Any = None,
     ) -> list[FormationResult]:
+        if self.conversation_db is not None and session_id:
+            user_id = conversation_owner(self.conversation_db._get_conn(), user_id, session_id)
+        if not user_id:
+            return []
         results: list[FormationResult] = []
         default_evidence = self._evidence_refs(session_id=session_id, turn_id=turn_id)
         for raw in actions:
@@ -112,13 +117,15 @@ class MemoryFormationService:
     ) -> FormationResult | None:
         if candidate.operation == "NOOP" or not candidate.content.strip():
             return None
-        if candidate.retention == "long_term":
+        if MemoryScope.from_key(user_id) != (candidate.scope_type, candidate.scope_id):
+            raise ValueError("candidate is outside the current memory scope")
+        if candidate.retention == "long_term" and candidate.operation == "ADD":
             memory_id = self.long_term.store(
                 content=candidate.content,
                 source=source,
                 tags=[candidate.tag] if candidate.tag else None,
                 importance=candidate.importance,
-                user_id="global" if candidate.scope_type == "agent" else user_id,
+                user_id=user_id,
                 scene_tags=list(candidate.scenes),
                 mem_type="common",
                 confidence=candidate.confidence,
@@ -136,7 +143,7 @@ class MemoryFormationService:
             kind=candidate.tag or "event",
             scope_type=candidate.scope_type,
             scope_id=candidate.scope_id,
-            person_id=user_id if candidate.scope_type not in {"agent", "world"} else "",
+            person_id=user_id if candidate.scope_type == "person" else "",
             session_id=session_id,
             confidence=candidate.confidence,
             importance=candidate.importance,
@@ -175,7 +182,7 @@ class MemoryFormationService:
         except TypeError:
             return list(method(texts) or [])
 
-    def consolidate_for_dream(self, *, cutoff: float | None = None) -> dict[str, int]:
+    def consolidate_for_dream(self, *, cutoff: float | None = None) -> dict[str, Any]:
         """Consolidate stable memories and let weak expired ones fade.
 
         The cutoff freezes the memory set seen by one dream. New memories that
@@ -188,7 +195,8 @@ class MemoryFormationService:
         rows = self.short_term._get_conn().execute(
             """SELECT * FROM memories0
                WHERE status = 'active' AND created_at <= ?
-                 AND scope_type IN ('person', 'agent')
+                 AND scope_type IN ('person', 'agent', 'workspace', 'world')
+                 AND (scope_type = 'person' OR scope_verified = 1)
                ORDER BY created_at ASC""",
             (dream_cutoff,),
         ).fetchall()
@@ -199,6 +207,12 @@ class MemoryFormationService:
         material: list[str] = []
         for raw in rows:
             item = dict(raw)
+            owner = MemoryScope(item["scope_type"], item["scope_id"])
+            try:
+                owner.checked()
+            except ValueError:
+                retained += 1
+                continue
             stable = (
                 int(item.get("reinforcement_count", 1)) >= 3
                 or float(item.get("importance", 0.0)) >= 0.8
@@ -209,15 +223,16 @@ class MemoryFormationService:
                 if (
                     float(item.get("importance", 0.0)) >= 0.65
                     or float(item.get("emotion_intensity", 0.0)) >= 0.6
-                ) and len(material) < 20:
+                ) and owner.kind in {"agent", "world"} and len(material) < 20:
                     material.append(str(item.get("content") or ""))
                 continue
-            user_id = item.get("person_id") or "global"
+            user_id = owner.key
             existing = self.long_term._get_conn().execute(
                 """SELECT id FROM memories
-                   WHERE user_id = ? AND status = 'active' AND TRIM(content) = TRIM(?)
+                   WHERE scope_type = ? AND scope_id = ? AND status = 'active'
+                     AND TRIM(content) = TRIM(?)
                    ORDER BY created_at ASC LIMIT 1""",
-                (user_id, item["content"]),
+                (*owner, item["content"]),
             ).fetchone()
             if existing:
                 memory_id = int(existing["id"])
@@ -252,7 +267,7 @@ class MemoryFormationService:
                 created += 1
             self.short_term.mark_consolidated(int(item["id"]), memory_id)
             consolidated += 1
-            if len(material) < 20:
+            if owner.kind in {"agent", "world"} and len(material) < 20:
                 material.append(str(item.get("content") or ""))
         return {
             "consolidated": consolidated,
@@ -288,7 +303,6 @@ class MemoryFormationService:
             )
             return None
 
-        self_memory = bool(raw.get("self"))
         requested_scope = str(raw.get("scope_type") or "").strip().lower()
         if requested_scope == "session":
             logger.info(
@@ -296,30 +310,8 @@ class MemoryFormationService:
                 content[:80],
             )
             return None
-        if source == "turn_batch_review" and requested_scope == "agent" and not self_memory:
-            # A model cannot turn Person facts into Agent-global memory merely
-            # by writing scope_type=agent. It must explicitly classify the
-            # content as being about the Agent itself.
-            requested_scope = "person"
-        if requested_scope in {"person", "workspace", "agent", "world"}:
-            scope_type = requested_scope
-        else:
-            scope_type = "agent" if self_memory else "person"
-        default_scope_id = {
-            "person": user_id,
-            "agent": "global",
-            "world": "world",
-        }.get(scope_type, "")
-        # Model output may choose the kind of scope, but never its identity.
-        # Person/Agent ids come from the trusted execution context.
-        scope_id = (
-            str(raw.get("scope_id") or "").strip()
-            if scope_type in {"workspace"}
-            else str(default_scope_id).strip()
-        )
-        if not scope_id:
-            logger.warning("[MemoryFormation] rejected candidate without scope id: %s", content[:80])
-            return None
+        # "self" describes participation. Generated text has no publication rights.
+        scope_type, scope_id = MemoryScope.from_key(user_id)
 
         retention = str(raw.get("retention") or "").strip().lower()
         if retention not in self.VALID_RETENTION:

@@ -15,13 +15,14 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
+from .scope import MemoryScope, visible_sql
 
 
 @dataclass(frozen=True)
 class ShortTermMemoryCandidate:
     content: str
     kind: str = "event"
-    scope_type: str = "person"
+    scope_type: str = "agent"
     scope_id: str = "global"
     person_id: str = ""
     session_id: str = ""
@@ -60,6 +61,7 @@ class ShortTermMemoryStore(SQLiteStore):
                 structured_value TEXT DEFAULT '{}',
                 scope_type TEXT NOT NULL,
                 scope_id TEXT NOT NULL,
+                scope_verified INTEGER NOT NULL DEFAULT 0,
                 person_id TEXT DEFAULT '',
                 session_id TEXT DEFAULT '',
                 confidence REAL NOT NULL DEFAULT 0.7,
@@ -107,6 +109,9 @@ class ShortTermMemoryStore(SQLiteStore):
             str(row["name"])
             for row in conn.execute("PRAGMA table_info(memories0)").fetchall()
         }
+        if "scope_verified" not in columns:
+            # Old model-selected world/workspace rows are not evidence of permission.
+            conn.execute("ALTER TABLE memories0 ADD COLUMN scope_verified INTEGER NOT NULL DEFAULT 0")
         if "formation_source" not in columns:
             conn.execute(
                 "ALTER TABLE memories0 ADD COLUMN formation_source TEXT NOT NULL DEFAULT 'unknown'"
@@ -166,6 +171,8 @@ class ShortTermMemoryStore(SQLiteStore):
 
     def remember(self, candidate: ShortTermMemoryCandidate, *, embedder: Any = None) -> int:
         """Add a candidate or reinforce an exact scoped memory."""
+        if candidate.scope_type != "session":  # Legacy session rows are never recalled.
+            MemoryScope(candidate.scope_type, candidate.scope_id).checked()
         content = str(candidate.content or "").strip()
         normalized = self.normalize_content(content)
         if not normalized:
@@ -179,6 +186,7 @@ class ShortTermMemoryStore(SQLiteStore):
                       event_time, event_time_end
                FROM memories0
                WHERE scope_type = ? AND scope_id = ?
+                 AND (scope_type = 'person' OR scope_verified = 1)
                  AND normalized_content = ? AND status = 'active'
                  AND expires_at > ?
                ORDER BY last_seen_at DESC LIMIT 1""",
@@ -226,11 +234,11 @@ class ShortTermMemoryStore(SQLiteStore):
             cur = conn.execute(
                 """INSERT INTO memories0 (
                        kind, content, normalized_content, structured_value,
-                       scope_type, scope_id, person_id, session_id,
+                       scope_type, scope_id, scope_verified, person_id, session_id,
                        confidence, importance, emotion_intensity,
                        reinforcement_count, status, created_at, last_seen_at,
                        expires_at, formation_source, event_time, event_time_end
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?, ?, ?, ?)""",
+                   ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?, ?, ?, ?)""",
                 (
                     candidate.kind,
                     content,
@@ -238,7 +246,7 @@ class ShortTermMemoryStore(SQLiteStore):
                     json.dumps(candidate.structured_value or {}, ensure_ascii=False),
                     candidate.scope_type,
                     candidate.scope_id,
-                    candidate.person_id,
+                    candidate.scope_id if candidate.scope_type == "person" else "",
                     candidate.session_id,
                     candidate.confidence,
                     candidate.importance,
@@ -264,7 +272,7 @@ class ShortTermMemoryStore(SQLiteStore):
         self.expire_due()
         row = self._get_conn().execute(
             """SELECT * FROM memories0
-               WHERE id = ? AND status = 'active' AND expires_at > ?""",
+               WHERE id = ? AND (scope_type = 'person' OR scope_verified = 1) AND status = 'active' AND expires_at > ?""",
             (int(memory_id), time.time()),
         ).fetchone()
         return dict(row) if row else None
@@ -396,6 +404,7 @@ class ShortTermMemoryStore(SQLiteStore):
         rows = self._get_conn().execute(
             """SELECT * FROM memories0
                WHERE scope_type = ? AND scope_id = ?
+                 AND (scope_type = 'person' OR scope_verified = 1)
                  AND status = 'active' AND expires_at > ?
                ORDER BY last_seen_at DESC LIMIT 80""",
             (scope_type, scope_id, time.time()),
@@ -582,15 +591,16 @@ class ShortTermMemoryStore(SQLiteStore):
         """Recall active memories after deterministic scope filtering."""
         cutoff = time.time() if now is None else float(now)
         self.expire_due(now=cutoff)
-        # Conversation history and DAG summaries own session-local context.
-        # memories0 only carries potentially reusable Person and Agent memory.
-        scopes: list[tuple[str, str]] = [("person", person_id), ("agent", agent_scope_id)]
-        clauses = " OR ".join("(scope_type = ? AND scope_id = ?)" for _ in scopes)
-        params: list[Any] = [item for pair in scopes for item in pair]
+        if not person_id:
+            return []
+        # Older callers pass agent_scope_id; it cannot grant additional visibility.
+        clauses = visible_sql()
+        params: list[Any] = list(MemoryScope.from_key(person_id))
         params.extend([cutoff, max(20, min(int(limit) * 8, 100))])
         rows = self._get_conn().execute(
             f"""SELECT * FROM memories0
                 WHERE ({clauses}) AND status = 'active' AND expires_at > ?
+                  AND (scope_type = 'person' OR scope_verified = 1)
                 ORDER BY last_seen_at DESC LIMIT ?""",
             params,
         ).fetchall()
@@ -644,19 +654,11 @@ class ShortTermMemoryStore(SQLiteStore):
         return [dict(row) for row in rows]
 
     def list_for_person(self, person_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
-        """Return memories this Person may observe in the current Agent.
-
-        Person memories remain identity-isolated. Agent-scoped memories
-        describe the Agent itself and are visible to every verified Person
-        who can converse with this Agent.
-        """
+        """The personal memory panel only shows memories owned by this Person."""
         self.expire_due()
         rows = self._get_conn().execute(
             """SELECT * FROM memories0
-               WHERE (
-                    (scope_type = 'person' AND scope_id = ?)
-                    OR (scope_type = 'agent' AND scope_id = 'global')
-               )
+               WHERE scope_type = 'person' AND scope_id = ?
                  AND status = 'active' AND expires_at > ?
                ORDER BY last_seen_at DESC LIMIT ?""",
             (person_id, time.time(), max(1, min(int(limit), 100)),),

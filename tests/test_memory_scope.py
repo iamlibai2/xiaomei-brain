@@ -1,0 +1,286 @@
+"""Regression tests for private business facts, shared knowledge and old indexes."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from xiaomei_brain.base.sqlite_store import SQLiteStore
+from xiaomei_brain.memory.conversation_db import ConversationDB
+from xiaomei_brain.memory.extractor import MemoryExtractor
+from xiaomei_brain.memory.formation import MemoryFormationService
+from xiaomei_brain.memory.longterm import LongTermMemory
+from xiaomei_brain.memory.scope import AGENT, WORLD, MemoryScope
+from xiaomei_brain.memory.short_term import ShortTermMemoryStore
+from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
+from xiaomei_brain.tools.execution_context import bind_tool_execution
+
+
+@pytest.mark.parametrize("caller", ["alice", "conversation:room-1"])
+def test_memory_window_propagates_the_caller(monkeypatch, caller):
+    from xiaomei_brain.consciousness import memory_window
+
+    si = MagicMock()
+    si.mind._purpose.get_current.return_value.description = "结算"
+    long = MagicMock()
+    long.get_important.return_value = []
+    long.get_relation_chain.return_value = []
+    long.search_by_tags.return_value = []
+    monkeypatch.setattr(memory_window, "select_attention", lambda **kw: ("", None))
+    monkeypatch.setattr(memory_window, "_semantic_memory_channels",
+                        lambda *a, **kw: {"user": [{"id": 31, "content": "结算"}]})
+    memory_window.refresh_memory_window(si, longterm=long, user_input="结算", user_id=caller)
+    long.get_relation_chain.assert_called_once_with(31, depth=2, user_id=caller)
+    si._experience_memory.recall.assert_called_once_with("结算", top_k=5, user_id=caller)
+    long.search_by_tags.assert_called_once_with(["pattern"], user_id=caller)
+
+
+@pytest.fixture
+def stores(tmp_path):
+    path = tmp_path / "brain.db"
+    db = ConversationDB(path)
+    short = ShortTermMemoryStore(str(path))
+    long = object.__new__(LongTermMemory)
+    SQLiteStore.__init__(long, path)
+    long._init_tables()
+    long._add_to_lance = lambda *args: None
+    long._embed_batch = lambda texts, **kwargs: [[1.0, 0.0] for _ in texts]
+    service = MemoryFormationService(short_term=short, long_term=long, conversation_db=db)
+    yield db, short, long, service
+    db.close()
+    short.close()
+    long.close()
+
+
+def test_project_experience_and_counts_are_owner_scoped(stores):
+    from xiaomei_brain.memory.experience import Experience, ExperienceMemory
+
+    _, _, long, _ = stores
+    experiences = ExperienceMemory(long)
+    for owner in ("alice", "bob", "global", WORLD.key):
+        experiences.store_experience(Experience(context=owner, project_id="42"), user_id=owner)
+    assert experiences.get_statistics("42", user_id="alice")["total"] == 2
+    rows = experiences.get_by_project("42", user_id="alice")
+    assert {row.context for row in rows} == {"alice", WORLD.key}
+
+
+def test_upgrade_preserves_legacy_person_and_does_not_publish_global(tmp_path):
+    path = tmp_path / "v5.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, user_id TEXT, status TEXT)")
+        conn.executemany(
+            "INSERT INTO memories(user_id,status) VALUES (?, 'active')",
+            [("alice",), ("global",), ("conversation:g",)],
+        )
+        conn.commit()
+    long = object.__new__(LongTermMemory)
+    SQLiteStore.__init__(long, path)
+    try:
+        long._migrate_v6(long._get_conn())
+        rows = long._get_conn().execute("SELECT scope_type, scope_id FROM memories ORDER BY id")
+        assert [tuple(r) for r in rows] == [
+            ("person", "alice"), ("agent", "global"), ("person", "conversation:g"),
+        ]
+    finally:
+        long.close()
+
+
+def _session(db, kind, owner):
+    conn = db._get_conn()
+    conn.execute("CREATE TABLE conversation_sessions (session_id TEXT, scope_type TEXT, scope_id TEXT)")
+    conn.execute("INSERT INTO conversation_sessions VALUES ('s', ?, ?)", (kind, owner))
+    conn.commit()
+
+
+@pytest.mark.parametrize("scope", ["agent", "world", "workspace", "person"])
+@pytest.mark.parametrize("retention", ["short_term", "long_term"])
+def test_model_cannot_expand_ownership(stores, scope, retention):
+    db, short, long, service = stores
+    _session(db, "person", "alice")
+    action = {
+        "content": "我替客户核对了这车墙板的结算差额", "self": True,
+        "retention": retention, "scope_type": scope, "scope_id": "bob",
+    }
+    [result] = service.form_actions([action], source="merged", user_id="alice", session_id="s")
+    assert (result.scope_type, result.scope_id) == ("person", "alice")
+    assert not service.form_actions([action], source="merged", user_id="bob", session_id="s")
+    assert not service.form_actions([action], source="merged", user_id="")
+    for caller in ("alice", "bob", "global", "conversation:group"):
+        assert bool(short.recall("墙板", person_id=caller)) == (
+            caller == "alice" and retention == "short_term"
+        )
+        assert bool(long.get_recent(user_id=caller)) == (
+            caller == "alice" and retention == "long_term"
+        )
+
+
+def test_fallback_extraction_cannot_change_public_knowledge(stores):
+    db, _, long, _ = stores
+    long.store("项目结算按实际发货量核算", scope=WORLD)
+    long.recall = lambda query, user_id, top_k: long.get_recent(user_id=user_id)
+    extractor = MemoryExtractor(longterm_memory=long, conversation_db=db)
+    extractor.execute_block(json.dumps({"actions": [{
+        "type": "UPDATE", "content": "我为这个项目扣除了私下垫付的费用", "self": True,
+    }]}), user_id="alice")
+    assert len(long.get_recent(user_id="alice")) == 2
+    assert [row["content"] for row in long.get_recent(user_id="bob")] == ["项目结算按实际发货量核算"]
+
+
+def test_dream_preserves_all_owners_and_does_not_mix_private_material(stores):
+    _, short, long, service = stores
+    owners = [
+        MemoryScope("person", "alice"), MemoryScope("person", "bob"),
+        MemoryScope("person", "conversation:group"), MemoryScope("workspace", "ws-a"),
+        AGENT, WORLD,
+    ]
+    for owner in owners:
+        service.form_actions([{"content": "本周我已完成交付", "importance": 0.9}],
+                             user_id=owner.key, source="merged")
+    assert len(short.list_active()) == len(owners)
+    result = service.consolidate_for_dream()
+    assert result["created"] == len(owners)
+    assert len(result["material"]) == 2
+    for owner in owners:
+        rows = long.get_recent(user_id=owner.key)
+        assert {(r["scope_type"], r["scope_id"]) for r in rows} == {owner, WORLD}
+    assert len(long.list_person_memories("alice")) == 1
+    assert service.consolidate_for_dream()["created"] == 0
+    assert all(r["scope_type"] == "world" for r in long.get_recent(user_id="workspace:ws-b"))
+
+
+@pytest.mark.parametrize("operation", ["UPDATE", "MERGE", "REINFORCE", "DELETE"])
+def test_person_cannot_mutate_another_owner(stores, operation):
+    _, short, _, service = stores
+    action = {"content": "我已完成一车材料的对账"}
+    [first] = service.form_actions([action], user_id="alice", source="merged")
+    attempt = {**action, "type": operation, "target_memory_id": first.memory_id}
+    assert service.form_actions([attempt], user_id="bob", source="merged") == []
+    assert short.get_active(first.memory_id)["reinforcement_count"] == 1
+
+
+def test_relation_chain_checks_seed_and_cannot_cross_hidden_bridge(stores):
+    _, _, long, _ = stores
+    seed = long.store("公共知识", scope=WORLD)
+    private = long.store("甲的付款", user_id="alice")
+    other = long.store("乙的合同", user_id="bob")
+    end = long.store("绕路可达的共享知识", scope=WORLD)
+    long.add_relation(seed, private, "causal")
+    long.add_relation(seed, other, "causal", context="乙的私密细节")
+    long.add_relation(other, end, "causal")
+    long.record_co_occurrence([seed, private, other])
+    for lookup in (long.get_related, long.get_related_with_weight, long.get_relation_chain):
+        assert [r["memory_id"] for r in lookup(seed, user_id="alice")] == [private]
+        assert lookup(other, user_id="alice") == []
+        assert lookup(seed) == []
+    assert [r["other_id"] for r in long.get_co_occurrence(seed, user_id="alice")] == [private]
+
+
+def test_lance_hits_are_only_candidates_and_sql_owns_visibility(stores, tmp_path):
+    _, _, long, _ = stores
+    import lancedb
+
+    vectors = lancedb.connect(str(tmp_path / "vectors"))
+    records = []
+    for user in ("alice", "bob", "global", WORLD.key, "workspace:one", "conversation:one"):
+        mid = long.store("墙板结算", tags=["结算"], user_id=user, mem_type="common")
+        # Simulate a stale vector index attributing every row to Alice.
+        records.append({"id": mid, "vector": [1.0, 0.0], "user_id": "alice"})
+    table = vectors.create_table("memories", data=records)
+    long._get_lance_table = lambda: table
+    for rows in (
+        long._vector_recall("墙板", "alice", 10, query_vector=[1.0, 0.0]),
+        long._keyword_recall("墙板", "alice", 10),
+        long.get_important(user_id="alice"),
+        long.search_by_tags(["结算"], user_id="alice"),
+        long.search_by_tags(["结算"], user_id="alice", match_all=True),
+    ):
+        assert {r["user_id"] for r in rows} == {"alice", WORLD.key}
+
+
+def test_search_tool_uses_bound_group_not_speakers_private_history(stores):
+    db, _, long, _ = stores
+    _session(db, "conversation", "room-1")
+    seed = long.store("共享规则", scope=WORLD)
+    private = long.store("私人合同", user_id="alice")
+    group = long.store("本群结算", user_id="conversation:room-1")
+    long.add_relation(seed, private, "causal")
+    long.add_relation(seed, group, "causal")
+    calls = []
+
+    def recall(query, *, user_id, top_k):
+        calls.append(user_id)
+        return [{"id": seed, "content": "共享规则"}]
+
+    long.recall = recall
+    tool = create_memory_search_tools(SimpleNamespace(longterm_memory=long))[0]
+    with bind_tool_execution(
+        tool_call_id="1", tool_name="memory_search", arguments={"query": "结算"},
+        artifact_callback=None, person_id="alice", session_id="s",
+    ):
+        output = tool.execute(query="结算")
+    assert calls == ["conversation:room-1"]
+    assert "本群结算" in output and "私人合同" not in output
+
+
+def test_untrusted_old_world_cannot_leak_or_be_promoted(stores):
+    _, short, long, service = stores
+    [result] = service.form_actions(
+        [{"content": "该客户预付了十万", "importance": 0.9}], user_id="alice", source="merged",
+    )
+    short._get_conn().execute(
+        "UPDATE memories0 SET scope_verified=0, scope_type='world', scope_id='world' WHERE id=?",
+        (result.memory_id,),
+    )
+    short._get_conn().commit()
+    assert short.recall("客户", person_id="bob") == []
+    assert service.consolidate_for_dream()["created"] == 0
+    assert long.get_recent(user_id="bob") == []
+
+
+def test_offline_repair_replays_promotion_and_preserves_source(stores, tmp_path):
+    from scripts.migrate_memory_scopes import migrate
+
+    db, short, long, service = stores
+    _session(db, "person", "alice")
+    db.log("s", "assistant", "结算", user_id="alice", metadata={"turn_id": "1"})
+    service.form_actions(
+        [{"content": "客户这次少付了七十三", "importance": 0.9}],
+        user_id="alice", source="merged", session_id="s", turn_id="1",
+    )
+    assert service.consolidate_for_dream()["created"] == 1
+    conn = db._get_conn()
+    conn.execute("UPDATE memories0 SET scope_verified=0, scope_type='agent', scope_id='global', person_id=''")
+    conn.execute("UPDATE memories SET user_id='global', scope_type='agent', scope_id='global'")
+    conn.commit()
+    original = tmp_path / "brain.db"
+    expected = {"short_recovered": 1, "long_recovered": 1}
+    assert migrate(original) == expected
+    output = tmp_path / "new.db"
+    assert migrate(original, output) == expected
+    assert migrate(output) == {}
+    with pytest.raises(FileExistsError):
+        migrate(original, original)
+    for table in ("memories", "memories0"):
+        before = dict(conn.execute(f"SELECT * FROM {table}").fetchone())
+        assert before["scope_type"] == "agent"
+        with closing(sqlite3.connect(output)) as check:
+            check.row_factory = sqlite3.Row
+            after = dict(check.execute(f"SELECT * FROM {table}").fetchone())
+        assert (after["scope_type"], after["scope_id"]) == ("person", "alice")
+        for key in before.keys() - {"scope_id", "scope_type", "user_id", "person_id", "scope_verified"}:
+            assert before[key] == after[key]
+    # One unrelated source message must block both the record and its promotion.
+    conn.execute("INSERT INTO conversation_sessions VALUES ('other', 'person', 'bob')")
+    mid = db.log("other", "user", "其他", user_id="bob")
+    conn.execute(
+        """INSERT INTO memory_evidence_links
+           (memory_layer, memory_id, evidence_type, evidence_id, created_at)
+           VALUES ('short_term', 1, 'message', ?, 1)""", (str(mid),),
+    )
+    conn.commit()
+    assert migrate(original) == {"short_unresolved": 1, "long_unresolved": 1}

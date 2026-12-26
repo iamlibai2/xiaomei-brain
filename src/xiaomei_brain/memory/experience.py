@@ -21,6 +21,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from .scope import MemoryScope, visible_sql
+
 logger = logging.getLogger(__name__)
 
 
@@ -131,7 +133,7 @@ class ExperienceMemory:
 
     # ── 存储 ──────────────────────────────────────────────────────
 
-    def store_experience(self, exp: Experience) -> int:
+    def store_experience(self, exp: Experience, *, user_id: str = "global") -> int:
         """存储一条经验记忆。
 
         Returns:
@@ -148,6 +150,7 @@ class ExperienceMemory:
         memory_id = self._ltm.store(
             content=text,
             source="experience",
+            user_id=user_id,
             tags=tags,
             importance=self._calc_importance(exp),
         )
@@ -191,6 +194,7 @@ class ExperienceMemory:
         outcome_type: str = "",
         top_k: int = 5,
         min_success_rate: float | None = None,
+        *, user_id: str = "global",
     ) -> list[Experience]:
         """语义召回经验记忆。
 
@@ -208,6 +212,7 @@ class ExperienceMemory:
         # 用向量搜索获取候选
         results = self._ltm.recall(
             query=query or "经验 教训 决策",
+            user_id=user_id,
             top_k=top_k * 2,  # 多取一些，后面再过滤
             sources=["experience"],
         )
@@ -299,14 +304,16 @@ class ExperienceMemory:
 
     # ── 查询 ──────────────────────────────────────────────────────
 
-    def get_by_project(self, project_id: str, limit: int = 20) -> list[Experience]:
+    def get_by_project(
+        self, project_id: str, limit: int = 20, *, user_id: str = "global",
+    ) -> list[Experience]:
         """获取项目的所有经验。"""
         conn = self._ltm._get_conn()
         rows = conn.execute(
-            """SELECT id, content, experience_type, project_id, created_at
-               FROM memories WHERE source='experience' AND project_id=?
-               ORDER BY created_at DESC LIMIT ?""",
-            (project_id, limit),
+            f"""SELECT id, content, experience_type, project_id, created_at
+                FROM memories WHERE source='experience' AND project_id=?
+                AND {visible_sql()} ORDER BY created_at DESC LIMIT ?""",
+            (project_id, *MemoryScope.from_key(user_id), limit),
         ).fetchall()
 
         experiences = []
@@ -322,11 +329,11 @@ class ExperienceMemory:
 
         return experiences
 
-    def get_statistics(self, project_id: str = "") -> dict:
+    def get_statistics(self, project_id: str = "", *, user_id: str = "global") -> dict:
         """获取经验统计信息。"""
         conn = self._ltm._get_conn()
-        where = "source='experience'"
-        params: list = []
+        where = f"source='experience' AND {visible_sql()}"
+        params: list = list(MemoryScope.from_key(user_id))
         if project_id:
             where += " AND project_id=?"
             params.append(project_id)
@@ -351,6 +358,7 @@ class ExperienceMemory:
         reflection_text: str,
         llm: Any,
         project_id: str = "",
+        *, user_id: str = "global",
     ) -> Experience | None:
         """从 InnerVoice 反省文本中提取经验。
 
@@ -392,7 +400,7 @@ class ExperienceMemory:
             )
 
             # 存储
-            self.store_experience(exp)
+            self.store_experience(exp, user_id=user_id)
             return exp
 
         except Exception as e:

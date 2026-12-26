@@ -6,6 +6,7 @@ from xiaomei_brain.base.sqlite_store import SQLiteStore
 from xiaomei_brain.gateway.server_methods import MethodRouter
 from xiaomei_brain.memory.longterm import LongTermMemory
 from xiaomei_brain.people import IdentityContext
+from xiaomei_brain.memory.scope import MemoryScope
 
 
 def _identity(person_id: str, conn_id: str) -> IdentityContext:
@@ -43,10 +44,11 @@ def _insert(
 ) -> int:
     cursor = memory._get_conn().execute(
         """INSERT INTO memories
-           (user_id, content, source, created_at, last_accessed, status, type)
-           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+           (user_id, scope_type, scope_id, content, source, created_at, last_accessed, status, type)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             person_id,
+            *MemoryScope.from_key(person_id),
             content,
             source,
             created_at,
@@ -139,15 +141,14 @@ def test_memory_list_only_exposes_current_person_ordinary_memories(tmp_path):
 
     assert response["result"]["has_more"] is False
     assert [item["id"] for item in response["result"]["memories"]] == [
-        str(self_dream),
         str(person_dream),
         str(own_recent),
         str(own_old),
     ]
-    assert response["result"]["memories"][0]["memory_scope"] == "agent"
-    assert response["result"]["memories"][1]["memory_scope"] == "person"
-    assert response["result"]["memories"][3]["tags"] == ["偏好"]
-    assert response["result"]["memories"][3]["last_accessed"] == 1000
+    assert str(self_dream) not in {item["id"] for item in response["result"]["memories"]}
+    assert all(item["memory_scope"] == "person" for item in response["result"]["memories"])
+    assert response["result"]["memories"][-1]["tags"] == ["偏好"]
+    assert response["result"]["memories"][-1]["last_accessed"] == 1000
     assert all("user_id" not in item for item in response["result"]["memories"])
     assert "memory.read" in router._capabilities()
     memory.close()

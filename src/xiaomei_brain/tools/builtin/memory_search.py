@@ -16,13 +16,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import Any
 
 from ..base import Tool, tool
 from ..execution_context import current_tool_execution
-
-if TYPE_CHECKING:
-    from ...memory.longterm import LongTermMemory
+from ...memory.scope import conversation_owner
 
 
 def create_memory_search_tools(agent: Any = None) -> list[Tool]:
@@ -56,13 +54,16 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
             return "记忆系统未初始化。"
 
         execution = current_tool_execution()
-        user_id = (
-            execution.person_id
-            if execution is not None and execution.person_id
-            else getattr(agent, "memory_scope_id", "")
-            or getattr(agent, "user_id", "")
-            or "global"
-        )
+        if execution is not None:
+            user_id = execution.person_id
+            if user_id and execution.session_id:
+                user_id = conversation_owner(
+                    longterm._get_conn(), user_id, execution.session_id,
+                )
+        else:
+            user_id = getattr(agent, "memory_scope_id", "") or getattr(agent, "user_id", "")
+        if not user_id:
+            return "无法确定本次查询的记忆归属。"
 
         import logging
         logger = logging.getLogger(__name__)
@@ -92,7 +93,7 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
 
             # 扩散 1-2 跳
             try:
-                chain = longterm.get_relation_chain(seed_id, depth=2)
+                chain = longterm.get_relation_chain(seed_id, depth=2, user_id=user_id)
                 for rel in chain:
                     mid = rel.get("memory_id")
                     if mid is not None and mid not in seen:

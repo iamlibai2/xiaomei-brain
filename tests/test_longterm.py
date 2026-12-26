@@ -1,11 +1,10 @@
 """Tests for LongTermMemory — SQLite operations (no embedding/LanceDB)."""
 
-import os
-import tempfile
 import time
 
 import pytest
 
+from xiaomei_brain.base.sqlite_store import SQLiteStore
 from xiaomei_brain.memory.longterm import LongTermMemory
 
 
@@ -55,25 +54,14 @@ def test_realtime_memory_index_is_not_recreated_or_built_for_tiny_table():
 
 
 @pytest.fixture
-def ltm(monkeypatch):
+def ltm(monkeypatch, tmp_path):
     """Create LongTermMemory with temp SQLite, no embedding/LanceDB."""
-    # Suppress background embedder warmup thread
-    monkeypatch.setattr(LongTermMemory, "_warmup_embedder", lambda self: None)
-    # Suppress LanceDB vector writes (test only SQLite)
     monkeypatch.setattr(LongTermMemory, "_add_to_lance", lambda self, mid, content, uid: None)
-    monkeypatch.setattr(LongTermMemory, "_update_lance", lambda self, mid, content, uid: None)
-    monkeypatch.setattr(LongTermMemory, "_delete_from_lance", lambda self, mid: None)
-    # Suppress LanceDB narrative vectors
-    monkeypatch.setattr(LongTermMemory, "_add_narrative_vector", lambda self, nm_id, content, uid: None)
-    monkeypatch.setattr(LongTermMemory, "_delete_narrative_vector", lambda self, nm_id: None)
-    # Suppress LanceDB rebuild
-    monkeypatch.setattr(LongTermMemory, "_rebuild_memories_lancedb", lambda self: None)
-    monkeypatch.setattr(LongTermMemory, "_rebuild_narrative_lancedb", lambda self: None)
-
-    with tempfile.TemporaryDirectory() as tmp:
-        db_path = os.path.join(tmp, "brain.db")
-        mem = LongTermMemory(db_path=db_path)
-        yield mem
+    mem = object.__new__(LongTermMemory)
+    SQLiteStore.__init__(mem, tmp_path / "brain.db")
+    mem._init_tables()
+    yield mem
+    mem.close()
 
 
 # ── store / count ──────────────────────────────────────────────

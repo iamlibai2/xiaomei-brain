@@ -80,6 +80,27 @@ def _reviewer(tmp_path, response: str):
     return reviewer, db, short_term, llm
 
 
+def test_group_review_keeps_speaker_checkpoint_and_group_ownership(tmp_path):
+    reviewer, db, short, llm = _reviewer(tmp_path, """{
+        "actions": [{"operation": "ADD", "content": "这次发货按双方签字单结算",
+                     "self": true, "scope_type": "world", "evidence_turn_ids": ["g-0"]}]
+    }""")
+    db._get_conn().execute(
+        "CREATE TABLE conversation_sessions (session_id TEXT, scope_type TEXT, scope_id TEXT)"
+    )
+    db._get_conn().execute("INSERT INTO conversation_sessions VALUES ('g', 'conversation', 'room')")
+    for n in range(3):
+        _log_turn(db, person_id="alice", session_id="g", turn_id=f"g-{n}",
+                  user="按签字单结算", assistant="收到")
+    reviewer.review_next(person_id="alice", session_id="g")
+    assert reviewer.longterm.recall.call_args.kwargs["user_id"] == "conversation:room"
+    assert not short.recall("结算", person_id="alice")
+    assert len(short.recall("结算", person_id="conversation:room")) == 1
+    assert not short.recall("结算", person_id="conversation:other")
+    reviewer.review_next(person_id="alice", session_id="g")
+    assert len(llm.calls) == 1
+
+
 def test_three_turn_review_is_scoped_and_links_exact_evidence(tmp_path):
     response = """{
       "actions": [{

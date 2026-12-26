@@ -142,12 +142,13 @@ def test_memories0_is_created_and_exact_candidate_is_reinforced(tmp_path):
         assert evidence_count == 1
 
 
-def test_recall_filters_person_and_agent_scopes_across_sessions(tmp_path):
+def test_recall_shares_only_world_across_persons(tmp_path):
     store = ShortTermMemoryStore(str(tmp_path / "brain.db"))
     for content, scope_type, scope_id in (
         ("person A likes tea", "person", "person-a"),
         ("person B likes coffee", "person", "person-b"),
         ("agent learned patience", "agent", "global"),
+        ("shared knowledge", "world", "world"),
     ):
         store.remember(
             ShortTermMemoryCandidate(
@@ -167,7 +168,7 @@ def test_recall_filters_person_and_agent_scopes_across_sessions(tmp_path):
     )
     contents = {item["content"] for item in recalled}
     assert "person A likes tea" in contents
-    assert "agent learned patience" in contents
+    assert "agent learned patience" not in contents
     assert "person B likes coffee" not in contents
 
     recalled_from_another_session = store.recall(
@@ -178,7 +179,7 @@ def test_recall_filters_person_and_agent_scopes_across_sessions(tmp_path):
     )
     assert {item["content"] for item in recalled_from_another_session} == {
         "person A likes tea",
-        "agent learned patience",
+        "shared knowledge",
     }
 
 
@@ -262,7 +263,7 @@ def test_legacy_session_memory_is_not_recalled_or_displayed(tmp_path):
     assert short_term.list_for_person("person-a") == []
 
 
-def test_agent_scoped_memory_is_visible_but_other_person_memory_is_not(tmp_path):
+def test_panel_excludes_agent_and_other_person_memories(tmp_path):
     short_term = ShortTermMemoryStore(str(tmp_path / "brain.db"))
     short_term.remember(ShortTermMemoryCandidate(
         content="I learned not to invent personal history for rapport.",
@@ -278,8 +279,7 @@ def test_agent_scoped_memory_is_visible_but_other_person_memory_is_not(tmp_path)
     ))
 
     visible = short_term.list_for_person("person-a")
-    assert len(visible) == 1
-    assert visible[0]["scope_type"] == "agent"
+    assert visible == []
 
 
 def test_incomplete_memory_fragment_is_rejected(tmp_path):
@@ -360,6 +360,7 @@ def test_dream_consolidates_repeated_memory_and_retains_weak_one(tmp_path):
     short_term = ShortTermMemoryStore(str(tmp_path / "brain.db"))
     long_term = MagicMock()
     long_term.store.return_value = 88
+    long_term._get_conn.return_value.execute.return_value.fetchone.return_value = None
     service = MemoryFormationService(short_term=short_term, long_term=long_term)
     repeated = ShortTermMemoryCandidate(
         content="博士不喜欢苹果",
@@ -382,7 +383,10 @@ def test_dream_consolidates_repeated_memory_and_retains_weak_one(tmp_path):
 
     result = service.consolidate_for_dream()
 
-    assert result == {"consolidated": 1, "retained": 1, "expired": 0}
+    assert result == {
+        "consolidated": 1, "created": 1, "reused": 0, "retained": 1,
+        "expired": 0, "material": [],
+    }
     active = short_term.list_active()
     assert [item["content"] for item in active] == ["博士今天穿了蓝色衣服"]
     long_term.store.assert_called_once()

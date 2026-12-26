@@ -12,7 +12,7 @@ class MemoryCandidate:
     operation: str = "ADD"
     tag: str = "event"
     retention: str = "short_term"
-    scope_type: str = "person"
+    scope_type: str = "agent"
     scope_id: str = "global"
     confidence: float = 0.7
     importance: float = 0.5
