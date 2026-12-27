@@ -415,6 +415,23 @@ def test_core_tools_always_included():
         assert core in names, f"Core tool '{core}' missing from selection"
 
 
+def test_artifact_delivery_is_available_without_prefetch_or_skill():
+    from xiaomei_brain.tools.builtin.artifacts import present_artifacts_tool
+
+    reg = ToolRegistry()
+    reg.register(present_artifacts_tool)
+    loader = DynamicToolLoader(reg, top_k=0)
+    for step in (0, 6):
+        schemas, selection = loader.select_openai_tools_with_selection("继续", step=step)
+        assert selection["core"] == ["present_artifacts"]
+        schema, = schemas
+        assert schema["function"]["parameters"]["properties"]["paths"]["type"] == "array"
+        loader.activate_required_tools(["present_artifacts"])
+
+    loader.set_disabled_names({"present_artifacts"})
+    assert not loader.select_tools("继续")
+
+
 def test_memory_search_is_deferred_instead_of_permanent_core():
     from xiaomei_brain.tools.dynamic import _CORE_TOOL_NAMES
 

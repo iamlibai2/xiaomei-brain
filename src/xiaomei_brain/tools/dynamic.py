@@ -52,6 +52,7 @@ _CORE_TOOL_NAMES = frozenset({
     "skill_view",
     "discover",
     "memory_evidence",
+    "present_artifacts",
 })
 
 DEFAULT_TOP_K = 3

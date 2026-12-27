@@ -105,6 +105,37 @@ def test_review_links_only_selected_speakers_of_completed_turns(tmp_path):
     assert "中间调用" not in prompt
 
 
+def test_review_keeps_person_statements_separate_from_own_doubts(tmp_path):
+    reviewer, db, short, llm = _reviewer(tmp_path, """{"actions":[
+        {"nature":"belief","basis":"stated","subject":"春展","aspect":"新增名额",
+         "content":"春展新增18个名额。","quote":"增加了18个名额",
+         "evidence_turn_ids":["T1"],"evidence":["person"]},
+        {"nature":"belief","basis":"stated","subject":"春展","aspect":"是否计入总数",
+         "state":"pending","content":"新增名额是否计入总数待定。",
+         "evidence_turn_ids":["T1"],"evidence":["person","agent"]},
+        {"nature":"belief","basis":"stated","subject":"春展","aspect":"费用",
+         "state":"pending","content":"春展的场地费未定。","quote":"场地费还没定",
+         "evidence_turn_ids":["T2"],"evidence":["person"]},
+        {"nature":"belief","basis":"stated","subject":"春展","aspect":"总数",
+         "content":"春展的总名额有待核实。","quote":"我不确定要不要计入总数",
+         "evidence_turn_ids":["T1"],"evidence":["person"]}
+    ]}""")
+    first, _ = _log_turn(db, person_id="alice", session_id="s", turn_id="a",
+                         user="春展增加了18个名额，先不用算。", assistant="我不确定要不要计入总数。")
+    second, _ = _log_turn(db, person_id="alice", session_id="s", turn_id="b",
+                          user="场地费还没定。", assistant="收到。")
+    result = reviewer.review_next(person_id="alice", session_id="s", batch_turns=2)
+    assert (result.added, result.rejected) == (2, 2)
+    added, fee = result.memory_ids
+    assert short.get_active(added)["state"] == "current"
+    assert short.get_active(fee)["state"] == "pending"
+    assert short.has_evidence(added, (("message", str(first)),))
+    assert short.has_evidence(fee, (("message", str(second)),))
+    facts, replies = llm.calls[0]["messages"][0]["content"].split("【Agent 回复", 1)
+    assert "增加了18个名额" in facts and "场地费还没定" in facts
+    assert "我不确定" not in facts and "agent] 我不确定" in replies
+
+
 def test_group_review_keeps_speaker_checkpoint_and_group_ownership(tmp_path):
     reviewer, db, short, llm = _reviewer(tmp_path, """{
         "actions": [{"operation": "ADD", "content": "这次发货按双方签字单结算",

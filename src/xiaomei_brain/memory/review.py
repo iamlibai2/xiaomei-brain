@@ -194,6 +194,11 @@ class TurnBatchMemoryReviewer:
             if operation not in labels:
                 counts["rejected"] += 1
                 continue
+            # A reply may explain an event, but cannot co-author a person's statement.
+            if (raw.get("nature") == "belief" and raw.get("basis") == "stated"
+                    and raw.get("evidence") != ["person"]):
+                counts["rejected"] += 1
+                continue
             pending.append(raw)
         # New beliefs and revisions are written together; known pairs can
         # still be reviewed even if this batch contains no new actions.
@@ -301,7 +306,8 @@ class TurnBatchMemoryReviewer:
             turn_id = message["turn_id"]
             if turn_id in grouped:
                 grouped[turn_id].append(message)
-        lines: list[str] = []
+        statements: list[str] = []
+        replies: list[str] = []
         evidence: dict[str, tuple[tuple[str, str], ...]] = {}
         for number, turn_id in enumerate(batch["turn_ids"], 1):
             # Short, batch-local handles keep the model from copying long opaque IDs.
@@ -309,7 +315,7 @@ class TurnBatchMemoryReviewer:
             label = f"T{number}"
             while label in grouped:
                 label = f"_{label}"
-            lines.append(f'<turn id="{label}">')
+            statements.append(f'<turn id="{label}">')
             refs: list[tuple[str, str]] = []
             for message in grouped.get(turn_id, []):
                 speaker = "person" if message["role"] == "user" else "agent"
@@ -317,17 +323,24 @@ class TurnBatchMemoryReviewer:
                 timestamp = TurnBatchMemoryReviewer._format_timestamp(
                     message.get("created_at")
                 )
-                lines.append(f"[{timestamp} {speaker}] {content[:2000]}")
+                line = f"[{timestamp} {speaker}] {content[:2000]}"
+                if speaker == "person":
+                    statements.append(line)
+                else:
+                    replies.append(f"{label} {line}")
                 refs.append((speaker, str(message["id"])))
             for n, (_, ref) in enumerate(outputs[turn_id].get("artifact", ())[:8], 1):
                 name = artifact_snapshot_name(self.db._get_conn(), batch["session_id"], ref)
                 if name:
                     selector = f"artifact:{n}"
-                    lines.append(f"[{selector} 产物快照，不代表送达] {json.dumps(name, ensure_ascii=False)}")
+                    statements.append(f"[{selector} 产物快照，不代表送达] {json.dumps(name, ensure_ascii=False)}")
                     refs.append((selector, ref))
-            lines.append("</turn>")
+            statements.append("</turn>")
             evidence[label] = evidence[turn_id] = tuple(refs)
-        return "\n".join(lines), evidence
+        if replies:
+            statements.append("\n【Agent 回复，按轮次对应。可用于理解指代、记录自身经历，不是对方的陈述】")
+            statements.extend(replies)
+        return "\n".join(statements), evidence
 
     def _short_term_candidates(
         self,
