@@ -12,10 +12,12 @@ import json
 import logging
 import re
 import time
+from collections import Counter
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Any
 
+from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
 from .evidence import memory_ref, person_evidence_time
 from .evolution import Revision, revise_belief
@@ -107,11 +109,8 @@ class TurnBatchMemoryReviewer:
         if not owner:
             return MemoryReviewResult(person_id=person_id, session_id=session_id)
         messages_text, evidence_by_turn = self._format_batch(batch)
-        query = "\n".join(
-            str(message.get("content") or "")
-            for message in batch["messages"]
-            if message.get("role") == "user"
-        )
+        statements = [str(m["content"]) for m in batch["messages"] if m["role"] == "user"]
+        query = "\n".join(statements)
         embedder = self._embedding_batch
         query_vectors = (
             embedder([query], source="memory.short_term.review")
@@ -140,7 +139,7 @@ class TurnBatchMemoryReviewer:
             selected = [item for ref, item in candidates.items() if ref.startswith(layer)]
             for mid in reply_only(self.short_term._get_conn(), selected, short=layer == "m0:"):
                 candidates.pop(f"{layer}{mid}", None)
-        self._include_objects(candidates, set(direct), scope, query)
+        self._include_objects(candidates, set(direct), scope, statements)
         prompt = TURN_BATCH_MEMORY_REVIEW_PROMPT.format(
             user_name=user_name or "对方",
             messages=messages_text,
@@ -401,14 +400,14 @@ class TurnBatchMemoryReviewer:
                   AND (s.scope_type='person' OR s.scope_verified=1)
             )
             SELECT 'm0:' || id AS ref, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
-                   content, event_time, event_time_end, created_at
+                   content, event_time, event_time_end, created_at, structured_value
             FROM short WHERE status='active' AND expires_at>:now
         """
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
             sql += """
                 UNION ALL
                 SELECT 'm1:' || id, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
-                       content, event_time, event_time_end, created_at
+                       content, event_time, event_time_end, created_at, NULL AS structured_value
                 FROM memories WHERE scope_type=:scope AND scope_id=:owner AND status='active'
                   AND (valid_until IS NULL OR valid_until>:now)
                   AND id IN (
@@ -422,15 +421,25 @@ class TurnBatchMemoryReviewer:
             """
         return {row["ref"]: dict(row) for row in conn.execute(sql, params)}
 
-    def _include_objects(self, candidates, direct, scope, query):
+    def _include_objects(self, candidates, direct, scope, statements):
         """Give the reviewer a bounded set of prior facets, independent of top K."""
         conn = self.short_term._get_conn()
         subjects.describe(conn, list(candidates.values()))
         seeds = [m for ref, m in candidates.items() if ref in direct]
-        ids = subjects.ids_for(seeds, scope) + subjects.named(conn, scope, query)
-        ids = list(dict.fromkeys(ids or subjects.ids_for(list(candidates.values()), scope)))[:4]
+        # One full alias must not suppress a partial name in another turn.
+        # Only the local name lookup is per statement, not vector search.
+        named = [sid for text in statements for sid in subjects.named(conn, scope, text)]
+        primary = dict.fromkeys(named + subjects.ids_for(seeds, scope))
+        # The first semantic object is useful even for an unnamed follow-up.
+        # Do not fan out every unrelated, one-off hit from another session.
+        hits = Counter(sid for ref, item in candidates.items() if ref not in direct
+                       for sid in subjects.ids_for([item], scope))
+        extra_ids = [sid for rank, (sid, count) in enumerate(hits.most_common())
+                     if rank == 0 or count > 1]
+        ids = list(dict.fromkeys([*primary, *extra_ids]))[:4]
         if not ids:
             return
+        query = "\n".join(statements)
         now = time.time()
         pool = []
         for short in (True, False):
@@ -438,10 +447,30 @@ class TurnBatchMemoryReviewer:
                 ref = memory_ref(item["id"], short=short)
                 if ref not in candidates:
                     pool.append((ref, item))
-        pool.sort(key=lambda pair: (pair[1]["state"] == "pending", pair[1]["score"]), reverse=True)
-        extra = dict(pool[:12])
-        subjects.describe(conn, list(extra.values()))
-        candidates.update(extra)
+        subjects.describe(conn, [item for _, item in pool])
+        preferred = {f"s:{sid}" for sid in primary}
+        pool.sort(key=lambda pair: (
+            any(obj["id"] in preferred for obj in pair[1]["subjects"]),
+            pair[1]["state"] == "pending", pair[1]["score"],
+        ), reverse=True)
+        remaining = 2400  # estimated tokens for expanded facets only
+        added = 0
+        for ref, item in pool:
+            cost = estimate_tokens(self._candidate_line(ref, item))
+            if cost > remaining:
+                continue
+            candidates[ref] = item
+            remaining -= cost
+            added += 1
+            if added == 12:
+                break
+
+    @classmethod
+    def _candidate_line(cls, ref, item):
+        obj = subjects.label(item)
+        identity = f" 对象={obj}" if obj else ""
+        return (f'- [{ref} {cls._format_meaning(item)} time={cls._format_time_range(item)}{identity}] '
+                f'{item.get("content", "")}')
 
     @classmethod
     def _format_candidates(
@@ -455,12 +484,7 @@ class TurnBatchMemoryReviewer:
                 group = "beliefs"
             else:
                 group = "legacy"
-            obj = subjects.label(item)
-            identity = f" 对象={obj}" if obj else ""
-            groups[group].append(
-                f'- [{ref} {cls._format_meaning(item)} time={cls._format_time_range(item)}{identity}] '
-                f'{item.get("content", "")}'
-            )
+            groups[group].append(cls._candidate_line(ref, item))
         return {key: "\n".join(lines) or "（无）" for key, lines in groups.items()}
 
     @staticmethod

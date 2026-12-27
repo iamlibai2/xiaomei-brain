@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections import Counter, defaultdict
 from dataclasses import replace
@@ -154,13 +155,12 @@ class MemoryFormationService:
             if candidate.meaning and candidate.meaning.nature == "belief":
                 meaning = candidate.meaning
                 original = [r for r in evidence if r in person_text]
-                if meaning.related_subject and (
-                        meaning.basis != "stated" or "quote" not in raw
-                        or len(original) != 1 or owner.kind != "person"
-                        or not subjects.stated_target(self.short_term._get_conn(), owner,
-                            meaning.related_subject, meaning.related_subject_id, person_text[original[0]])):
-                    logger.warning("[MemoryFormation] relation needs direct person evidence")
-                    continue
+                if meaning.related_subject:
+                    if (meaning.basis != "stated" or len(original) != 1 or owner.kind != "person"
+                            or not self._grounded_relation(raw, meaning, owner, person_text[original[0]],
+                                                         review=source == "turn_batch_review")):
+                        logger.warning("[MemoryFormation] relation needs direct person evidence")
+                        continue
                 if len(original) == 1:
                     candidate = replace(candidate, meaning=replace(
                         meaning, evidence_id=int(original[0][1])))
@@ -193,11 +193,18 @@ class MemoryFormationService:
                     )
                     continue
             try:
-                updates = self._revisions(revisions.get(key, []), local, review_candidates)
-                if updates and (ids[key] != 1 or not candidate.meaning
+                linked = revisions.get(key, [])
+                updates = self._revisions(linked, local, review_candidates)
+                if source == "turn_batch_review":
+                    updates += self._inline_revisions(raw, review_candidates)
+                    if not updates:
+                        updates = self._scalar_conflicts(candidate, owner, review_candidates)
+                if updates and ((linked and ids[key] != 1) or not candidate.meaning
                                 or candidate.meaning.nature != "belief"
                                 or candidate.operation != "ADD" or candidate.retention != "short_term"):
                     raise subjects.InvalidBinding("revision requires a unique evidenced ADD")
+                if len({r.old for r in updates}) != len(updates):
+                    raise subjects.InvalidBinding("multiple revisions for one previous belief")
                 result = self.form(
                     candidate, source=source, user_id=user_id, session_id=session_id,
                     target_memory_id=target_memory_id, embedder=embedder, revisions=updates,
@@ -208,8 +215,6 @@ class MemoryFormationService:
             if result is not None:
                 if ids[key] == 1:
                     result = replace(result, local_id=key)
-                    if review_counts is not None:
-                        review_counts["updated"] += len(updates)
                     if deferred or key in referenced:
                         conn = self.short_term._get_conn()
                         table = "memories0" if result.layer == "short_term" else "memories"
@@ -219,6 +224,8 @@ class MemoryFormationService:
                         if added:
                             local[key] = dict(added, ref=memory_ref(result.memory_id, short=table == "memories0"))
                             subjects.describe(conn, [local[key]])
+                if review_counts is not None:
+                    review_counts["updated"] += len(updates)
                 results.append(result)
                 accepted.append((raw, result))
         self._link_supports(accepted, owner, allowed_support_refs)
@@ -229,6 +236,73 @@ class MemoryFormationService:
                 if review_counts is not None:
                     review_counts["updated" if ok else "rejected"] += 1
         return results
+
+    def _grounded_relation(self, raw, meaning, owner, text, *, review):
+        conn = self.short_term._get_conn()
+        if "quote" in raw:  # already matched to exactly one authorized message
+            return subjects.stated_target(conn, owner, meaning.related_subject,
+                                          meaning.related_subject_id, text)
+        return (review and raw.get("evidence") == ["person"]
+                and subjects.relation_in_statement(conn, owner, meaning, text, str(raw["content"])))
+
+    @staticmethod
+    def _inline_revisions(raw, candidates):
+        """An ADD can cite existing claims directly, without a generated local id."""
+        result = []
+        for relation in ("corrects", "supersedes", "conflicts"):
+            refs = raw.get(relation, [])
+            if not isinstance(refs, list):
+                raise subjects.InvalidBinding("expected a list of prior belief references")
+            for ref in refs:
+                if (not isinstance(ref, str) or not ref.startswith(("m0:", "m1:"))
+                        or not ref[3:].isdecimal() or candidates is None
+                        or candidates.get(ref, {}).get("nature") != "belief"):
+                    raise subjects.InvalidBinding("not an exposed prior belief")
+                result.append(Revision(ref, relation, raw.get("same_aspect_reason", "")))
+        return tuple(result)
+
+    def _scalar_conflicts(self, candidate, owner, candidates):
+        """A different single value in the same context warrants review, not replacement."""
+        meaning = candidate.meaning
+        value = candidate.structured_value
+        if (owner.kind != "person" or not candidates or candidate.operation != "ADD" or not meaning
+                or meaning.nature != "belief" or meaning.related_subject
+                or meaning.basis == "inferred" or value.get("single") is not True
+                or type(value.get("value")) not in (str, int, float)):
+            return ()
+        conn = self.short_term._get_conn()
+        sid = subjects.identify(conn, owner, meaning.subject, meaning.subject_id)
+        if not sid:
+            return ()
+        result = []
+        for ref, item in candidates.items():
+            if (item.get("nature") != "belief" or item.get("state") != "current"
+                    or (item.get("scope_type"), item.get("scope_id")) != owner
+                    or subjects.primary_ref(item) != f"s:{sid}"
+                    or any(obj.get("role") == "related" for obj in item["subjects"])
+                    or subjects.name_key(item["aspect"]) != subjects.name_key(meaning.aspect)):
+                continue
+            previous = item.get("structured_value")
+            if not previous and ref.startswith("m1:") and item.get("memory_uid"):
+                # Promotion preserves the UID, not a second copy of the structured value.
+                row = conn.execute(
+                    "SELECT structured_value FROM memories0 WHERE memory_uid=? AND scope_type=? "
+                    "AND scope_id=? AND status='consolidated' AND consolidated_memory_id=?",
+                    (item["memory_uid"], *owner, item["id"]),
+                ).fetchone()
+                previous = row[0] if row else None
+            if isinstance(previous, str):
+                try:
+                    previous = json.loads(previous)
+                except ValueError:
+                    continue
+            if (isinstance(previous, dict) and previous.get("single") is True
+                    and type(previous.get("value")) in (str, int, float)
+                    and isinstance(previous["value"], str) == isinstance(value["value"], str)
+                    and previous["value"] != value["value"]
+                    and {**previous, "value": value["value"]} == value):
+                result.append(Revision(ref, "conflicts"))
+        return tuple(result)
 
     @staticmethod
     def _episode_actions(actions, sources):

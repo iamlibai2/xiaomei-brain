@@ -404,6 +404,54 @@ def test_review_separates_report_from_confirmation_and_does_not_use_alias_in_con
     assert len(actual["sources"]) == 1 and "112米" in actual["sources"][0]["text"]
 
 
+def test_review_combines_each_turn_with_semantic_objects_without_extra_encoding(case):
+    db, service, _ = case
+    sku = dict(BELIEF, subject="南桥仓屋面板", aspect="签收量", content="南桥仓屋面板签收152米。")
+    reviewed_turn(case, "before", "陆云也叫小陆。南桥仓屋面板签收152米。", [
+        sku, dict(sku, aspect="余额", content="南桥仓屋面板尚欠7872元。"),
+        dict(BELIEF, subject="北湾厂", aspect="工期", content="北湾厂工期未定。"),
+        dict(BELIEF, subject="北湾厂", aspect="签约日", content="北湾厂已于周二签约。"),
+        dict(BELIEF, subject="小河展厅", aspect="工期", content="展厅工期未定。"),
+        dict(BELIEF, subject="小河展厅", aspect="开幕", content="小河展厅下月开幕。"),
+    ], subject_links=[dict(operation="alias", subject="陆云", alias="小陆", quote="陆云也叫小陆")])
+    turn(db, "1", "小陆又来电话了。")
+    turn(db, "2", "南桥仓那张回单我看错了，是149米。")
+    turn(db, "3", "小陆另一单呢？")
+    service.short_term.find_similar = Mock(return_value=[service.short_term.get_active(i) for i in (3, 5)])
+    service.long_term._embed_batch.reset_mock()
+    _, prompt = run_review(case, 3)
+    assert all(f"m0:{i} nature=belief" in prompt for i in range(1, 5))
+    assert "m0:5 nature=belief" in prompt and "m0:6 nature=belief" not in prompt
+    assert service.long_term._embed_batch.call_count == 1
+
+
+def test_relationship_without_quote_requires_one_direct_source_and_a_relation(case):
+    db, service, _ = case
+    turn(db, "1", "陆云也叫小陆。他订了南桥仓的屋面板。")
+    turn(db, "2", "小陆又订了北湾厂的墙板。")
+    turn(db, "3", "小陆和北馆展会的资料在这里，有两人到场。")
+    first = dict(BELIEF, subject="南桥仓屋面板", aspect="订购人", related_subject="陆云",
+                 content="南桥仓屋面板由陆云订购。", evidence_turn_ids=["T1"])
+    second = dict(first, subject="北湾厂墙板", content="小陆订购了北湾厂墙板。", evidence_turn_ids=["T2"])
+    result, _ = run_review(case, 3, actions=[
+        first, second,
+        dict(second, evidence_turn_ids=["T1", "T2"]),
+        dict(second, quote="并不存在的原话"),
+        dict(second, subject="北馆展会", aspect="策划人", content="北馆展会的策划人是陆云。",
+             evidence_turn_ids=["T3"]),
+        dict(second, subject="虚构项目", content="虚构项目为陆云所订。"),
+        dict(second, evidence=["agent"]), dict(second, basis="inferred"),
+    ], subject_links=[dict(operation="alias", subject="陆云", alias="小陆", quote="陆云也叫小陆")])
+    assert (result.added, result.rejected) == (2, 6)
+    conn = db._get_conn()
+    customer, = subjects.subject_ids(conn, ALICE, "小陆")
+    assert [tuple(r) for r in conn.execute(
+        "SELECT subject_id,evidence_id FROM memory_subjects WHERE role='related' ORDER BY evidence_id"
+    )] == [(customer, 1), (customer, 3)]
+    assert conn.execute("SELECT COUNT(*) FROM subjects").fetchone()[0] == 3
+    assert len(service.short_term.list_active()) == 2
+
+
 def test_review_and_recall_collect_other_facets_even_outside_both_top_k(case):
     from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _meaning_label
 
@@ -910,6 +958,79 @@ def test_unresolved_conflict_is_not_a_replacement_and_invalid_changes_do_not_mut
     assert {m["id"] for m in results if m.get("disputed")} == {1, 3}
     out = read_evidence(db._get_conn(), "alice", "a", ["m0:1"])["memories"][0]
     assert out["changes"] == [{"relation": "conflicts", "new": "m0:3"}]
+
+
+def test_inline_revisions_do_not_need_a_local_id_and_roll_back_together(case):
+    db, service, _ = case
+    amount = dict(BELIEF, subject="南桥仓", aspect="签收量", content="南桥仓签收152米。")
+    reviewed_turn(case, "1", "南桥仓签收152米，余额7872元。", [
+        dict(amount, importance=0.9),
+        dict(amount, aspect="余额", basis="calculated", content="南桥仓余额7872元。"),
+    ])
+    assert service.consolidate_for_dream()["created"] == 1
+    turn(db, "2", "南桥仓回单看错了，签收149米，余款改为7614元。")
+    fixed = dict(amount, evidence_turn_ids=["T1"], content="南桥仓签收149米。")
+    result, prompt = run_review(case, actions=[
+        dict(fixed, corrects=["m1:1", "m0:2"]),  # one mismatched aspect invalidates this group
+        dict(fixed, corrects="m1:1"), dict(fixed, corrects=["m0:9999"]),
+        dict(fixed, corrects=["m1:1"], conflicts=["m1:1"]),
+        dict(fixed, corrects=["m1:1"]),
+        dict(fixed, aspect="余额", basis="calculated", content="南桥仓余额7614元。", corrects=["m0:2"]),
+    ])
+    assert (result.added, result.updated, result.rejected) == (2, 2, 4)
+    assert '"corrects":[' in prompt
+    assert {m["content"] for m in service.short_term.list_active()} == {"南桥仓签收149米。", "南桥仓余额7614元。"}
+    old = read_evidence(db._get_conn(), "alice", "a", ["m1:1", "m0:2"])["memories"]
+    assert all(m["state"] == "corrected" and "152米" in m["sources"][0]["text"] for m in old)
+    assert {m["changes"][0]["new"] for m in old} == {"m0:3", "m0:4"}
+
+
+def test_inline_conflicts_and_resolution_keep_independent_facts(case):
+    db, service, _ = case
+    initial = dict(BELIEF, subject="展览甲", aspect="场馆", content="展览甲场馆为北馆。")
+    reviewed_turn(case, "1", "展览甲场馆为北馆。", [initial])
+    reviewed_turn(case, "2", "有人说展览甲在南馆，等核实。", [
+        dict(initial, content="展览甲另有南馆的说法。", conflicts=["m0:1"], state="pending")])
+    assert {m["id"] for m in service.short_term.recall("展览甲", person_id="alice")
+            if m.get("disputed")} == {1, 2}
+    reviewed_turn(case, "3", "展览甲最终安排在东馆。", [
+        dict(initial, content="展览甲最终安排在东馆。", supersedes=["m0:1", "m0:2"])])
+    assert [m["id"] for m in service.short_term.list_active()] == [3]
+
+
+@pytest.mark.parametrize("promote", [False, True])
+def test_unlinked_single_value_change_disputes_neither_retires_nor_overwrites(case, promote):
+    db, service, _ = case
+    value = dict(single=True, value=80, unit="人", scope="本届")
+    initial = dict(BELIEF, subject="春展", aspect="名额", content="春展名额80人。",
+                   structured_value=value, importance=0.9)
+    reviewed_turn(case, "1", "春展名额80人。", [initial])
+    if promote:
+        assert service.consolidate_for_dream()["created"] == 1
+    turn(db, "2", "春展名额90人。")
+    result, _ = run_review(case, actions=[
+        dict(initial, evidence_turn_ids=["T1"], structured_value=dict(value, value=90), content="春展名额90人。")
+    ])
+    assert (result.added, result.updated, result.rejected) == (1, 1, 0)
+    old_ref = "m1:1" if promote else "m0:1"
+    first, second = read_evidence(db._get_conn(), "alice", "a", [old_ref, "m0:2"])["memories"]
+    assert first["changes"] == [{"relation": "conflicts", "new": "m0:2"}]
+    assert second["changes"] == [{"relation": "conflicts", "old": old_ref}]
+    assert first["state"] == second["state"] == "current"
+    current, long = service.short_term.complete_window([service.short_term.get_active(2)], [], "春展名额")
+    assert len(current + long) == 2 and all(m.get("disputed") for m in current + long)
+
+
+def test_independent_values_and_other_units_do_not_create_false_conflicts(case):
+    db, service, _ = case
+    item = dict(BELIEF, subject="春展", aspect="额度", content="春展额度80元。",
+                structured_value=dict(single=True, value=80, unit="元", scope="本届"))
+    reviewed_turn(case, "1", item["content"], [item])
+    reviewed_turn(case, "2", "春展另有独立额度。", [
+        dict(item, content=f"另一条额度记录{i}。", structured_value=dict(item["structured_value"], value=90, **kw))
+        for i, kw in enumerate([{"single": False}, {"scope": "下一届"}, {"unit": "美元"}])])
+    assert len(service.short_term.list_active()) == 4
+    assert not db._get_conn().execute("SELECT 1 FROM memory_links").fetchone()
 
 
 def test_review_corrects_long_term_using_new_local_id_and_keeps_history_on_promotion(case):

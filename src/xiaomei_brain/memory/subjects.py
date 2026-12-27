@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 import unicodedata
@@ -152,6 +153,62 @@ def stated_target(conn, owner, name: str, ref: str, text: str) -> bool:
         UNION SELECT name_key FROM subject_aliases WHERE subject_id=? AND retired_at IS NULL
     """, (sid, sid))
     return any(row[0] in name_key(text) for row in variants)
+
+
+def relation_in_statement(conn, owner, meaning, text: str, content: str) -> bool:
+    """Ground an explicit relation in one message without guessing from co-occurrence.
+
+    This is only the unquoted path. Both names must be present, even for a
+    known ID. Require wording of the predicate outside the names too. When
+    paraphrasing loses these anchors the reviewer needs an exact quote.
+    """
+    statement = name_key(text)
+    predicate = name_key(content)
+    for name, ref in ((meaning.subject, meaning.subject_id),
+                      (meaning.related_subject, meaning.related_subject_id)):
+        if ref == "unresolved":
+            return False
+        variants = {name_key(name)}
+        sid = identify(conn, owner, name, ref)
+        if sid:
+            variants = {row[0] for row in conn.execute("""
+                SELECT name_key FROM subjects WHERE id=?
+                UNION SELECT name_key FROM subject_aliases WHERE subject_id=? AND retired_at IS NULL
+            """, (sid, sid)) if row[0] in statement and subject_ids(conn, owner, row[0]) == [sid]}
+            if subject_ids(conn, owner, name) == [sid]:
+                variants.add(name_key(name))
+        # Match a possessive between components, never create an alias for it.
+        found = False
+        for value in sorted(variants, key=lambda s: (-len(s), s)):
+            if not value:
+                continue
+            predicate = predicate.replace(value, " ")
+            if value in statement:
+                statement = statement.replace(value, " ")
+                found = True
+            elif len(value) >= 4:
+                for i in range(2, len(value) - 1):
+                    form = value[:i] + "的" + value[i:]
+                    if form in statement:
+                        statement = statement.replace(form, " ")
+                        found = True
+                        break
+        if not found:
+            return False
+    # Require an action/role anchor from the model's assertion in the source,
+    # not an incidental shared character from a name or a role suffix.
+    terms = re.findall(r"[一-鿿]+|[^\W_一-鿿]+", meaning.aspect.casefold())
+    for term in terms:
+        if term in statement and term in predicate:
+            return True
+        if re.fullmatch(r"[一-鿿]{2,}", term):
+            # A shortened verb can still anchor the role ("订了" / "订购人").
+            # A shared suffix such as "人" cannot.
+            if term[0] in predicate and re.search(term[0] + "[了过着]", statement):
+                return True
+            if any(term[i:i+2] in statement and term[i:i+2] in predicate for i in range(len(term)-1)):
+                return True
+    return False
 
 
 def bind(conn, owner: MemoryScope, uid: str, name: str, ref: str = "", *,

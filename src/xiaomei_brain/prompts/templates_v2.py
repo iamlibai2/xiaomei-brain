@@ -21,11 +21,12 @@ _REVIEW_UNITS = """\
 - 经历（nature=event）：发生过什么。保留有意义的完整事件、决定或变化，不记一份回复摘要。可标本批唯一 id，如 e1。
 - 认知（nature=belief）：现在知道什么。写明 subject（具体对象及范围，可是人、项目、物品等）、aspect（单一事项）、basis（stated 明确告知、observed 观察、calculated 计算）。正文须能脱离对话独立理解。
 - 已识别的同一对象可另填 subject_id（复制材料中 s: 开头的对象编号，不是记忆编号），subject 仍写具体称谓。无编号时保留完整名称和限定范围。明确是同名新对象填 new；仅有临时指代或不能确定是哪一个填 unresolved，不猜编号。称谓相似不是同一对象的证据。
-- 能独立变化的人、事物要分开。关系也记一条 belief：如“许宁策划了春展”，subject=春展，aspect=策划人，related_subject=许宁；可填 related_subject_id。不要拼成人名加事项的复合名称，不另记反向关系。关系须 stated、evidence=["person"] 和本次直接依据 quote。引用本批前一条认知的主对象用 @加该条唯一 id。
+- 人和独立变化的事物分别建对象，用一条 belief 表达关系，不把人名拼进事项名称，不另记反向关系。关系必须由对方直接陈述（stated、evidence=["person"]）。两端名称或明确别名与关系在同一条原话中清楚可辨时，引用这一轮即可；有省略、改写、多个可能来源时，加 quote 复制能唯一定位关系的连续原话。仅同时提到、否定或猜测不建肯定关系。引用本批前一条认知的主对象用 @加该条唯一 id。
 - 只有明确的稳定同名才在顶层加 subject_links，如 [{{"operation":"alias","subject":"许宁","alias":"小宁","quote":"许宁也叫小宁"}}]，原话须同时含全称和别名。可以只有别名、actions 为空。临时指代不算别名。
 - 一次指令、这次回复的格式或验收要求不写入记忆（lifetime=task 丢弃）；持续有效的约定或有后续意义的事实才记。不要把不同事项的原话合成一条证据。
-- 明确更正或变更时给新认知唯一 id，顶层 changes 逐项指明，如 [{{"old":"m0:7","new":"b1","relation":"corrects"}}]。原先记错用 corrects，后来改变用 supersedes。只改同对象同范围同一事项；尽量沿用原 aspect，名称不同时必须填 same_aspect_reason 解释为何是同一事项，不能确定则不要替代。
+- 新认知修订旧认知，直接在这条 ADD 内填 corrects、supersedes 或 conflicts 数组，逐一引用【已有认知】里的真实编号。不需要给新认知编临时编号。沿用原 subject_id 和 aspect；若事项名称不同，须填 same_aspect_reason 解释为何同一事项。不同范围、独立有效的事项不要替代。
 - 每条认知只回答一个问题。若更正其中一项不影响另一项，必须分成两条；数值与单位、条件与适用范围不拆。比如同一场展览的开幕日和地点可各自变更，不能写成“日期与地点”一条。一次约定不泛化，承诺不等于已发生。
+- 可确定同一范围下只有一个有效值时，可附 structured_value，如 {{"single":true,"value":80,"unit":"人","scope":"本届核定名额"}}，保留一致的单位和范围。多笔独立记录、多方并存的关系不要标单值；这不能替代明确的修订。
 - stated 只表示对方明确告知，observed 用于亲自查到的资料或结果，calculated 引用计算所用的原始数据。你的回复只能证明你说过什么，不能单独证明外部事实。联想和追问不等于观察，不能因另一对象情况相似就怀疑或更改本对象的事实。
 - 同一事项有争议或尚待确认时，认知填 state=pending，写清各方说法和缺少的依据，不选最新说法作为结论。谁报告了什么是经历，报告值不是确认值。已明确的认知默认 state=current。
 - 同一证据可以同时产生经历和认知，二者分别去重，不必成对。认知由经历支持时用 supported_by 列出经历编号；这不能替代原始证据。
@@ -60,21 +61,21 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """回顾和{user_name}的对话，从原话�
 4. 每项都填 evidence_turn_ids，复制上方原话对应的 turn id，如 ["T2"] 或 ["T1","T2"]；evidence 填 ["person"]（对方原话）或 ["agent"]（你的回复）。只选直接来源；对方已明确告知时不加你的重复转述。保留明确说出的时间，不猜日期。
 5. ADD 只新增短期记忆。相同认知有独立新证据才 REINFORCE，沿用原 subject、aspect、basis、content，另填 target_memory_id（仅 m0: 编号），只引用新证据。
 6. 检查已有认知之间、已有与新增认知之间的变化。即使无需 ADD，也要核对本批前后是否有结论不再成立。只比较同一对象、同一范围中互相取代的结论，按实际含义判断，不能仅凭措辞相似。历史事件、不同批次、独立事项或部分变化仍有有效内容的复合认知不能整条替换。
-   在顶层 changes 数组中逐对列出 old 和 new（已有认知用 m0:… 或 m1:…；新认知给 ADD 填唯一 id，如 b1），以及 relation：
-   supersedes 后来发生变化，原来当时没错；corrects 明确纠正先前的错误；conflicts 两说不一、还无法判定，保留双方待核。新结论必须有本批对方更晚的直接证据，不凭推断、复述或未提及来撤销。若已有新结论，直接引用，不再 ADD。
-   同批内先报错又更正、旧值未成为认知时，只为更正后的值建立认知，直接依据是更正原话，过程保留在经历里。若旧认知已存在，必须在 changes 中引用它。均无变化时返回 {{"actions":[],"changes":[]}}。
+   supersedes 表示后来改变，原来当时没错；corrects 表示原先记错了；conflicts 表示两说不一，保留双方待核。新结论必须有本批对方更晚的直接证据，不凭推断、复述或未提及来撤销。只有新旧两条认知都已在材料中时，才用顶层 changes（old、new 都是已有的 m0: 或 m1: 编号，另填 relation），不要重复 ADD。
+   同批先报错又更正、旧值未成为认知时，只建更正后的认知，过程保留在经历里。更正已有事实时，同时检查以旧值计算出的结论；能重算则分别给出新值并各自引用被修订编号。未变化的事实不另存。无变化返回 {{"actions":[]}}。
 
 7. 原有暂报值出现争议时，用 pending 表达实际值未定；若先前认知与它涉及同一事项，显式用 conflicts 关联待核的各方，不撤销谁曾报告过什么的经历。获得直接确认后，用新的 current 认知逐一替代或纠正不再成立的旧判断，包括 pending。
-8. 按对象复查整组认知，不只比对 aspect 字面。确认一个事项时，逐项找出同一事项的暂报、争议和未定判断，即使旧记录写成 current，也要在 changes 逐条列出。不同口径或可独立变化的事项不要连带撤销。
+8. 按对象复查整组认知，不只比对 aspect 字面。确认一个事项时，逐项找出该事项不再成立的暂报、争议和未定判断，即使旧记录写成 current，也要在新认知的修订数组中逐条列出。
 9. subject_links 中也可用 subject_id（s:编号或本批认知 id 指向其主对象），每项填 quote（完整连续原话）、operation：
    alias / remove_alias 另填 alias；新增仅限原话明确说同一对象稳定使用的另一个称谓，原话须同时包含全称与别名。临时指代、品类、普通称呼或仅同时提到不能当别名。
-   bind / unbind 另填 memory（已有记忆编号或本批 id），纠正误认时把该条认知 bind 到正确主对象；关系目标变化必须新增关系并在 changes 修订。一段经历可关联多个对象。称谓和关系不确定时不做永久关联。
-输出前逐项检查：一个 aspect 只对应一个可独立变更的值或判断；结论写清对象，历史过程留在经历中。同一未决条件和它的直接后果合写，不重复保存中间计算或“对话没提供”。
+   bind / unbind 另填 memory（已有记忆编号或本批 id），纠正误认时把该条认知 bind 到正确主对象；关系目标变化必须新增关系并在其内修订旧关系。一段经历可关联多个对象。称谓和关系不确定时不做永久关联。
+输出前逐项检查：一个 aspect 只对应一个可独立变更的值或判断；结论写清对象，历史过程留在经历中。对照新旧结论，数值或依据已变时，不要把互斥说法当成两个独立现状。计算前提有误，旧的计算结论也要纠正。只保存有后续价值的结果；不重复保存中间计算、“对话没提供”或只约束本次对话的指令。
 只输出 JSON，下面仅示范结构，不复用示例的内容和编号：
 {{"actions":[
   {{"operation":"ADD","nature":"event","id":"e1","content":"负责人确认春季展览改至5月8日，在北馆举办。","evidence_turn_ids":["T1"],"evidence":["person"]}},
-  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"开幕日期","basis":"stated","content":"春季展览改为5月8日开幕。","supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"]}},
-  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"场馆","basis":"stated","content":"春季展览在北馆举办。","supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"]}}
+  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"开幕日期","basis":"stated","content":"春季展览改为5月8日开幕。","supersedes":["m0:7"],"supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"]}},
+  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"场馆","basis":"stated","content":"此前记错，春季展览在北馆举办。","corrects":["m1:3"],"supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"]}},
+  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"策划人","related_subject":"许宁","basis":"stated","content":"春季展览由许宁策划。","evidence_turn_ids":["T2"],"evidence":["person"]}}
 ]}}"""
 
 # ── [USER] 梦境记忆提取 ───────────────────────────────────────
