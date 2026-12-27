@@ -1,0 +1,190 @@
+"""Read only the records linked to a memory, never nearby turns or files."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+from typing import Any
+
+from .scope import MemoryScope
+
+
+MAX_REFS = 8
+_MAX_SOURCES = 8
+_MAX_TEXT = 1600
+_REF = re.compile(r"(?:m0:)?([1-9][0-9]{0,18})")
+
+
+def _valid_ref(ref: Any) -> bool:
+    match = _REF.fullmatch(ref) if isinstance(ref, str) else None
+    return match is not None and int(match[1]) < 2**63
+
+
+def _owner(conn: sqlite3.Connection, person_id: str, session_id: str) -> str:
+    """Only an active, bound conversation can access original records."""
+    if not person_id or not session_id or MemoryScope.from_key(person_id).kind != "person":
+        return ""
+    row = conn.execute(
+        "SELECT scope_type, scope_id FROM conversation_sessions "
+        "WHERE session_id = ? AND deleted_at IS NULL", (session_id,),
+    ).fetchone()
+    if row and row[0] == "person" and row[1] == person_id and not person_id.startswith("conversation:"):
+        return person_id
+    if row and row[0] == "conversation" and row[1]:
+        key = f"conversation:{row[1]}"
+        if not person_id.startswith("conversation:") or person_id == key:
+            return key
+    return ""
+
+
+# Both the summary and every intermediate row must belong to the caller.
+# Shared knowledge grants no access to the private turns it was learned from.
+# A consolidated memories0 row can only be reached through its live parent.
+_LINKS = """
+    SELECT r.ref, e.evidence_type, e.evidence_id, e.id AS link_id,
+           CASE WHEN e.evidence_type = 'artifact' AND json_valid(e.evidence_id)
+                THEN e.evidence_id END AS revision
+    FROM (
+        SELECT value AS ref, 'long_term' AS layer, m.id
+        FROM json_each(:refs) JOIN memories m ON m.id = value
+        WHERE m.scope_type = 'person' AND m.scope_id = :owner AND m.status = 'active'
+          AND (m.valid_until IS NULL OR m.valid_until > :now)
+        UNION ALL
+        SELECT value, 'short_term', s.id
+        FROM json_each(:refs) JOIN memories0 s ON s.id = substr(value, 4)
+        WHERE value LIKE 'm0:%' AND s.scope_type = 'person' AND s.scope_id = :owner
+          AND s.status = 'active' AND s.expires_at > :now
+        UNION ALL
+        SELECT value, 'short_term', s.id
+        FROM json_each(:refs) JOIN memories m ON m.id = value
+        JOIN memory_evidence_links p ON p.memory_layer = 'long_term' AND p.memory_id = m.id
+        JOIN memories0 s ON s.id = p.evidence_id AND s.consolidated_memory_id = m.id
+        WHERE m.scope_type = 'person' AND m.scope_id = :owner AND m.status = 'active'
+          AND (m.valid_until IS NULL OR m.valid_until > :now)
+          AND p.evidence_type = 'short_term_memory' AND s.status = 'consolidated'
+          AND CAST(s.id AS TEXT) = p.evidence_id
+          AND s.scope_type = m.scope_type AND s.scope_id = m.scope_id
+    ) r JOIN memory_evidence_links e ON e.memory_layer = r.layer AND e.memory_id = r.id
+    WHERE e.evidence_type IN ('message', 'tool_result', 'artifact')
+"""
+
+# Artifacts can be overwritten. Match the precise row, turn and revision.
+_SOURCES = f"""
+    FROM ({_LINKS}) l
+    LEFT JOIN messages m ON l.evidence_type IN ('message','tool_result')
+        AND m.id = l.evidence_id AND CAST(m.id AS TEXT) = l.evidence_id
+    LEFT JOIN artifacts a ON l.evidence_type = 'artifact'
+        AND json_array_length(l.revision) = 3
+        AND a.id = json_extract(l.revision, '$[0]')
+        AND a.turn_id = json_extract(l.revision, '$[1]') AND a.turn_id <> ''
+        AND a.updated_at = json_extract(l.revision, '$[2]')
+    JOIN conversation_sessions s ON s.session_id = COALESCE(m.session_id, a.session_id)
+    WHERE s.deleted_at IS NULL AND (
+        (s.scope_type = 'person' AND s.scope_id = :owner
+            AND COALESCE(m.user_id, a.user_id) = :owner AND :group = 0)
+        OR (s.scope_type = 'conversation' AND 'conversation:' || s.scope_id = :owner AND :group = 1)
+    ) AND (
+        a.id IS NOT NULL OR (
+            trim(m.content, char(9,10,13,32)) <> '' AND (
+                (l.evidence_type = 'message' AND (
+                    m.role = 'user' OR (m.role = 'assistant' AND CASE WHEN json_valid(m.metadata)
+                        THEN COALESCE(json_array_length(m.metadata, '$.tool_calls'), 0) = 0 END)
+                ))
+                OR (l.evidence_type = 'tool_result' AND m.role = 'tool')
+            )
+        )
+    )
+"""
+
+
+_INTERNAL = re.compile(r"<(think|memory)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.I | re.S)
+
+
+def _excerpt(content: str, role: str, tool_name: str, limit: int) -> tuple[str, bool]:
+    from ..llm.trace_store import sanitize_model_payload
+
+    text = content
+    if role == "assistant":
+        text = _INTERNAL.sub("", text)
+    if role == "tool" and text.lstrip().startswith(("{", "[")):
+        try:
+            data = json.loads(text)
+            if tool_name == "present_artifacts" and isinstance(data, dict):
+                data = {k: data[k] for k in ("delivered", "count", "message", "error") if k in data}
+            text = json.dumps(sanitize_model_payload(data), ensure_ascii=False)
+        except (ValueError, RecursionError):
+            # Don't replay a partial structured payload containing credentials.
+            return "工具结果非完整 JSON，未展开。", True
+    else:
+        value = sanitize_model_payload(text)
+        text = value if isinstance(value, str) else "[二进制内容已省略]"
+    return text[:limit], len(text) > limit
+
+
+def _project(row: sqlite3.Row, *, group: bool, person_id: str, limit: int) -> dict | None:
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["stamp"]))
+    if row["evidence_type"] == "artifact":
+        return {"source": "artifact", "name": row["name"], "updated_at": stamp,
+                "artifact_id": row["artifact_id"]}
+    role = row["role"]
+    source = {"user": "person", "assistant": "agent", "tool": "tool_result"}[role]
+    text, clipped = _excerpt(row["content"], role, row["tool_name"], limit)
+    if not text.strip():
+        return None
+    item = {"source": source, "time": stamp, "text": text}
+    if clipped:
+        item["truncated"] = True
+    if source == "tool_result":
+        item["tool"] = row["tool_name"]
+    if group and source == "person":
+        item["speaker"] = "当前发言人" if row["user_id"] == person_id else "群内其他发言人"
+    return item
+
+
+def read_evidence(conn: sqlite3.Connection, person_id: str, session_id: str, refs: list[str]) -> dict:
+    """Bounded lookup by memory ID. Missing and inaccessible refs look identical."""
+    if not isinstance(refs, list) or not 1 <= len(refs) <= MAX_REFS or not all(map(_valid_ref, refs)):
+        return {"error": 'refs 应为记忆编号数组，例如 ["5","m0:10"]，一次最多 8 条。'}
+    results = {ref: {"ref": ref, "sources": []} for ref in refs}
+    owner = _owner(conn, person_id, session_id)
+    if owner:
+        params = dict(owner=owner, group=owner.startswith("conversation:"), now=time.time(),
+                      refs=json.dumps(list(results)))
+        _collect(conn, params, person_id, results)
+    for item in results.values():
+        if not item["sources"]:
+            item["note"] = "未找到可回查的原始证据，不能据此确认原话。"
+    return {"memories": list(results.values())}
+
+
+def _collect(conn: sqlite3.Connection, params: dict, person_id: str, results: dict) -> None:
+    # Rank identifiers first: don't sort/copy potentially large tool outputs.
+    rows = conn.execute(f"""
+        SELECT r.*, m.user_id, m.role, m.tool_name, substr(m.content,1,16384) AS content,
+               a.name, a.artifact_id
+        FROM (
+            SELECT l.ref, l.evidence_type, m.id AS mid, a.id AS aid,
+                   COALESCE(m.created_at, a.updated_at) AS stamp,
+                   row_number() OVER (
+                       PARTITION BY l.ref ORDER BY COALESCE(m.created_at, a.updated_at) DESC,
+                       MAX(l.link_id) DESC
+                   ) AS n
+            {_SOURCES}
+            GROUP BY l.ref, l.evidence_type, l.evidence_id
+        ) r LEFT JOIN messages m ON m.id = r.mid LEFT JOIN artifacts a ON a.id = r.aid
+        WHERE r.n <= :limit ORDER BY r.n
+    """, {**params, "limit": _MAX_SOURCES + 1})
+    remaining = {ref: 12000 // len(results) for ref in results}
+    for row in rows:
+        ref = row["ref"]
+        result = results[ref]
+        if row["n"] > _MAX_SOURCES or remaining[ref] <= 0:
+            result["truncated"] = True
+            continue
+        entry = _project(row, group=params["group"], person_id=person_id,
+                         limit=min(_MAX_TEXT, remaining[ref]))
+        if entry:
+            remaining[ref] -= len(entry.get("text", ""))
+            result["sources"].append(entry)

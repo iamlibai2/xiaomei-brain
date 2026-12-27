@@ -51,6 +51,7 @@ _CORE_TOOL_NAMES = frozenset({
     "edit_file",
     "skill_view",
     "discover",
+    "memory_evidence",
 })
 
 DEFAULT_TOP_K = 3

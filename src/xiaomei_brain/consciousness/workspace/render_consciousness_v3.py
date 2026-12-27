@@ -744,6 +744,13 @@ def _format_memory_time(item: dict, *, include_formation_fallback: bool = True) 
     return "发生时间未知"
 
 
+def _memory_ref(mid, *, short: bool = False) -> str:
+    """只标注有实际记忆编号的条目，短期和长期记忆的编号可能相同。"""
+    if not mid:
+        return ""
+    return f"[m0:{mid}] " if short else f"[{mid}] "
+
+
 def _render_short_term_memories(si) -> list[str]:
     """渲染仍在短期保持、尚未巩固为长期认知的近期经历。"""
     items = getattr(si.memory, "short_term_memories", None) or []
@@ -751,14 +758,15 @@ def _render_short_term_memories(si) -> list[str]:
         return []
     lines = [
         "\n<短期记忆>",
-        "这些是你近期仍记得、但尚未形成长期认知的事情。它们可能过期，使用时注意时间和不确定性。",
+        "这些是近期记忆摘要，可能过期，不等于原话。需要核实时可用行首编号调用 memory_evidence。",
     ]
     for item in items[:8]:
         content = str(item.get("content", ""))[:240]
         confidence = float(item.get("confidence", 0.0) or 0.0)
         kind = str(item.get("kind", "event"))
         time_label = _format_memory_time(item)
-        lines.append(f"- [{kind} 置信度{confidence:.0%}；{time_label}] {content}")
+        ref = _memory_ref(item.get("id"), short=True)
+        lines.append(f"- {ref}[{kind} 置信度{confidence:.0%}；{time_label}] {content}")
     lines.append("</短期记忆>")
     return lines
 
@@ -789,8 +797,7 @@ def _render_longterm_memories(si) -> list[str]:
     MAX_MEM_CONTENT = 300
     lines = [
         "\n<长期记忆>",
-        "以下是你的长期记忆，当对方问及相关信息时，你必须主动引用这些记忆来回答，"
-        "不要说'你不记得'或让对方自己回答。"
+        "以下是长期记忆摘要，不等于对方的原话或确认。需要核实时可用行首编号调用 memory_evidence。"
         "“发生于”来自原始消息证据，可用于时间推理；“形成于”只表示何时记住，不能当作事情发生时间。",
     ]
     for m in items:
@@ -802,7 +809,8 @@ def _render_longterm_memories(si) -> list[str]:
         tags = m.get("tags") or []
         tag_str = ",".join(tags) if tags else ""
         time_part = _format_memory_time(m)
-        lines.append(f"- [{level} {eff:.2f}；{time_part}] {content}  [{tag_str}]")
+        ref = _memory_ref(m.get("id"))
+        lines.append(f"- {ref}[{level} {eff:.2f}；{time_part}] {content}  [{tag_str}]")
     lines.append("</长期记忆>")
     return lines
 
@@ -830,7 +838,8 @@ def _render_relation_chains(si) -> list[str]:
         if content:
             if len(content) > MAX_CHAIN_CONTENT:
                 content = content[:MAX_CHAIN_CONTENT] + "..."
-            lines.append(f"- [跳{hop}] {content} （{rel_label}）")
+            ref = _memory_ref(c.get("memory_id"))
+            lines.append(f"- {ref}[跳{hop}] {content} （{rel_label}）")
     lines.append("</记忆关联链>")
     return lines
 
@@ -1152,9 +1161,11 @@ def _render_experience(si) -> list[str]:
     for exp in experiences[-5:]:
         if isinstance(exp, dict):
             content = exp.get('content', '')
-            lines.append(f"- {content[:200]}")
+            ref = _memory_ref(exp.get("memory_id"))
+            lines.append(f"- {ref}{content[:200]}")
         elif hasattr(exp, 'to_text'):
-            lines.append(f"- {exp.to_text()[:200]}")
+            ref = _memory_ref(getattr(exp, "memory_id", None))
+            lines.append(f"- {ref}{exp.to_text()[:200]}")
     lines.append("</任务经验>")
     return lines
 

@@ -21,10 +21,11 @@ from typing import Any
 from ..base import Tool, tool
 from ..execution_context import current_tool_execution
 from ...memory.scope import conversation_owner
+from .memory_evidence import create_memory_evidence_tool
 
 
 def create_memory_search_tools(agent: Any = None) -> list[Tool]:
-    """Create memory_search tool with spreading activation.
+    """Create semantic memory search and directed evidence lookup tools.
 
     Args:
         agent: AgentInstance reference for lazy dependency resolution.
@@ -151,33 +152,21 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
 
         lines = [f"「{query}」相关的记忆（共 {len(displayed)} 条）：\n"]
 
-        if experiences:
-            lines.append("### 相关经验")
-            for m in experiences:
-                lines.append(f"- [{time_label(m)}] {m.get('content', '')[:200]}")
-            lines.append("")
-
-        if knowledges:
-            lines.append("### 我知道什么")
-            for m in knowledges:
-                lines.append(f"- [{time_label(m)}] {m.get('content', '')[:300]}")
-            lines.append("")
-
-        if skills:
-            lines.append("### 我会怎么做")
-            for m in skills:
-                conf = m.get("confidence")
-                if conf is not None:
-                    lines.append(f"- [{time_label(m)}] {m.get('content', '')[:200]} (confidence={conf:.2f})")
-                else:
-                    lines.append(f"- [{time_label(m)}] {m.get('content', '')[:200]}")
-            lines.append("")
-
-        if others:
-            lines.append("### 其他相关记忆")
-            for m in others:
-                mem_type = str(m.get("type") or "未分类")
-                lines.append(f"- [{mem_type}] [{time_label(m)}] {str(m.get('content') or '')[:300]}")
+        for title, rows, limit in (
+            ("相关经验", experiences, 200),
+            ("我知道什么", knowledges, 300),
+            ("我会怎么做", skills, 200),
+            ("其他相关记忆", others, 300),
+        ):
+            if not rows:
+                continue
+            lines.append(f"### {title}")
+            for m in rows:
+                mid = m["memory_id"] if "_seed_id" in m else m["id"]
+                kind = f"[{m.get('type') or '未分类'}] " if rows is others else ""
+                conf = m.get("confidence") if rows is skills else None
+                suffix = f" (confidence={conf:.2f})" if conf is not None else ""
+                lines.append(f"- [{mid}] {kind}[{time_label(m)}] {str(m['content'])[:limit]}{suffix}")
             lines.append("")
 
         # 清理内部字段
@@ -188,4 +177,4 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
 
         return "\n".join(lines)
 
-    return [memory_search]
+    return [memory_search, create_memory_evidence_tool(agent)]
