@@ -553,6 +553,52 @@ def test_review_combines_each_turn_with_semantic_objects_without_extra_encoding(
     assert service.long_term._embed_batch.call_count == 1
 
 
+def test_review_uses_same_message_episode_for_normalized_relation_and_alias_recall(case):
+    db, service, extractor = case
+    text = "客户闻雪岑，平常我们都叫她柚姐。闻雪岑找我订了栖鹭书市展架。"
+    turn(db, "1", text)
+    episode = dict(EVENT, content="闻雪岑订购栖鹭书市展架。", quote="闻雪岑找我订了栖鹭书市展架。")
+    assert extractor.execute_block(json.dumps({"actions": [episode]}), "alice",
+                                   session_id="a", turn_id="1") == [1]
+    turn(db, "2", "按验收合格数量结算。")
+    turn(db, "3", "复核后签收合格134套。")
+    relation = dict(BELIEF, subject="栖鹭书市展架订单", aspect="订购人", related_subject="闻雪岑",
+                    content="栖鹭书市展架订单由闻雪岑订购。", supported_by=["m0:1"],
+                    evidence_turn_ids=["T1"])
+    result, _ = run_review(case, 3, actions=[
+        relation,
+        dict(BELIEF, subject=relation["subject"], aspect="验收数量", content="签收合格134套。",
+             evidence_turn_ids=["T3"]),
+    ], subject_links=[dict(operation="alias", subject="闻雪岑", alias="柚姐",
+                           quote="客户闻雪岑，平常我们都叫她柚姐。")])
+    assert (result.added, result.updated, result.rejected) == (2, 1, 0)
+    conn = db._get_conn()
+    assert supporting_events(conn, ALICE, "m0:2") == ["m0:1"]
+    assert read_evidence(conn, "alice", "a", ["m0:2"])["memories"][0]["sources"][0]["text"] == text
+    # No semantic hits or conversation history: the alias must reach the other object.
+    recalled, _ = service.short_term.complete_window([], [], "柚姐那单", person_id="alice")
+    assert {2, 3} <= {m["id"] for m in recalled}
+    assert service.short_term.complete_window([], [], "柚姐那单", person_id="bob") == ([], [])
+
+
+def test_normalized_relation_cannot_borrow_an_episode_from_another_message(case):
+    db, service, _ = case
+    turn(db, "1", "许宁发来了春展的资料。")
+    turn(db, "2", "许宁负责策划秋展。")
+    service.form_actions([dict(EVENT, content="许宁策划了秋展。")],
+                         source="immediate", user_id="alice", session_id="a", turn_id="2")
+    relation = dict(BELIEF, subject="春季展览", aspect="策划人", related_subject="许宁",
+                    content="春季展览由许宁策划。", evidence_turn_ids=["T1"])
+    result, prompt = run_review(case, 2, actions=[
+        dict(relation, supported_by=["m0:1"]),
+        dict(relation, supported_by=["m0:99"]),
+        dict(relation, evidence_turn_ids=["T2"], supported_by=["m0:1"], quote="不存在的原话"),
+    ])
+    assert "m0:1 nature=event" in prompt
+    assert (result.added, result.rejected) == (0, 3)
+    assert not subjects.subject_ids(db._get_conn(), ALICE, "春季展览")
+
+
 def test_relationship_without_quote_requires_one_direct_source_and_a_relation(case):
     db, service, _ = case
     turn(db, "1", "陆云也叫小陆。他订了南桥仓的屋面板。")

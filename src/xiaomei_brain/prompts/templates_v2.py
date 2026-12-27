@@ -21,7 +21,7 @@ _REVIEW_UNITS = """\
 - 经历（nature=event）：发生过什么。保留有意义的完整事件、决定或变化，不记一份回复摘要。可标本批唯一 id，如 e1。
 - 认知（nature=belief）：现在知道什么。写明 subject（具体对象及范围，可是人、项目、物品等）、aspect（单一事项）、basis（stated 明确告知、observed 观察、calculated 计算）。正文须能脱离对话独立理解。
 - 已识别的同一对象可另填 subject_id（复制材料中 s: 开头的对象编号，不是记忆编号），subject 仍写具体称谓。无编号时保留完整名称和限定范围。明确是同名新对象填 new；仅有临时指代或不能确定是哪一个填 unresolved，不猜编号。称谓相似不是同一对象的证据。
-- 人和独立变化的事物分别建对象，用一条 belief 表达关系，不把人名拼进事项名称，不另记反向关系。关系必须由对方直接陈述（stated、evidence=["person"]）。两端名称或明确别名与关系在同一条原话中清楚可辨时，引用这一轮即可；有省略、改写、多个可能来源时，加 quote 复制能唯一定位关系的连续原话。仅同时提到、否定或猜测不建肯定关系。引用本批前一条认知的主对象用 @加该条唯一 id。
+- 人和独立变化的事物分别建对象，用一条 belief 表达关系，不把人名拼进事项名称，不另记反向关系。关系必须由对方直接陈述（stated、evidence=["person"]），同时填 evidence_turn_ids 和 quote。quote 照抄能说明关系的连续原话，不要把整理后的对象名称写回引文。仅同时提到、否定或猜测不建肯定关系。引用本批前一条认知的主对象用 @加该条唯一 id。
 - 只有明确的稳定同名才在顶层加 subject_links，如 [{{"operation":"alias","subject":"许宁","alias":"小宁","quote":"许宁也叫小宁"}}]，原话须同时含全称和别名。可以只有别名、actions 为空。临时指代不算别名。
 - 一次指令、这次回复的格式或验收要求不写入记忆（lifetime=task 丢弃）；持续有效的约定或有后续意义的事实才记。不要把不同事项的原话合成一条证据。
 - 新认知修订旧认知，直接在这条 ADD 内填 corrects、supersedes 或 conflicts 数组，逐一引用【已有认知】里的真实编号。不需要给新认知编临时编号。沿用原 subject_id 和 aspect；若事项名称不同，须填 same_aspect_reason 解释为何同一事项。不同范围、独立有效的事项不要替代。
@@ -77,7 +77,7 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """回顾和{user_name}的对话，从原话�
   {{"operation":"ADD","nature":"event","id":"e1","content":"负责人确认春季展览改至5月8日，在北馆举办。","evidence_turn_ids":["T1"],"evidence":["person"]}},
   {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"开幕日期","basis":"stated","content":"春季展览改为5月8日开幕。","supersedes":["m0:7"],"supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"]}},
   {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"场馆","basis":"stated","content":"此前记错，春季展览在北馆举办。","corrects":["m1:3"],"supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"]}},
-  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"策划人","related_subject":"许宁","basis":"stated","content":"春季展览由许宁策划。","evidence_turn_ids":["T2"],"evidence":["person"]}}
+  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"策划人","related_subject":"许宁","basis":"stated","content":"春季展览由许宁策划。","evidence_turn_ids":["T2"],"evidence":["person"],"quote":"这次春展请许宁来策划。"}}
 ]}}"""
 
 # ── [USER] 梦境记忆提取 ───────────────────────────────────────

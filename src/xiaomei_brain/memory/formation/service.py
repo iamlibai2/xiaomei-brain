@@ -12,7 +12,7 @@ from typing import Any
 
 from .models import FormationResult, MemoryCandidate
 from .policies import ready_for_consolidation
-from ..evidence import artifact_snapshot_name, memory_ref
+from ..evidence import artifact_snapshot_name, memory_ref, person_evidence_time
 from .. import subjects
 from ..evolution import Meaning, Revision, link_support
 from ..recall import reply_only
@@ -99,8 +99,10 @@ class MemoryFormationService:
         owner = MemoryScope.from_key(user_id)
         messages = list(review_messages or ())
         links = subject_links if isinstance(subject_links, list) else []
-        if evidence_by_turn is None and any(isinstance(a, dict) and ("quote" in a or "valid_through" in a)
-                                            for a in actions):
+        if evidence_by_turn is None and any(
+            isinstance(a, dict) and ("quote" in a or "valid_through" in a or "related_subject" in a)
+            for a in actions
+        ):
             for ref in sources.get("person", ()):
                 message = self.conversation_db.get_user_message(int(ref[1]), session_id)
                 if message:
@@ -189,8 +191,10 @@ class MemoryFormationService:
                     candidate = replace(candidate, valid_until=until)
                 if meaning.related_subject:
                     if (meaning.basis != "stated" or len(original) != 1 or owner.kind != "person"
-                            or not self._grounded_relation(raw, meaning, owner, person_text[original[0]],
-                                                         review=source == "turn_batch_review")):
+                            or not self._grounded_relation(
+                                raw, meaning, owner, original[0][1], person_text[original[0]],
+                                review=source == "turn_batch_review", events=allowed_support_refs,
+                            )):
                         logger.warning("[MemoryFormation] relation needs direct person evidence")
                         continue
                 if len(original) == 1:
@@ -269,13 +273,23 @@ class MemoryFormationService:
                     review_counts["updated" if ok else "rejected"] += 1
         return results
 
-    def _grounded_relation(self, raw, meaning, owner, text, *, review):
+    def _grounded_relation(self, raw, meaning, owner, message_id, text, *, review, events):
         conn = self.short_term._get_conn()
-        if "quote" in raw:  # already matched to exactly one authorized message
-            return subjects.stated_target(conn, owner, meaning.related_subject,
-                                          meaning.related_subject_id, text)
-        return (review and raw.get("evidence") == ["person"]
-                and subjects.relation_in_statement(conn, owner, meaning, text, str(raw["content"])))
+        if "quote" not in raw:
+            if not review or raw.get("evidence") != ["person"]:
+                return False
+            # An exposed episode can point back to the very same person message.
+            # Its summary, a neighbouring turn or a guessed memory ID cannot substitute for it.
+            refs = raw.get("supported_by")
+            if not (events and isinstance(refs, list) and any(
+                isinstance(ref, str) and ref in events
+                and person_evidence_time(conn, owner.id, ref, {message_id}) is not None
+                for ref in refs
+            )):
+                return subjects.relation_in_statement(conn, owner, meaning, text, str(raw["content"]))
+        # For either verified source the primary label may be a normalized description.
+        return subjects.stated_target(conn, owner, meaning.related_subject,
+                                      meaning.related_subject_id, text)
 
     @staticmethod
     def _inline_revisions(raw, candidates):
