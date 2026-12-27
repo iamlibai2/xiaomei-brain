@@ -38,17 +38,34 @@ class MemoryFormationService:
         allowed_target_ids: set[int] | None = None,
         embedder: Any = None,
     ) -> list[FormationResult]:
+        if not actions:
+            return []
         if self.conversation_db is not None and session_id:
             user_id = conversation_owner(self.conversation_db._get_conn(), user_id, session_id)
         if not user_id:
             return []
         results: list[FormationResult] = []
-        default_evidence = self._evidence_refs(session_id=session_id, turn_id=turn_id)
+        sources = {}
+        if evidence_by_turn is None and self.conversation_db and session_id and turn_id:
+            include_outputs = any(
+                isinstance(raw, dict) and isinstance(raw.get("evidence"), list)
+                and any(isinstance(s, str) and s.partition(":")[0] in {"artifact", "tool_result"}
+                        for s in raw["evidence"])
+                for raw in actions
+            )
+            try:
+                sources = self.conversation_db.get_turn_evidence(
+                    session_id, turn_id, user_id, include_outputs=include_outputs,
+                )
+            except Exception:
+                logger.warning("[MemoryFormation] Turn evidence lookup failed", exc_info=True)
         for raw in actions:
+            if not isinstance(raw, dict):
+                continue
             evidence = self._evidence_for_action(
                 raw,
                 evidence_by_turn=evidence_by_turn,
-                default_evidence=default_evidence,
+                sources=sources,
             )
             if evidence_by_turn is not None and not evidence:
                 logger.warning(
@@ -323,7 +340,7 @@ class MemoryFormationService:
         structured = raw.get("structured_value")
         if not isinstance(structured, dict):
             structured = {}
-        event_time, event_time_end = self._evidence_time_range(evidence_refs)
+        event_time, event_time_end = self._evidence_time_range(evidence_refs, session_id)
         return MemoryCandidate(
             content=content,
             operation=operation,
@@ -354,22 +371,37 @@ class MemoryFormationService:
         raw: dict[str, Any],
         *,
         evidence_by_turn: dict[str, tuple[tuple[str, str], ...]] | None,
-        default_evidence: tuple[tuple[str, str], ...],
+        sources: dict[str, list[tuple[str, str]]],
     ) -> tuple[tuple[str, str], ...]:
-        if evidence_by_turn is None:
-            return default_evidence
-        requested = raw.get("evidence_turn_ids") if isinstance(raw, dict) else None
-        if not isinstance(requested, list):
+        """The model selects sources; only server-resolved references can be stored."""
+        requested = raw.get("evidence")
+        if "evidence" in raw and (
+            not isinstance(requested, list)
+            or not all(isinstance(s, str) and s for s in requested)
+        ):
             return ()
-        refs: list[tuple[str, str]] = []
-        seen: set[tuple[str, str]] = set()
-        for raw_turn_id in requested:
-            turn_id = str(raw_turn_id or "").strip()
-            for ref in evidence_by_turn.get(turn_id, ()):
-                if ref not in seen:
-                    refs.append(ref)
-                    seen.add(ref)
-        return tuple(refs)
+        if evidence_by_turn is not None:
+            turns = raw.get("evidence_turn_ids")
+            if not isinstance(turns, list) or not turns or any(
+                not isinstance(t, str) or t not in evidence_by_turn for t in turns
+            ):
+                return ()
+            sources = {}
+            for turn in turns:
+                for speaker, mid in evidence_by_turn[turn]:
+                    sources.setdefault(speaker, []).append(("message", mid))
+        if requested is None:
+            # Legacy actions: dialogue provenance only, never all tools or files.
+            refs = [r for kind in ("person", "agent", "message") for r in sources.get(kind, ())]
+        else:
+            refs = []
+            for selector in requested:
+                matches = sources.get(selector, ())
+                # A bare output kind is unambiguous only with one candidate.
+                if not matches or (selector not in {"person", "agent"} and len(matches) != 1):
+                    return ()
+                refs.extend(matches)
+        return tuple(dict.fromkeys(refs))
 
     def _target_is_related(
         self,
@@ -413,35 +445,6 @@ class MemoryFormationService:
         except (TypeError, ValueError):
             return default
 
-    def _evidence_refs(self, *, session_id: str, turn_id: str) -> tuple[tuple[str, str], ...]:
-        if not self.conversation_db or not session_id:
-            return ()
-        try:
-            recent = self.conversation_db.get_recent(20, session_id=session_id)
-        except Exception as exc:
-            logger.debug("[MemoryFormation] evidence lookup failed: %s", exc)
-            return ()
-        refs: list[tuple[str, str]] = []
-        if turn_id:
-            import json
-            for message in reversed(recent):
-                try:
-                    metadata = json.loads(message.get("metadata") or "{}")
-                except (TypeError, json.JSONDecodeError):
-                    metadata = {}
-                if isinstance(metadata, dict) and str(metadata.get("turn_id") or "") == turn_id:
-                    if message.get("role") in {"user", "assistant"}:
-                        refs.append(("message", str(message.get("id"))))
-            if refs:
-                return tuple(refs)
-        for message in reversed(recent):
-            if message.get("role") not in {"user", "assistant"}:
-                continue
-            refs.append(("message", str(message.get("id"))))
-            if len(refs) >= 2:
-                break
-        return tuple(refs)
-
     def _link_long_term_evidence(
         self,
         memory_id: int,
@@ -463,8 +466,9 @@ class MemoryFormationService:
     def _evidence_time_range(
         self,
         evidence_refs: tuple[tuple[str, str], ...],
+        session_id: str,
     ) -> tuple[float | None, float | None]:
-        """Derive event time only from trusted source messages.
+        """Derive event time only from trusted sources.
 
         Model-written dates are deliberately ignored: a memory may summarize
         several messages, so its factual time is the source range, while
@@ -477,10 +481,13 @@ class MemoryFormationService:
         if not callable(getter):
             return None, None
         for evidence_type, evidence_id in evidence_refs:
-            if evidence_type != "message":
-                continue
             try:
-                value = getter(int(evidence_id))
+                if evidence_type == "artifact":
+                    value = self.conversation_db.get_artifact_evidence_time(evidence_id, session_id)
+                elif evidence_type in {"message", "tool_result"}:
+                    value = getter(int(evidence_id), session_id)
+                else:
+                    continue
             except Exception as exc:
                 logger.debug(
                     "[MemoryFormation] evidence timestamp lookup failed for %s: %s",

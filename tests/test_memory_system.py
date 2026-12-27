@@ -144,6 +144,7 @@ def test_dag_summary():
         summaries = dag.get_higher_summaries(sid, max_tokens=2000)
         print(f"  Higher summaries: {len(summaries)}")
 
+        dag.close()
         db.close()
 
     print("  [PASS] DAG Summary Graph")

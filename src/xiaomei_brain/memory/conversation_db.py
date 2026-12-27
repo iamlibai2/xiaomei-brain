@@ -379,6 +379,10 @@ class ConversationDB(SQLiteStore):
                FROM messages
                WHERE user_id = ? AND session_id = ? AND id > ?
                  AND role IN ('user', 'assistant')
+                 AND TRIM(content, char(9,10,13,32)) <> ''
+                 AND CASE WHEN json_valid(metadata) THEN
+                       role = 'user' OR COALESCE(json_array_length(metadata, '$.tool_calls'), 0) = 0
+                     ELSE 0 END
                ORDER BY id ASC
                LIMIT 200""",
             (
@@ -396,9 +400,15 @@ class ConversationDB(SQLiteStore):
                 metadata = json.loads(item.get("metadata") or "{}")
             except (TypeError, json.JSONDecodeError):
                 metadata = {}
-            turn_id = str(metadata.get("turn_id") or "").strip()
+            if not isinstance(metadata, dict) or not str(item["content"]).strip():
+                continue
+            turn_id = str(
+                (metadata.get("steered_into_turn_id") if item["role"] == "user" else None)
+                or metadata.get("turn_id") or ""
+            ).strip()
             if not turn_id:
                 continue
+            item["turn_id"] = turn_id
             if turn_id not in turns:
                 turns[turn_id] = []
                 order.append(turn_id)
@@ -877,6 +887,80 @@ class ConversationDB(SQLiteStore):
             if isinstance(metadata, dict) and metadata.get("turn_id") == turn_id:
                 return dict(row)
         return None
+
+    def get_turn_evidence(
+        self, session_id: str, turn_id: str, owner: str, *, include_outputs: bool = False,
+    ) -> dict[str, list[tuple[str, str]]]:
+        return self.resolve_turn_evidence(
+            self._get_conn(), session_id, turn_id, owner, include_outputs=include_outputs,
+        )
+
+    @staticmethod
+    def resolve_turn_evidence(
+        conn: sqlite3.Connection, session_id: str, turn_id: str, owner: str, *,
+        include_outputs: bool = False,
+    ) -> dict[str, list[tuple[str, str]]]:
+        """Resolve exact, scoped references without loading tool payloads into Python."""
+        from .scope import conversation_owner
+
+        if not session_id or not turn_id or not owner:
+            return {}
+        if conversation_owner(conn, owner, session_id) != owner:
+            return {}
+        # A bound group owns the Turn even though messages retain their speaker.
+        group = owner.startswith("conversation:") and conversation_owner(
+            conn, "global", session_id
+        ) == owner
+        rows = conn.execute(
+            """SELECT id, role, tool_call_id
+               FROM messages
+               WHERE session_id = ? AND (user_id = ? OR ?)
+                 AND (role IN ('user','assistant') OR (? AND role = 'tool'))
+                 AND CASE WHEN json_valid(metadata) THEN
+                       CASE WHEN role = 'user' THEN
+                          COALESCE(NULLIF(json_extract(metadata, '$.steered_into_turn_id'), ''),
+                                   json_extract(metadata, '$.turn_id'))
+                       ELSE json_extract(metadata, '$.turn_id') END = ?
+                       AND (role != 'assistant' OR
+                            COALESCE(json_array_length(metadata, '$.tool_calls'), 0) = 0)
+                     ELSE 0 END
+                 AND TRIM(content, char(9,10,13,32)) <> ''
+               ORDER BY id""",
+            (session_id, owner, group, include_outputs, turn_id),
+        )
+        sources: dict[str, list[tuple[str, str]]] = {}
+        for row in rows:
+            ref = ("message", str(row["id"]))
+            if row["role"] == "user":
+                sources.setdefault("person", []).append(ref)
+            elif row["role"] == "assistant":
+                sources["agent"] = [ref]
+            else:
+                tool_ref = ("tool_result", str(row["id"]))
+                sources.setdefault("tool_result", []).append(tool_ref)
+                if row["tool_call_id"]:
+                    sources.setdefault("tool_result:" + row["tool_call_id"], []).append(tool_ref)
+
+        if include_outputs:
+            for row in conn.execute(
+                """SELECT id, artifact_id, updated_at FROM artifacts
+                   WHERE session_id = ? AND turn_id = ? AND (user_id = ? OR ?)
+                     AND artifact_id <> ''""", (session_id, turn_id, owner, group),
+            ):
+                # Artifacts are upserted. Pin the row AND revision, never a path.
+                ref = ("artifact", json.dumps([row["id"], turn_id, row["updated_at"]]))
+                sources.setdefault("artifact", []).append(ref)
+                sources.setdefault("artifact:" + row["artifact_id"], []).append(ref)
+        return sources
+
+    def get_artifact_evidence_time(self, ref: str, session_id: str) -> float | None:
+        row_id, turn_id, updated_at = json.loads(ref)
+        row = self._get_conn().execute(
+            """SELECT updated_at FROM artifacts
+               WHERE id = ? AND session_id = ? AND turn_id = ? AND updated_at = ?""",
+            (row_id, session_id, turn_id, updated_at),
+        ).fetchone()
+        return float(row[0]) if row else None
 
     def get_message_created_at(self, message_id: int, session_id: str | None = None) -> float | None:
         """Return a message timestamp for aligning cross-table history cursors."""

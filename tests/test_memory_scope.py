@@ -57,6 +57,68 @@ def stores(tmp_path):
     long.close()
 
 
+def _links(db, result, layer="short_term"):
+    return {tuple(row) for row in db._get_conn().execute(
+        "SELECT evidence_type, evidence_id FROM memory_evidence_links "
+        "WHERE memory_layer=? AND memory_id=?", (layer, result),
+    )}
+
+
+def test_long_turn_keeps_the_person_separate_from_the_reply_and_outputs(stores):
+    db, short, long, service = stores
+    meta = {"turn_id": "turn"}
+    original = db.log("s", "user", "折弯单独结算", "alice", metadata=meta)
+    for n in range(22):
+        db.log("s", "assistant", "检查中" if n else "", "alice",
+               metadata={**meta, "tool_calls": [{"id": str(n)}]})
+        tool = db.log("s", "tool", "结果", "alice", tool_call_id=str(n), metadata=meta)
+    db.log("s", "user", "别人的原话", "bob", metadata=meta)
+    db.log("other", "user", "另一会话", "alice", metadata=meta)
+    db.log("s", "assistant", " ", "alice", metadata=meta)
+    report = {"id": "report", "turn_id": "turn", "name": "report.xlsx"}
+    db.save_artifact("s", report, user_id="alice")
+    answer = db.log("s", "assistant", "已生成草稿", "alice", metadata=meta)
+    fact, reply, output, file = service.form_actions([
+        {"content": "这次折弯单独结算", "importance": 0.9, "evidence": ["person"]},
+        {"content": "我说明了本次单据的进度", "self": True, "evidence": ["agent"]},
+        {"content": "工具返回了核对结果", "evidence": ["tool_result:21"]},
+        {"content": "结算草稿已生成", "evidence": ["artifact"]},
+    ], source="dialogue", session_id="s", turn_id="turn", user_id="alice")
+    assert _links(db, fact.memory_id) == {("message", str(original))}
+    assert _links(db, reply.memory_id) == {("message", str(answer))}
+    assert reply.scope_id == "alice"
+    assert _links(db, output.memory_id) == {("tool_result", str(tool))}
+    ((kind, ref),) = _links(db, file.memory_id)
+    assert kind == "artifact"
+    assert db.get_artifact_evidence_time(ref, "s") == report["updated_at"]
+    db.save_artifact("s", {**report, "turn_id": "revision"}, user_id="alice")
+    assert db.get_artifact_evidence_time(ref, "s") is None
+
+    service.consolidate_for_dream()
+    promoted = long._get_conn().execute("SELECT * FROM memories WHERE scope_id='alice'").fetchone()
+    assert _links(db, promoted["id"], "long_term") == {("short_term_memory", str(fact.memory_id))}
+    assert promoted["event_time"] == promoted["event_time_end"] == db.get_message_created_at(original)
+
+
+def test_missing_ambiguous_or_forged_evidence_never_guesses(stores):
+    db, _, _, service = stores
+    for name in ["first", "second"]:
+        db.log("s", "tool", "完成", "alice", tool_call_id=name, metadata={"turn_id": "t"})
+        db.save_artifact("s", {"id": name, "turn_id": "t", "name": name}, user_id="alice")
+    original = db.log("s", "user", "刚才的表格", "alice", metadata={"turn_id": "t"})
+    for n, selector in enumerate(["tool_result", "artifact", "artifact:other", "message:1",
+                                   "agent", 1, None]):
+        result, = service.form_actions(
+            [{"content": f"没有可靠依据的记忆{n}", "evidence": [selector]}],
+            source="dialogue", session_id="s", turn_id="t", user_id="alice",
+        )
+        assert not _links(db, result.memory_id)
+    for turn in ("", "missing", "t"):
+        result, = service.form_actions([{"content": f"旧协议仅关联当前对话{turn}"}],
+                                      source="dialogue", session_id="s", turn_id=turn, user_id="alice")
+        assert _links(db, result.memory_id) == ({("message", str(original))} if turn == "t" else set())
+
+
 def test_project_experience_and_counts_are_owner_scoped(stores):
     from xiaomei_brain.memory.experience import Experience, ExperienceMemory
 
@@ -95,6 +157,29 @@ def _session(db, kind, owner):
     conn.execute("CREATE TABLE conversation_sessions (session_id TEXT, scope_type TEXT, scope_id TEXT)")
     conn.execute("INSERT INTO conversation_sessions VALUES ('s', ?, ?)", (kind, owner))
     conn.commit()
+
+
+def test_immediate_person_evidence_does_not_change_group_ownership(stores):
+    db, short, long, service = stores
+    _session(db, "conversation", "room")
+    meta = {"turn_id": "g"}
+    first = db.log("s", "user", "按签收结算", "alice", metadata=meta)
+    db.log("s", "assistant", "收到", "alice", metadata=meta)
+    db.log("private", "user", "私聊内容", "alice", metadata=meta)
+    extractor = MemoryExtractor(longterm_memory=long, conversation_db=db, formation_service=service)
+    action = {"content": "按实际签收数量结算", "evidence": ["person"], "self": True}
+    mid, = extractor.execute_block(json.dumps({"actions": [action]}), user_id="alice",
+                                   session_id="s", turn_id="g")
+    assert short.get_active(mid)["scope_id"] == "conversation:room"
+    assert _links(db, mid) == {("message", str(first))}
+    assert not db.get_turn_evidence("s", "g", "alice")
+    assert not db.get_turn_evidence("s", "g", "conversation:elsewhere")
+    second = db.log("s", "user", "确认按签收结算", "bob", metadata={"turn_id": "g2"})
+    action.update(type="REINFORCE", target_memory_id=mid)
+    extractor.execute_block(json.dumps({"actions": [action]}), user_id="bob",
+                            session_id="s", turn_id="g2")
+    assert _links(db, mid) == {("message", str(first)), ("message", str(second))}
+    assert not short.recall("结算", person_id="alice")
 
 
 @pytest.mark.parametrize("scope", ["agent", "world", "workspace", "person"])
@@ -240,6 +325,44 @@ def test_untrusted_old_world_cannot_leak_or_be_promoted(stores):
     assert short.recall("客户", person_id="bob") == []
     assert service.consolidate_for_dream()["created"] == 0
     assert long.get_recent(user_id="bob") == []
+
+
+def test_offline_evidence_repair_needs_explicit_source_and_only_changes_copy(stores, tmp_path):
+    from scripts.repair_memory_evidence import repair
+
+    db, _, _, service = stores
+    _session(db, "person", "alice")
+    first = db.log("s", "user", "以签收数量为准", "alice", metadata={"turn_id": "t"})
+    bad = db.log("s", "assistant", "", "alice",
+                 metadata={"turn_id": "t", "tool_calls": [{"id": "a"}]})
+    fact, = service.form_actions([{"content": "本项目按签收数量结算", "importance": 0.9}],
+                                 user_id="alice", source="immediate", session_id="s", turn_id="t")
+    service.consolidate_for_dream()
+    conn = db._get_conn()
+    conn.execute("UPDATE memory_evidence_links SET evidence_id=? WHERE memory_layer='short_term'",
+                 (str(bad),))
+    conn.execute("UPDATE memories0 SET event_time=1, event_time_end=1")
+    conn.execute("UPDATE memories SET event_time=1, event_time_end=1")
+    conn.commit()
+    original = tmp_path / "brain.db"
+    target = tmp_path / "fixed.db"
+    mid = fact.memory_id
+    assert repair(original, {})[mid]["candidates"] == {"person": 1}
+    with pytest.raises(ValueError):
+        repair(original, {mid: "agent"}, target)
+    with pytest.raises(FileExistsError):
+        repair(original, {mid: "person"}, original)
+    assert not target.exists()
+    report = repair(original, {mid: "person"}, target)
+    assert report[mid]["selected"] == ("message", str(first))
+    assert repair(target, {}) == {}
+    assert _links(db, mid) == {("message", str(bad))}
+    assert conn.execute("SELECT event_time FROM memories").fetchone()[0] == 1
+    with closing(sqlite3.connect(target)) as copy:
+        stamp = db.get_message_created_at(first)
+        for table in ("memories0", "memories"):
+            row = copy.execute(f"SELECT event_time, event_time_end, scope_id FROM {table}").fetchone()
+            assert row == (stamp, stamp, "alice")
 
 
 def test_offline_repair_replays_promotion_and_preserves_source(stores, tmp_path):

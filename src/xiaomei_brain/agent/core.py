@@ -997,25 +997,14 @@ class Agent:
                             _pending_artifact_outputs,
                             _presented_outputs,
                         )
-                        # Extract MEMORY block from response and execute
+                        # Strip the block now, but persist the reply before linking evidence.
                         memory_block, clean_content = "", content
                         has_extractor = hasattr(self, "memory_extractor") and self.memory_extractor
                         if has_extractor:
                             memory_block, clean_content = self.memory_extractor.extract_memory_block(content)
-                            logger.info("[Memory] extracted block='%s' clean_len=%d", memory_block[:50] if memory_block else "", len(clean_content) if clean_content else 0)
-                            if memory_block:
-                                self.memory_extractor.execute_block(
-                                    memory_block,
-                                    user_id=self.memory_scope_id,
-                                    session_id=self.session_id,
-                                    turn_id=self.turn_id,
-                                )
-                                if self.internal_display:
-                                    self.internal_display.record_memory(memory_block)
 
-                            # Extract THINK block (见证层) from response — must use RAW content, not clean_content
-                            # (clean_content already stripped MEMORY block, which would also remove any ‖ that follows)
-                            think_data, clean_content = self.memory_extractor.extract_think_block(content)
+                            # Keep MEMORY out of the persisted reply even when there is no THINK block.
+                            think_data, clean_content = self.memory_extractor.extract_think_block(clean_content)
                             logger.info(
                                 "[Memory] extracted think block: %s, raw_stream len=%d, tags=%s",
                                 "found" if think_data else "none",
@@ -1045,7 +1034,7 @@ class Agent:
                                 logger.info("\033[91m[Procedure]\033[0m recorded execution: %s", proc_id)
 
                         # Use clean content for display and logging
-                        display_content = clean_content or content
+                        display_content = clean_content if memory_block else (clean_content or content)
                         assistant_msg_id = None
                         if self.conversation_db:
                             meta = {}
@@ -1070,6 +1059,19 @@ class Agent:
                         if self.turn_id:
                             msg["turn_id"] = self.turn_id
                         self.messages.append(msg)
+
+                        if memory_block:
+                            try:
+                                self.memory_extractor.execute_block(
+                                    memory_block,
+                                    user_id=self.memory_scope_id,
+                                    session_id=self.session_id,
+                                    turn_id=self.turn_id,
+                                )
+                                if self.internal_display:
+                                    self.internal_display.record_memory(memory_block)
+                            except Exception:
+                                logger.exception("[Memory] Post-reply memory processing failed")
 
                         # Co-write to experience stream
                         if self.exp_stream:

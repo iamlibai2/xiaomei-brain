@@ -80,6 +80,31 @@ def _reviewer(tmp_path, response: str):
     return reviewer, db, short_term, llm
 
 
+def test_review_links_only_selected_speakers_of_completed_turns(tmp_path):
+    reviewer, db, _, llm = _reviewer(tmp_path, """{"actions":[
+        {"content":"折弯必须单独结算","evidence_turn_ids":["t"],"evidence":["person"]},
+        {"content":"我承诺重新核对结算","evidence_turn_ids":["t"],"evidence":["agent"]},
+        {"content":"引用批次之外的轮次","evidence_turn_ids":["t","other"],"evidence":["person"]}
+    ]}""")
+    first = db.log("s", "user", "折弯单独结算", "alice", metadata={"turn_id":"t"})
+    for _ in range(201):
+        db.log("s", "assistant", "中间调用", "alice",
+               metadata={"turn_id":"t", "tool_calls":[{"id":"call"}]})
+    assert not db.get_next_memory_review_batch("alice", "s", batch_turns=1)
+    steer = db.log("s", "user", "以签收为准", "alice",
+                   metadata={"turn_id":"steer", "steered_into_turn_id":"t"})
+    reply = db.log("s", "assistant", "我会复核", "alice", metadata={"turn_id":"t"})
+    result = reviewer.review_next(person_id="alice", session_id="s", batch_turns=1)
+    a, b = result.memory_ids
+    rows = db._get_conn().execute(
+        "SELECT memory_id, evidence_id FROM memory_evidence_links WHERE evidence_type='message'"
+    )
+    assert {tuple(row) for row in rows} == {(a, str(first)), (a, str(steer)), (b, str(reply))}
+    prompt = llm.calls[0]["messages"][0]["content"]
+    assert "person] 以签收为准" in prompt and "agent] 我会复核" in prompt
+    assert "中间调用" not in prompt
+
+
 def test_group_review_keeps_speaker_checkpoint_and_group_ownership(tmp_path):
     reviewer, db, short, llm = _reviewer(tmp_path, """{
         "actions": [{"operation": "ADD", "content": "这次发货按双方签字单结算",

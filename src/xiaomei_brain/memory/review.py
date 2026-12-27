@@ -235,11 +235,7 @@ class TurnBatchMemoryReviewer:
     ) -> tuple[str, dict[str, tuple[tuple[str, str], ...]]]:
         grouped: dict[str, list[dict[str, Any]]] = {turn_id: [] for turn_id in batch["turn_ids"]}
         for message in batch["messages"]:
-            try:
-                metadata = json.loads(message.get("metadata") or "{}")
-            except (TypeError, json.JSONDecodeError):
-                metadata = {}
-            turn_id = str(metadata.get("turn_id") or "")
+            turn_id = message["turn_id"]
             if turn_id in grouped:
                 grouped[turn_id].append(message)
         lines: list[str] = []
@@ -248,15 +244,13 @@ class TurnBatchMemoryReviewer:
             lines.append(f'<turn id="{turn_id}">')
             refs: list[tuple[str, str]] = []
             for message in grouped.get(turn_id, []):
-                role = str(message.get("role") or "")
-                if role not in {"user", "assistant"}:
-                    continue
+                speaker = "person" if message["role"] == "user" else "agent"
                 content = str(message.get("content") or "").strip()
                 timestamp = TurnBatchMemoryReviewer._format_timestamp(
                     message.get("created_at")
                 )
-                lines.append(f"[{timestamp} {role}] {content[:2000]}")
-                refs.append(("message", str(message.get("id"))))
+                lines.append(f"[{timestamp} {speaker}] {content[:2000]}")
+                refs.append((speaker, str(message["id"])))
             lines.append("</turn>")
             evidence[turn_id] = tuple(refs)
         return "\n".join(lines), evidence

@@ -46,6 +46,7 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """复盘下面一组完整对话轮次，整�
 - NOOP：没有值得处理的内容。
 - UPDATE、MERGE、REINFORCE 必须填写候选中的 target_memory_id。
 - 每个动作必须填写 evidence_turn_ids，且只能引用本批对话标出的 turn_id。
+- 可选 evidence 指明各自的原话来源：["person"] 是对方，["agent"] 是你自己，双方都有依据才填两项。来源不决定归属。
 - 只记录关于当前人物或 Agent 自身、脱离本次会话后仍然完整且有用的认识。
 - self 仅描述你是否参与了这段经历。记忆归属由当前会话决定，不要填写 scope_type 或 scope_id。
 - 当前文件、当前任务步骤、临时操作要求以及依赖“这个、第二个、上一段”等现场指代的内容属于会话上下文，输出 NOOP，不写入记忆。
@@ -61,7 +62,8 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """复盘下面一组完整对话轮次，整�
       "self": false,
       "confidence": 0.0,
       "importance": 0.0,
-      "evidence_turn_ids": ["turn_id"]
+      "evidence_turn_ids": ["turn_id"],
+      "evidence": ["person"]
     }}
   ]
 }}
@@ -153,6 +155,8 @@ MEMORY_DECISION_PROMPT = """\
 - 如果新记忆与已有记忆有语义关联，在 relations 字段建立关联
 - 关系类型: causal(因果), temporal(时序), contrast(对比), contains(包含)
 - 判断处理方式：ADD（全新）、UPDATE（更新旧记忆）、MERGE（合并同类）、NOOP（无意义/重复/推测）
+- 每条记忆可用 evidence 数组指明本轮依据：person 对方原话，agent 你自己的回复，tool_result 工具返回，artifact 产物。来源不决定记忆归属。
+- 对方的要求与你实际做成的事分开记。多份结果时用 tool_result:调用ID 或 artifact:产物ID 指定，不猜编号。仅有要求、回复或文件不能证明已交付。
 - 每条记忆必须有 retention：默认使用 short_term。只有对方明确说“请记住”、稳定身份信息、长期安全事实，或明确纠正已有长期记忆时，才使用 long_term
 - 普通聊天细节、临时计划、偏好线索、关系线索和近期事件都先进入 short_term，等待重复强化或梦境整理
 - tag 优先使用 temporary_plan、unfinished、event、preference_signal、relationship_signal、emotion_event；明确长期事实可继续使用事实、偏好、关系等标签
@@ -188,14 +192,14 @@ MEMORY_DECISION_PROMPT = """\
 你的正常回复内容...
 
 <MEMORY>
-{{"relations": [], "actions": [{{"type": "ADD", "tag": "preference_signal", "content": "{user_name}这次表示喜欢川菜", "retention": "short_term", "confidence": 0.7, "importance": 0.5, "scenes": ["美食"], "self": false}}]}}
+{{"relations": [], "actions": [{{"type": "ADD", "tag": "preference_signal", "content": "{user_name}这次表示喜欢川菜", "retention": "short_term", "confidence": 0.7, "importance": 0.5, "scenes": ["美食"], "self": false, "evidence": ["person"]}}]}}
 </MEMORY>
 
 示例：
 好的，我记住了你喜欢川菜！
 
 <MEMORY>
-{{"relations": [], "actions": [{{"type": "ADD", "tag": "preference_signal", "content": "{user_name}这次表示喜欢川菜", "retention": "short_term", "confidence": 0.7, "importance": 0.5, "scenes": ["美食"], "self": false}}]}}
+{{"relations": [], "actions": [{{"type": "ADD", "tag": "preference_signal", "content": "{user_name}这次表示喜欢川菜", "retention": "short_term", "confidence": 0.7, "importance": 0.5, "scenes": ["美食"], "self": false, "evidence": ["person"]}}]}}
 </MEMORY>
 """
 

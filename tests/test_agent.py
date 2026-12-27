@@ -63,6 +63,36 @@ def test_agent_simple_response(mock_llm, registry):
     assert response == "Hello!"
 
 
+@pytest.mark.parametrize("fail", [True, False])
+def test_agent_persists_clean_reply_before_memory(mock_llm, registry, tmp_path, fail):
+    from xiaomei_brain.memory.conversation_db import ConversationDB
+    from xiaomei_brain.memory.extractor import MemoryExtractor
+
+    db = ConversationDB(tmp_path / "brain.db")
+    agent = Agent(llm=mock_llm, tools=registry, system_prompt="Test")
+    agent.conversation_db = db
+    agent.user_id = agent.memory_scope_id = "alice"
+    agent.session_id, agent.turn_id = "session", "turn"
+    agent.memory_extractor = MemoryExtractor(conversation_db=db)
+    seen = []
+
+    def capture(block, *, user_id, session_id, turn_id):
+        seen.append(db.get_turn_evidence(session_id, turn_id, user_id))
+        if fail:
+            raise RuntimeError("memory write failed")
+
+    agent.memory_extractor.execute_block = capture
+    _setup_mock_llm(mock_llm, '已生成草稿。<MEMORY>{"actions":[]}</MEMORY>')
+    try:
+        _chat(agent, "做个草稿")
+        reply = agent.messages[-1]
+        assert reply["content"] == "已生成草稿。"
+        assert seen[0]["agent"] == [("message", str(reply["id"]))]
+        assert db.get_recent(1, session_id="session")[0]["content"] == reply["content"]
+    finally:
+        db.close()
+
+
 def test_agent_completion_guard_is_generic_and_bounded(mock_llm, registry):
     agent = Agent(llm=mock_llm, tools=registry, system_prompt="Test")
     agent.add_completion_guard(lambda _runtime, _content: CompletionGuardResult(
@@ -891,6 +921,7 @@ def test_steer_injected_at_tool_batch_boundary(mock_llm, registry):
 
     agent = Agent(llm=mock_llm, tools=registry, max_steps=5)
     dynamic_loader = Mock()
+    dynamic_loader.activate_required_tools.return_value = ([], [])
     dynamic_loader.select_openai_tools_with_selection.return_value = (
         None,
         {"step": 0, "core": [], "required": [], "discovered": [], "semantic": []},
