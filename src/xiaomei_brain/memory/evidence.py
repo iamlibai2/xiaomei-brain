@@ -14,12 +14,18 @@ from .scope import MemoryScope
 MAX_REFS = 8
 _MAX_SOURCES = 8
 _MAX_TEXT = 1600
-_REF = re.compile(r"(?:m0:)?([1-9][0-9]{0,18})")
+_REF = re.compile(r"(m[01]:)?([1-9][0-9]{0,18})")
 
 
-def _valid_ref(ref: Any) -> bool:
-    match = _REF.fullmatch(ref) if isinstance(ref, str) else None
-    return match is not None and int(match[1]) < 2**63
+def memory_ref(memory_id: int | str | None, *, short: bool = False) -> str:
+    """Format a database ID for the model and Desktop. Bare IDs historically meant long-term."""
+    if not memory_id:
+        return ""
+    match = _REF.fullmatch(str(memory_id))
+    if not match or int(match[2]) >= 2**63:
+        return ""
+    prefix = match[1] or ("m0:" if short else "m1:")
+    return prefix + match[2]
 
 
 def _owner(conn: sqlite3.Connection, person_id: str, session_id: str) -> str:
@@ -48,8 +54,8 @@ _LINKS = """
                 THEN e.evidence_id END AS revision
     FROM (
         SELECT value AS ref, 'long_term' AS layer, m.id
-        FROM json_each(:refs) JOIN memories m ON m.id = value
-        WHERE m.scope_type = 'person' AND m.scope_id = :owner AND m.status = 'active'
+        FROM json_each(:refs) JOIN memories m ON m.id = substr(value, 4)
+        WHERE value LIKE 'm1:%' AND m.scope_type = 'person' AND m.scope_id = :owner AND m.status = 'active'
           AND (m.valid_until IS NULL OR m.valid_until > :now)
         UNION ALL
         SELECT value, 'short_term', s.id
@@ -58,10 +64,10 @@ _LINKS = """
           AND s.status = 'active' AND s.expires_at > :now
         UNION ALL
         SELECT value, 'short_term', s.id
-        FROM json_each(:refs) JOIN memories m ON m.id = value
+        FROM json_each(:refs) JOIN memories m ON m.id = substr(value, 4)
         JOIN memory_evidence_links p ON p.memory_layer = 'long_term' AND p.memory_id = m.id
         JOIN memories0 s ON s.id = p.evidence_id AND s.consolidated_memory_id = m.id
-        WHERE m.scope_type = 'person' AND m.scope_id = :owner AND m.status = 'active'
+        WHERE value LIKE 'm1:%' AND m.scope_type = 'person' AND m.scope_id = :owner AND m.status = 'active'
           AND (m.valid_until IS NULL OR m.valid_until > :now)
           AND p.evidence_type = 'short_term_memory' AND s.status = 'consolidated'
           AND CAST(s.id AS TEXT) = p.evidence_id
@@ -145,9 +151,14 @@ def _project(row: sqlite3.Row, *, group: bool, person_id: str, limit: int) -> di
 
 def read_evidence(conn: sqlite3.Connection, person_id: str, session_id: str, refs: list[str]) -> dict:
     """Bounded lookup by memory ID. Missing and inaccessible refs look identical."""
-    if not isinstance(refs, list) or not 1 <= len(refs) <= MAX_REFS or not all(map(_valid_ref, refs)):
-        return {"error": 'refs 应为记忆编号数组，例如 ["5","m0:10"]，一次最多 8 条。'}
-    results = {ref: {"ref": ref, "sources": []} for ref in refs}
+    if not isinstance(refs, list) or not 1 <= len(refs) <= MAX_REFS:
+        return {"error": f"refs 应为记忆编号数组，一次可查 1 至 {MAX_REFS} 条。"}
+    results = {}
+    for raw in refs:
+        ref = memory_ref(raw) if isinstance(raw, str) else ""
+        if not ref:
+            return {"error": 'refs 请原样使用记忆编号，例如 ["m0:10","m1:5"]。'}
+        results[ref] = {"ref": ref, "sources": []}
     owner = _owner(conn, person_id, session_id)
     if owner:
         params = dict(owner=owner, group=owner.startswith("conversation:"), now=time.time(),

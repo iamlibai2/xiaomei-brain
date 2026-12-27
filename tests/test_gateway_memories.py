@@ -141,11 +141,11 @@ def test_memory_list_only_exposes_current_person_ordinary_memories(tmp_path):
 
     assert response["result"]["has_more"] is False
     assert [item["id"] for item in response["result"]["memories"]] == [
-        str(person_dream),
-        str(own_recent),
-        str(own_old),
+        f"m1:{person_dream}",
+        f"m1:{own_recent}",
+        f"m1:{own_old}",
     ]
-    assert str(self_dream) not in {item["id"] for item in response["result"]["memories"]}
+    assert f"m1:{self_dream}" not in {item["id"] for item in response["result"]["memories"]}
     assert all(item["memory_scope"] == "person" for item in response["result"]["memories"])
     assert response["result"]["memories"][-1]["tags"] == ["偏好"]
     assert response["result"]["memories"][-1]["last_accessed"] == 1000

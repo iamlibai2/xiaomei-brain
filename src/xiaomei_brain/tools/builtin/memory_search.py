@@ -18,9 +18,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from ...memory.evidence import memory_ref
+from ...memory.scope import conversation_owner
 from ..base import Tool, tool
 from ..execution_context import current_tool_execution
-from ...memory.scope import conversation_owner
 from .memory_evidence import create_memory_evidence_tool
 
 
@@ -166,7 +167,9 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
                 kind = f"[{m.get('type') or '未分类'}] " if rows is others else ""
                 conf = m.get("confidence") if rows is skills else None
                 suffix = f" (confidence={conf:.2f})" if conf is not None else ""
-                lines.append(f"- [{mid}] {kind}[{time_label(m)}] {str(m['content'])[:limit]}{suffix}")
+                ref = memory_ref(mid)
+                label = f"[{ref}] " if ref else ""
+                lines.append(f"- {label}{kind}[{time_label(m)}] {str(m['content'])[:limit]}{suffix}")
             lines.append("")
 
         # 清理内部字段

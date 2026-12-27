@@ -10,6 +10,8 @@ from __future__ import annotations
 import time as _time
 from datetime import datetime
 
+from xiaomei_brain.memory.evidence import memory_ref
+
 
 # ═══════════════════════════════════════════════════════════════
 #  映射表：数值 → 自然语言（全部硬编码）
@@ -746,9 +748,8 @@ def _format_memory_time(item: dict, *, include_formation_fallback: bool = True) 
 
 def _memory_ref(mid, *, short: bool = False) -> str:
     """只标注有实际记忆编号的条目，短期和长期记忆的编号可能相同。"""
-    if not mid:
-        return ""
-    return f"[m0:{mid}] " if short else f"[{mid}] "
+    ref = memory_ref(mid, short=short)
+    return f"[{ref}] " if ref else ""
 
 
 def _render_short_term_memories(si) -> list[str]:

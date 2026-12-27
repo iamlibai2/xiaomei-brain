@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+from .evidence import memory_ref
+
 
 def build_memory_references(
     memories: Iterable[dict[str, Any]],
@@ -27,8 +29,7 @@ def build_memory_references(
         memory_layer = (
             "short_term" if memory.get("memory_layer") == "short_term" else "long_term"
         )
-        raw_id = str(memory.get("id") or "").strip()
-        memory_id = f"m0:{raw_id}" if memory_layer == "short_term" else raw_id
+        memory_id = memory_ref(memory.get("id"), short=memory_layer == "short_term")
         identity = f"{memory_layer}:{memory_id or _normalized_text(content)}"
         if identity in seen:
             continue
@@ -83,7 +84,7 @@ def list_person_memory_views(
         if not _is_complete_memory_summary(summary):
             continue
         memories.append({
-            "id": str(row.get("id") or ""),
+            "id": memory_ref(row.get("id")),
             "summary": summary,
             "source": _clean_text(row.get("source"), 40),
             "memory_type": _clean_text(row.get("type"), 40),
@@ -115,7 +116,7 @@ def list_person_short_term_memory_views(
         if not _is_complete_memory_summary(summary):
             continue
         memories.append({
-            "id": f"m0:{row.get('id')}",
+            "id": memory_ref(row.get("id"), short=True),
             "summary": summary,
             "source": _clean_text(row.get("formation_source"), 40) or "short_term",
             "memory_type": _clean_text(row.get("kind"), 40),

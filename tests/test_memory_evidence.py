@@ -103,17 +103,35 @@ def test_render_and_search_reference_the_related_memory_not_its_seed():
     memory = SimpleNamespace(recalled_memories=[seed], relation_chains=[related],
                              experience=[{"memory_id": 8, "content": "核对货单"}, {"content": "无编号"}])
     si = SimpleNamespace(memory=memory)
-    assert _render_longterm_memories(si)[2].startswith("- [5] ")
-    assert _render_relation_chains(si)[2].startswith("- [7] ")
-    assert _render_experience(si)[1:3] == ["- [8] 核对货单", "- 无编号"]
+    assert _render_longterm_memories(si)[2].startswith("- [m1:5] ")
+    assert _render_relation_chains(si)[2].startswith("- [m1:7] ")
+    assert _render_experience(si)[1:3] == ["- [m1:8] 核对货单", "- 无编号"]
 
     store = Mock()
     store.recall.return_value = [seed]
     store.get_relation_chain.return_value = [related]
     search, _ = create_memory_search_tools(SimpleNamespace(longterm_memory=store, memory_scope_id="alice"))
     lines = search.execute(query="发货").splitlines()
-    assert any(line.startswith("- [5] ") and "本车发货" in line for line in lines)
-    assert any(line.startswith("- [7] ") and "折弯另计" in line for line in lines)
+    assert any(line.startswith("- [m1:5] ") and "本车发货" in line for line in lines)
+    assert any(line.startswith("- [m1:7] ") and "折弯另计" in line for line in lines)
+
+
+def test_same_number_in_two_memory_layers_and_legacy_reference(case):
+    db, _, service, registry = case
+    for turn, text, retention in [
+        ("first", "按实际数量结算。", "long_term"),
+        ("second", "明天发第二批货。", "short_term"),
+    ]:
+        db.log("old", "user", text, "alice", metadata={"turn_id": turn})
+        fact, = service.form_actions([
+            {"content": text, "retention": retention, "evidence": ["person"]},
+        ], source="dialogue", user_id="alice", session_id="old", turn_id=turn)
+        assert fact.memory_id == 1
+    out = lookup(registry, "m0:1", "1", "m1:1")
+    assert list(out) == ["m0:1", "m1:1"]
+    assert [s["text"] for s in out["m0:1"]["sources"]] == ["明天发第二批货。"]
+    assert [s["text"] for s in out["m1:1"]["sources"]] == ["按实际数量结算。"]
+    assert lookup(registry, "1") == lookup(registry, "m1:1")
 
 
 def test_promoted_quote_is_not_the_tool_calculation(case):
@@ -131,10 +149,11 @@ def test_promoted_quote_is_not_the_tool_calculation(case):
     ], source="dialogue", user_id="alice", session_id="old", turn_id="t")
     service.consolidate_for_dream()
     conn = db._get_conn()
-    parent = str(conn.execute("SELECT consolidated_memory_id FROM memories0 WHERE id=?",
-                              (fact.memory_id,)).fetchone()[0])
+    parent_id = conn.execute("SELECT consolidated_memory_id FROM memories0 WHERE id=?",
+                             (fact.memory_id,)).fetchone()[0]
+    parent = f"m1:{parent_id}"
     short = f"m0:{calc.memory_id}"
-    refs = [parent, short, str(answer.memory_id), f"m0:{fact.memory_id}"]
+    refs = [parent, short, f"m1:{answer.memory_id}", f"m0:{fact.memory_id}"]
     out = lookup(registry, *refs, parent)
     assert list(out) == refs
     original, = out[parent]["sources"]
@@ -176,7 +195,7 @@ def test_repeated_promotions_keep_both_originals_without_replaying_turns(case):
             {"content": "折弯件单独结算", "importance": 0.9, "evidence": ["person"]},
         ], source="dialogue", user_id="alice", session_id=sid, turn_id=sid)
         service.consolidate_for_dream()
-    ref = str(db._get_conn().execute(
+    ref = "m1:" + str(db._get_conn().execute(
         "SELECT consolidated_memory_id FROM memories0 WHERE id=?", (fact.memory_id,),
     ).fetchone()[0])
     assert {s["text"] for s in lookup(registry, ref)[ref]["sources"]} == {
@@ -263,5 +282,6 @@ def test_tool_schema_uses_only_memory_refs_and_trusted_context(case):
         assert registry.execute("memory_evidence", refs=["5"], **kw).startswith("Error:")
     with bind_tool_execution(tool_call_id="c", tool_name="memory_evidence", arguments={},
                              artifact_callback=None, person_id="alice", session_id="new"):
-        for refs in [[], [1], ["1"] * 9, ["message:1"], ["m0:-1"], ["0"], ["9" * 19]]:
+        for refs in [[], [1], ["1"] * 9, ["message:1"], ["m0:-1"], ["0"], ["9" * 19],
+                     ["m1:0"], ["m1:01"], ["m1:9223372036854775808"], ["m2:1"], ["m1:m0:1"]]:
             assert "refs" in registry.get("memory_evidence").execute(refs=refs)["error"]

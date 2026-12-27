@@ -22,7 +22,7 @@ def test_memory_reference_projection_is_bounded_and_safe() -> None:
     ])
 
     assert references == [{
-        "id": "7",
+        "id": "m1:7",
         "summary": "李白希望先完善独立 Agent。",
         "source": "immediate",
         "memory_type": "common",
@@ -80,7 +80,7 @@ def test_person_memory_projection_is_bounded_and_omits_internal_fields() -> None
     )
 
     assert memories == [{
-        "id": "8",
+        "id": "m1:8",
         "summary": "一条可以展示的长期记忆。",
         "source": "periodic",
         "memory_type": "common",

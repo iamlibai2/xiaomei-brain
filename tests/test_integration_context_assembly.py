@@ -557,7 +557,7 @@ def test_build_context_captures_exact_recalled_memory_projection(
         "memory_layer": "short_term",
         "memory_scope": "person",
     }, {
-        "id": "9",
+        "id": "m1:9",
         "summary": "李白希望优先完善独立 Agent",
         "source": "immediate",
         "memory_type": "common",
