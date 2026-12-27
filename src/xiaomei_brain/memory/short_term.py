@@ -714,8 +714,15 @@ class ShortTermMemoryStore(SQLiteStore):
         ranked = object_order(items, ids, query)
         return prioritize(ranked)[: max(1, min(int(limit), 20))]
 
-    def complete_window(self, recent, permanent, query):
-        return complete_window(self._get_conn(), recent, permanent, query)
+    def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None):
+        def score_facets(items):
+            vectors = self._cached_vectors(items)
+            for item in items:
+                if item["id"] in vectors:
+                    item["semantic_match"] = self._cosine_similarity(vectors[item["id"]], query_vector)
+
+        return complete_window(self._get_conn(), recent, permanent, query, person_id=person_id,
+                               rank_extra=score_facets if query_vector is not None else None)
 
     def mark_consolidated(self, short_term_id: int, long_term_id: int) -> None:
         conn = self._get_conn()

@@ -786,6 +786,32 @@ def _meaning_label(item):
     return " · ".join(part for part in (subject, item.get("aspect"), basis) if part)
 
 
+def _window_notes(items):
+    notices = {m.get("window_notice") for m in items}
+    if "ambiguous" in notices:
+        return ["称呼对应多个对象，不能合并；先核实指的是哪一个。"]
+    if "partial" in notices:
+        return ["仅展示部分关联对象或事项，不代表完整清单；缺少依据时不要断言总数或合计。"]
+    return []
+
+
+def _version_lines(item, ref, budget):
+    """Share each line's text allowance between today's claim and its predecessor."""
+    previous = item.get("previous", ())
+    content = str(item.get("content", ""))
+    if not previous:
+        return content[:budget], []
+    history = []
+    remaining = budget - min(len(content), budget * 2 // 3)
+    for old in previous:
+        old_ref = _memory_ref(old["id"], short=old["layer"] == "m0")
+        status = "已纠正" if old["state"] == "corrected" else "已被取代"
+        when = _format_memory_time(old)
+        excerpt = old["content"][:remaining // len(previous)]
+        history.append(f"- {old_ref}[{status} → {ref.strip()}；{when}] {excerpt}")
+    return content[:budget - remaining], history
+
+
 def _render_short_term_memories(si) -> list[str]:
     """渲染仍在短期保持、尚未巩固为长期认知的近期经历。"""
     items = getattr(si.memory, "short_term_memories", None) or []
@@ -795,16 +821,21 @@ def _render_short_term_memories(si) -> list[str]:
         "\n<短期记忆>",
         "这些是近期记忆摘要，不等于原话。经历不代表现状；报告值不等于核实值，未决事项不可擅自定论。可用行首编号调用 memory_evidence 核实。",
     ]
+    lines.extend(_window_notes(items))
+    history = []
     for heading, group in _memory_groups(items[:8]):
         if heading:
             lines.append(f"【{heading}】")
         for item in group:
-            content = str(item.get("content", ""))[:240]
             confidence = float(item.get("confidence", 0.0) or 0.0)
             label = _meaning_label(item)
             time_label = _format_memory_time(item)
             ref = _memory_ref(item.get("id"), short=True)
+            content, earlier = _version_lines(item, ref, 240)
+            history.extend(earlier)
             lines.append(f"- {ref}[{label} 置信度{confidence:.0%}；{time_label}] {content}")
+    if history:
+        lines.extend(["【历史认知（已失效）】", *history])
     lines.append("</短期记忆>")
     return lines
 
@@ -817,7 +848,7 @@ def _render_longterm_memories(si) -> list[str]:
     mem = si.memory
     items: list[dict] = []
     seen_ids: set[str] = set()
-    for m in (getattr(mem, 'important_memories', None) or []) + (getattr(mem, 'recalled_memories', None) or []):
+    for m in (getattr(mem, 'recalled_memories', None) or []) + (getattr(mem, 'important_memories', None) or []):
         mid = m.get("id", "")
         if mid and mid in seen_ids:
             continue
@@ -838,19 +869,22 @@ def _render_longterm_memories(si) -> list[str]:
         "以下是长期记忆摘要，不等于对方的原话或确认。需要核实时可用行首编号调用 memory_evidence。"
         "“发生于”来自原始消息证据，可用于时间推理；“形成于”只表示何时记住，不能当作事情发生时间。",
     ]
+    lines.extend(_window_notes(items))
+    history = []
     for heading, group in _memory_groups(items):
         if heading:
             lines.append(f"【{heading}】")
         for m in group:
-            content = m.get("content", "")
-            if len(content) > MAX_MEM_CONTENT:
-                content = content[:MAX_MEM_CONTENT] + "..."
             eff = m.get("effective_strength", 0)
             level = _strength_level(eff)
             label = _meaning_label(m) or ",".join(m.get("tags") or [])
             time_part = _format_memory_time(m)
             ref = _memory_ref(m.get("id"))
+            content, earlier = _version_lines(m, ref, MAX_MEM_CONTENT)
+            history.extend(earlier)
             lines.append(f"- {ref}[{level} {eff:.2f}；{time_part}] {content}  [{label}]")
+    if history:
+        lines.extend(["【历史认知（已失效）】", *history])
     lines.append("</长期记忆>")
     return lines
 

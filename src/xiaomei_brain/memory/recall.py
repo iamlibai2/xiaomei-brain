@@ -6,11 +6,12 @@ import json
 import sqlite3
 import time
 import unicodedata
+from collections import defaultdict
 from difflib import SequenceMatcher
 
 from .evolution import search_text
 from . import subjects
-from .scope import MemoryScope
+from .scope import MemoryScope, WORLD
 
 
 def _compact(text: str) -> str:
@@ -218,12 +219,13 @@ def prioritize(ranked: list[dict]) -> list[dict]:
     return list(ordered.values())
 
 
-def expand(conn, owner, ids, query, items, *, short, now, events=True):
+def expand(conn, owner, ids, query, items, *, short, now, events=True, facets_only=False):
     """Collect other aspects while retaining the original hit metadata and ranks."""
     if not ids:
         return items
     known = {m["memory_uid"] for m in items if m.get("memory_uid")}
-    extra = [m for m in subjects.members(conn, owner, ids, short=short, now=now, events=events)
+    extra = [m for m in subjects.members(conn, owner, ids, short=short, now=now, events=events,
+                                         facets_only=facets_only)
              if m["memory_uid"] not in known]
     excluded = reply_only(conn, extra, short=short)
     extra = [m for m in extra if m["id"] not in excluded]
@@ -253,20 +255,114 @@ def object_order(items: list[dict], ids: list[int], query: str) -> list[dict]:
     return sorted(items, key=rank, reverse=True)
 
 
-def complete_window(conn, recent: list[dict], permanent: list[dict], query: str):
+def _neighbours(items, roots, query):
+    """Only explicitly bound, undisputed relationships can introduce objects."""
+    ranked = {}
+    for item in items:
+        if (item.get("state") != "current" or item.get("disputed")
+                or item.get("basis") != "stated" or not subjects.primary_ref(item)):
+            continue
+        related = [s["id"] for s in item["subjects"] if s.get("role") == "related"]
+        if len(related) != 1:
+            continue
+        left, right = subjects.primary_ref(item), related[0]
+        if (left in roots) == (right in roots):
+            continue
+        other = right if left in roots else left
+        item["via_relation"] = other
+        ranked[other] = max(ranked.get(other, 0), relevance(query, item))
+    return sorted(ranked, key=ranked.get, reverse=True)
+
+
+def _history(conn, owner, anchors, recent, permanent, now):
+    current = {m["memory_uid"]: m for m in recent + permanent
+               if m.get("nature") == "belief" and m.get("memory_uid")
+               and (m["scope_type"], m["scope_id"]) == owner}
+    rows = subjects.previous_versions(conn, owner, list(current), anchors, now)
+    for layer, items in (("m0", recent), ("m1", permanent)):
+        previous = [dict(r, nature="belief", memory_uid=r["uid"]) for r in rows if r["layer"] == layer]
+        excluded = reply_only(conn, previous, short=layer == "m0")
+        missing = {r["new_id"] for r in rows if r["new_layer"] == layer and r["replaced_by"] not in current}
+        for new in _fetch_beliefs(conn, layer, missing, now):
+            if (new["scope_type"], new["scope_id"]) == owner:
+                items.append(new)
+                current[new["memory_uid"]] = new
+        for old in previous:
+            if old["id"] not in excluded:
+                yield old
+
+
+def _window_slice(items, limit, *, roots, neighbours, query, prior, ambiguous):
+    """Give each object one slot per round; rank facets *within* its branch."""
+    branches = defaultdict(list)
+    other = []
+    text = _compact(query)
+    selected = roots.union(neighbours[:4])
+    for item in items:
+        refs = [obj["id"] for obj in item.get("subjects", ())]
+        primary = subjects.primary_ref(item)
+        via = item.get("via_relation")
+        previous = prior.get(item.get("memory_uid"), [])
+        former = any(obj["id"] in roots for old in previous for obj in old.get("subjects", ()))
+        # A semantic seed can already contain an edge out of a neighbour.
+        # Keep that neighbour's own facts, never follow its unrelated edges.
+        relation = any(obj.get("role") == "related" for obj in item.get("subjects", ()))
+        if relation and not roots.intersection(refs) and not former:
+            continue
+        branch = via or primary
+        if not former and branch not in selected:
+            branch = next((ref for ref in refs if ref in selected), None)
+        if ambiguous:
+            branch = next((ref for ref in refs if ref in roots), None)
+        if not branch or (branch not in selected and not former):
+            if not refs or item.get("scope_type") == "world":
+                other.append(item)
+            continue
+        if previous:
+            item["previous"] = sorted(previous, key=lambda old: relevance(query, old), reverse=True)[:2]
+        aspect = _compact(item.get("aspect") or "")
+        match = max(relevance(query, item), item.get("semantic_match", 0) * 0.5,
+                    relevance(query, item["previous"][0]) if previous else 0)
+        priority = (bool(via), bool(aspect and aspect in text), match,
+                    bool(previous), item.get("nature") == "belief", item.get("score", 0))
+        branches[branch].append((priority, item))
+
+    for group in branches.values():
+        group.sort(key=lambda pair: pair[0], reverse=True)
+    groups = sorted(branches.values(), key=lambda group: group[0][0], reverse=True)
+    ranked = [group[i][1] for i in range(min(limit, max(map(len, groups), default=0)))
+              for group in groups if i < len(group)]
+    picked = prioritize(ranked + other)[:limit]
+    if picked and (ambiguous or len(neighbours) > 4 or sum(map(len, groups)) > limit):
+        picked[0]["window_notice"] = "ambiguous" if ambiguous else "partial"
+    return picked
+
+
+def complete_window(conn, recent: list[dict], permanent: list[dict], query: str, *,
+                    person_id=None, rank_extra=None):
     """A hit and its conclusion may now be in different stores. Keep IDs separate."""
-    if not any(m.get("memory_uid") for m in permanent + recent):
+    if person_id is not None and not person_id:
+        return [], []
+    owner = MemoryScope.from_key(person_id) if person_id else None
+    if owner:
+        def visible(m):
+            return ((m.get("scope_type"), m.get("scope_id")) in (owner, WORLD)
+                    and m.get("status", "active") == "active")
+        recent = [dict(m) for m in recent if visible(m)]
+        permanent = [dict(m) for m in permanent if visible(m)]
+    elif not any(m.get("memory_uid") for m in permanent + recent):
         return recent, permanent
     now = time.time()
     long_limit = max(8, len(permanent))
     hits = recent + permanent
     subjects.describe(conn, hits)
-    owners = {MemoryScope(m["scope_type"], m["scope_id"]) for m in hits
-              if m.get("scope_type") and m.get("scope_id")}
+    owners = [owner] if owner else {MemoryScope(m["scope_type"], m["scope_id"]) for m in hits
+                                    if m.get("scope_type") and m.get("scope_id")}
     ids = []
+    ambiguous = False
     for owner in owners:
-        target = subjects.named(conn, owner, query)
-        if not target:
+        target, ambiguous = subjects.mentions(conn, owner, query)
+        if not target and not ambiguous:
             # A semantic hit can identify the object even if no name was used.
             seeds = [m for m in recent[:2] if m.get("semantic_match", 0) >= 0.5]
             seeds += [m for m in permanent[:2] if m.get("score", 0) >= 0.75]
@@ -276,6 +372,24 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str)
         ids.extend(target)
         recent = expand(conn, owner, target, query, recent, short=True, now=now)
         permanent = expand(conn, owner, target, query, permanent, short=False, now=now)
+    roots = {f"s:{sid}" for sid in ids}
+    neighbours, history = [], []
+    if person_id and ids:
+        subjects.describe(conn, recent + permanent)
+        if not ambiguous:
+            # Mark conflicting edges before walking them. Never recurse from a neighbour.
+            relations = [m for m in recent + permanent if any(
+                obj.get("role") == "related" for obj in m.get("subjects", ()))]
+            if relations:
+                follow_beliefs(conn, relations, now=now)
+                neighbours = _neighbours(relations, roots, query)
+            linked = [int(ref[2:]) for ref in neighbours[:4]]
+            recent = expand(conn, owner, linked, query, recent, short=True, now=now, facets_only=True)
+            permanent = expand(conn, owner, linked, query, permanent, short=False, now=now, facets_only=True)
+            history = list(_history(conn, owner, ids, recent, permanent, now))
+            subjects.describe(conn, history)
+        if rank_extra:
+            rank_extra([m for m in recent if "semantic_match" not in m])
     short, long = follow_beliefs(conn, permanent + recent, now=now)
     for incoming, selected in ((short, recent), (long, permanent)):
         for m in incoming:
@@ -287,8 +401,17 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str)
     # Cross-tier conclusions get space before the less relevant tail. The
     # two sections remain independently configurable and bounded.
     subjects.describe(conn, short + recent + long + permanent)
-    recent = prioritize(object_order(short + recent, ids, query))[:8]
-    permanent = prioritize(object_order(long + permanent, ids, query))[:long_limit]
+    recent = prioritize(object_order(short + recent, ids, query))
+    permanent = prioritize(object_order(long + permanent, ids, query))
+    if person_id and (ids or ambiguous):
+        prior = defaultdict(list)
+        for old in history:
+            prior[old["replaced_by"]].append(old)
+        kwargs = dict(roots=roots, neighbours=neighbours, query=query, prior=prior, ambiguous=ambiguous)
+        recent = _window_slice(recent, 8, **kwargs)
+        permanent = _window_slice(permanent, long_limit, **kwargs)
+    else:
+        recent, permanent = recent[:8], permanent[:long_limit]
     for m in recent:
         if isinstance(m.get("structured_value"), str):
             m["structured_value"] = json.loads(m["structured_value"] or "{}")

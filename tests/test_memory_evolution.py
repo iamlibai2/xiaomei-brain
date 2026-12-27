@@ -267,6 +267,10 @@ def test_reassign_one_relationship_without_overwriting_other_roles_or_orders(cas
     assert set(active) == {2, 3, 4}
     subjects.describe(conn, list(active.values()))
     assert [active[i]["subjects"][1]["name"] for i in (2, 3, 4)] == ["王斌", "王斌", "王菲"]
+    window, _ = service.short_term.complete_window([], [], "王斌负责过哪些设备？", person_id="alice")
+    now = next(m for m in window if m["id"] == 4)
+    assert [(m["id"], m["state"]) for m in now["previous"]] == [(1, "superseded")]
+    assert not any(m["id"] == 1 for m in window)
 
 
 def test_only_alias_and_relationships_do_not_cross_owners(case):
@@ -357,6 +361,54 @@ def test_replay_new_relation_wrong_name_and_rebinding_keep_direction(case):
     assert subjects.primary_ref(order) == "s:3"
     assert order["subjects"][1]["name"] == "许宁"
     assert order["subject"] == "春展"  # original wording remains auditable
+
+
+def test_alias_window_balances_two_orders_without_vectors_or_a_second_hop(case):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import (
+        _render_short_term_memories, _render_longterm_memories,
+    )
+    db, service, _ = case
+    store = service.short_term
+    orders = []
+    for name, price, length in (("南仓屋面板", 86, 152), ("北厂墙面板", 94, 85)):
+        fact = dict(BELIEF, subject=name)
+        orders.extend([
+            dict(fact, aspect="订货人", related_subject="贺启安", quote=f"贺启安订了{name}",
+                 content=f"{name}由贺启安订购。"),
+            dict(fact, aspect="单价", importance=0.9, content=f"{name}每米{price}元。"),
+            dict(fact, aspect="数量", content=f"{name}数量为{length}米。"),
+        ])
+    text = "贺启安就是阿槐。贺启安订了南仓屋面板和北厂墙面板，贺启安订了北厂墙面板。南仓屋面板交给运输队。"
+    reviewed_turn(case, "order", text, orders + [
+        dict(BELIEF, subject="南仓屋面板", aspect="承运方", related_subject="运输队",
+             quote="南仓屋面板交给运输队", content="南仓屋面板由运输队承运。"),
+        dict(BELIEF, subject="运输队", aspect="地址", content="运输队地址在西路。"),
+    ], subject_links=[dict(operation="alias", subject="贺启安", alias="阿槐", quote="贺启安就是阿槐")])
+    assert service.consolidate_for_dream()["created"] == 2
+    reviewed_turn(case, "fix", "南仓回单改为149米。", [
+        dict(orders[2], content="南仓实际签收149米。", corrects=["m0:3"]),
+        *[dict(orders[2], aspect=f"备注{i}", content=f"南仓备注第{i}项。") for i in range(10)],
+    ])
+    service.long_term._embed_batch.reset_mock()
+    query = "阿槐两单的数量和单价分别多少，152米怎么回事？"
+    short, long = store.complete_window([], [], query, person_id="alice")
+    assert len(short) <= 8
+    assert {1, 4, 6, 9} <= {m["id"] for m in short}
+    assert {m["id"] for m in long} == {1, 2}
+    si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=short, recalled_memories=long))
+    current, old = "\n".join(_render_short_term_memories(si)).split("【历史认知（已失效）】")
+    assert "152米" not in current and "149米" in current and "85米" in current
+    assert "m0:3" in old and "已纠正" in old and "152米" in old and "m0:9" in old
+    assert "仅展示部分" in current and "运输队" not in current
+    prices = "\n".join(_render_longterm_memories(si))
+    assert "86元" in prices and "94元" in prices and "阿槐" in current
+    candidates = store.recall(query, person_id="alice", session_id="fresh", query_vector=[1., 0.])
+    warm, _ = store.complete_window(candidates, [], query, person_id="alice", query_vector=[1., 0.])
+    assert {1, 4, 6, 9} <= {m["id"] for m in warm}
+    assert not {7, 8}.intersection(m["id"] for m in warm)
+    assert store.complete_window(short, long, query, person_id="bob") == ([], [])
+    assert store.complete_window([], [], query, person_id="conversation:room") == ([], [])
+    service.long_term._embed_batch.assert_not_called()
 
 
 def test_legacy_bindings_get_no_guessed_role_or_rewritten_evidence():
@@ -562,6 +614,9 @@ def test_ambiguous_alias_and_rebinding_keep_original_evidence(case):
     assert result.updated == 2
     conn = db._get_conn()
     assert set(subjects.named(conn, ALICE, "老张来了")) == {1, 2}
+    candidates, _ = service.short_term.complete_window([], [], "老张来了", person_id="alice")
+    assert candidates[0]["window_notice"] == "ambiguous"
+    assert {m["subject"] for m in candidates} == {"张建国", "张志平"}
     turn(db, "2", "老张要了两箱。")
     item = dict(BELIEF, subject="老张", aspect="订货", content="老张要了两箱。")
     service.form_actions([item], turn_id="2", **args)

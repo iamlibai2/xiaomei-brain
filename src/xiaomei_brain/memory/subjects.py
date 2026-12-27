@@ -373,13 +373,17 @@ def review_link(conn, owner, change, candidates, messages) -> bool:
 
 
 def named(conn, owner: MemoryScope, query: str) -> list[int]:
+    return mentions(conn, owner, query)[0]
+
+
+def mentions(conn, owner: MemoryScope, query: str) -> tuple[list[int], bool]:
     """Look up mentions before truncating to the last few dozen memories.
 
     A partial label is a retrieval hint only. It is never used by bind().
     """
     text = name_key(query)
     if not text:
-        return []
+        return [], False
     # A short distinctive part may occur in the middle of both strings.
     # Use fixed anchors from the question, not an industry vocabulary.
     anchors = {text[i:i+3] for i in range(min(192, len(text)-2))}
@@ -391,17 +395,21 @@ def named(conn, owner: MemoryScope, query: str) -> list[int]:
         WHERE s.scope_type=? AND s.scope_id=? AND a.retired_at IS NULL AND instr(?,a.name_key)>0
     """, (*owner, *owner, text))
     matches = {}
+    exact = defaultdict(set)
     for sid, key in hits:
+        if key in text:
+            exact[key].add(sid)
         score = len(key) + len(anchors) if key in text else len(
             anchors.intersection(key[i:i+3] for i in range(len(key)-2)))
         if score:
             matches[sid] = max(matches.get(sid, 0), score)
     if not matches:
-        return []
+        return [], False
     # Never arbitrarily select one of many tied names.
     best = max(matches.values())
     top = [sid for sid, score in matches.items() if score == best or score > len(anchors)]
-    return top if len(top) <= 4 else []
+    ambiguous = any(len(ids) > 1 for ids in exact.values()) or (not exact and len(top) > 1)
+    return (top if len(top) <= 4 else []), ambiguous or len(top) > 4
 
 
 def ids_for(items: list[dict], owner: MemoryScope) -> list[int]:
@@ -413,7 +421,7 @@ def ids_for(items: list[dict], owner: MemoryScope) -> list[int]:
 
 
 def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float,
-            events: bool = False) -> list[dict]:
+            events: bool = False, facets_only: bool = False) -> list[dict]:
     """Fetch bounded live candidates by object, not by vector rank or current tier."""
     if not ids:
         return []
@@ -428,11 +436,16 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
         UNION SELECT l.source_uid, b.sid FROM bound b
               JOIN memory_links l ON l.target_uid=b.uid AND l.relation='supports'
     """ if events else ""
+    # A neighbour contributes its own facts, not relationships to yet more objects.
+    facets = """AND NOT EXISTS (
+        SELECT 1 FROM memory_subjects r WHERE r.memory_uid=ms.memory_uid
+        AND r.role='related' AND r.retired_at IS NULL
+    )""" if facets_only else ""
     rows = conn.execute(f"""
         WITH bound(uid,sid) AS (
             SELECT ms.memory_uid,s.id FROM json_each(:ids) i JOIN subjects s ON s.id=i.value
             JOIN memory_subjects ms ON ms.subject_id=s.id AND ms.retired_at IS NULL
-            WHERE s.scope_type=:scope AND s.scope_id=:owner
+            WHERE s.scope_type=:scope AND s.scope_id=:owner {facets}
         ), linked(uid,sid) AS (SELECT uid,sid FROM bound {links}),
         ranked AS (
             SELECT m.id, row_number() OVER (
@@ -446,3 +459,43 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
     """, dict(scope=owner.kind, owner=owner.id, ids=json.dumps(ids),
               now=now, events=events))
     return [dict(r) for r in rows]
+
+
+def previous_versions(conn, owner: MemoryScope, current: list[str], anchors: list[int], now: float):
+    """One revision back, including the former end of a reassigned relationship.
+
+    The old row is context for its replacement, never a new traversal seed.
+    Both versions must still have the same authorised primary binding.
+    """
+    if not current and not anchors:
+        return []
+    tiers = [("memories0", "m0", "AND (m.scope_type='person' OR m.scope_verified=1)",
+              "AND m.expires_at>:now")]
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
+        tiers.append(("memories", "m1", "", ""))
+    versions = " UNION ALL ".join(f"""
+        SELECT m.memory_uid AS uid,m.id,'{layer}' AS layer,m.content,m.state,m.status,m.event_time,
+               m.subject,m.aspect,m.basis,m.created_at,m.scope_type,m.scope_id,ms.subject_id AS sid
+        FROM {table} m JOIN memory_subjects ms ON ms.memory_uid=m.memory_uid
+        JOIN subjects s ON s.id=ms.subject_id AND s.scope_type=m.scope_type AND s.scope_id=m.scope_id
+        WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.nature='belief' {verified}
+          AND ms.retired_at IS NULL AND COALESCE(ms.role,'primary')='primary'
+          AND ((m.status='active' AND (m.valid_until IS NULL OR m.valid_until>:now) {expiry})
+               OR (m.status='historical' AND m.state IN ('corrected','superseded')))
+    """ for table, layer, verified, expiry in tiers)
+    return conn.execute(f"""
+        WITH versions AS NOT MATERIALIZED ({versions}),
+        edges AS (
+            SELECT l.source_uid,l.target_uid FROM json_each(:current) i
+              JOIN memory_links l ON l.source_uid=i.value AND l.relation IN ('corrects','supersedes')
+            UNION
+            SELECT l.source_uid,l.target_uid FROM json_each(:anchors) i
+              JOIN memory_subjects r ON r.subject_id=i.value AND r.role='related' AND r.retired_at IS NULL
+              JOIN memory_links l ON l.target_uid=r.memory_uid AND l.relation IN ('corrects','supersedes')
+        )
+        SELECT old.*,new.uid AS replaced_by,new.layer AS new_layer,new.id AS new_id
+        FROM edges e JOIN versions old ON old.uid=e.target_uid AND old.status='historical'
+        JOIN versions new ON new.uid=e.source_uid AND new.status='active' AND new.sid=old.sid
+        ORDER BY old.created_at DESC LIMIT 32
+    """, dict(scope=owner.kind, owner=owner.id, current=json.dumps(current),
+              anchors=json.dumps(anchors), now=now)).fetchall()

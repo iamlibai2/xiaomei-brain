@@ -351,6 +351,7 @@ def refresh_memory_window(
             try:
                 short_term_memories, recalled_memories = short_term.complete_window(
                     short_term_memories, recalled_memories, user_input or attention_query,
+                    person_id=user_id, query_vector=semantic.get("query_vector"),
                 )
             except Exception:
                 logger.warning("[MemoryWindow] 认知关联回查失败", exc_info=True)
