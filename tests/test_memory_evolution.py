@@ -10,6 +10,7 @@ import pytest
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
 from xiaomei_brain.memory.conversation_db import ConversationDB
+from xiaomei_brain.memory import subjects
 from xiaomei_brain.memory.evidence import read_evidence
 from xiaomei_brain.memory.evolution import ensure_evolution_schema, link_support, supporting_events
 from xiaomei_brain.memory.extractor import MemoryExtractor
@@ -56,6 +57,65 @@ def turn(db, tid, text, sid="a", person="alice"):
     db.log(sid, "assistant", "我记录了这次确认。", person, metadata={"turn_id": tid})
 
 
+def run_review(case, turns=1, **response):
+    db, service, _ = case
+    llm = Mock()
+    llm.chat.return_value = SimpleNamespace(content=json.dumps({"actions": [], **response}))
+    reviewer = TurnBatchMemoryReviewer(llm_client=llm, conversation_db=db,
+                                       formation_service=service, longterm_memory=service.long_term)
+    result = reviewer.review_next(person_id="alice", session_id="a", batch_turns=turns)
+    llm.chat.assert_called_once()
+    return result, llm.chat.call_args.kwargs["messages"][0]["content"]
+
+
+def test_review_and_recall_collect_other_facets_even_outside_both_top_k(case):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _meaning_label
+
+    db, service, _ = case
+    store = service.short_term
+    args = dict(source="immediate", session_id="a", user_id="alice")
+    part = dict(BELIEF, subject="客户丙·北库C 折弯件")
+    turn(db, "1", "折弯件单独结，合同价23元。现场报80米，工厂报76米。")
+    service.form_actions([
+        dict(EVENT, content="现场报80米，厂家报76米，未提供回单。"),
+        dict(part, aspect="数量", content="现场暂报80米。", supported_by=["e1"]),
+        dict(part, subject="客户丙·北库Ｃ折弯件", aspect="结算数量",
+             content="双方无签字单，数量未定。", supported_by=["e1"]),
+        dict(part, aspect="结算方式", content="独立结算。"),
+        dict(part, aspect="合同单价", content="23元/米。", importance=0.9),
+        dict(part, aspect="订购数量", content="订购100米。"),
+    ], turn_id="1", **args)
+    assert service.consolidate_for_dream()["created"] == 1
+    run_review(case)
+    turn(db, "noise", "其他事项。")
+    service.form_actions([dict(EVENT, content=f"北库的无关通知{i}") for i in range(81)],
+                         turn_id="noise", **args)
+    turn(db, "2", "北库 C 的回单到了，实际签收78米。")
+    records = service.form_actions([
+        dict(EVENT, content="收到双方核定的回单。"),
+        dict(part, aspect="签收数量", content="实际签收78米。", supported_by=["e1"]),
+    ], turn_id="2", **args)
+    turn(db, "3", "现在怎么算？")
+    store.find_similar = Mock(return_value=[])
+    new = f"m0:{records[1].memory_id}"
+    result, prompt = run_review(case, 3, changes=[
+        dict(old=ref, new=new, relation="supersedes") for ref in ("m0:2", "m0:3")
+    ])
+    assert "m0:3 nature=belief" in prompt and "m1:1 nature=belief" in prompt
+    assert "数量未定" in prompt and "对象=s:1" in prompt
+    assert result.updated == 2 and not result.rejected
+    query = "北库 C 折弯件现在怎么结算？以前有争议吗？"
+    recent = store.recall(query, person_id="alice", session_id="fresh")
+    recent, permanent = store.complete_window(recent, [], query)
+    assert len(recent) <= 8
+    assert {m["id"] for m in recent if m["nature"] == "belief"} == {4, 6, records[1].memory_id}
+    assert [m["content"] for m in permanent] == ["23元/米。"]
+    assert "对象 s:1" in _meaning_label(permanent[0])
+    assert any(m["id"] == 1 and "76米" in m["content"] for m in recent)
+    change = read_evidence(db._get_conn(), "alice", "a", [new])["memories"][0]
+    assert {r["old"] for r in change["changes"]} == {"m0:2", "m0:3"}
+
+
 def test_schema_upgrade_does_not_classify_or_rewrite_old_rows(tmp_path):
     with closing(sqlite3.connect(tmp_path / "old.db")) as conn:
         for table in ("memories0", "memories"):
@@ -68,6 +128,133 @@ def test_schema_upgrade_does_not_classify_or_rewrite_old_rows(tmp_path):
                 f"SELECT id, content, scope_id, created_at, valid_until, memory_uid, nature, state FROM {table}"
             ).fetchall() == [(12, "旧记录", "alice", 11, 32, None, None, None)]
         assert conn.execute("SELECT COUNT(*) FROM memory_links").fetchone()[0] == 0
+
+
+def test_alias_needs_the_named_persons_words_and_survives_dream(case):
+    db, service, _ = case
+    statement = "张建国就是我们平时叫的老张。"
+    turn(db, "1", statement)
+    args = dict(user_id="alice", session_id="a", source="immediate")
+    service.form_actions([dict(BELIEF, subject="张建国", importance=0.9)], turn_id="1", **args)
+    link = dict(operation="alias", subject_id="s:1", alias="老张", quote=statement)
+    result, _ = run_review(case, subject_links=[
+        link, dict(link, quote="老张"), dict(link, alias="小王"), dict(link, subject_id="s:7"),
+    ])
+    assert (result.updated, result.rejected) == (1, 3)
+    assert service.consolidate_for_dream()["created"] == 1
+    conn = db._get_conn()
+    assert subjects.subject_ids(conn, ALICE, "老张") == [1]
+    assert not subjects.named(conn, MemoryScope.from_key("bob"), "老张")
+    assert not subjects.named(conn, MemoryScope.from_key("conversation:room"), "老张")
+    long = service.long_term
+    long._vector_recall = Mock(return_value=[])
+    rows = LongTermMemory.recall(long, "老张又来订货了", user_id="alice")
+    assert rows[0]["subjects"] == [dict(id="s:1", name="张建国", aliases=["老张"])]
+    assert not LongTermMemory.recall(long, "老张", user_id="bob")
+    assert not LongTermMemory.recall(long, "老张", user_id="alice", sources=["internal"])
+    turn(db, "2", "张建国不再叫老张了。")
+    result, _ = run_review(case, subject_links=[
+        dict(link, operation="remove_alias", quote="张建国不再叫老张了")])
+    assert result.updated == 1 and not subjects.subject_ids(conn, ALICE, "老张")
+    record = conn.execute("SELECT evidence_id,retired_by FROM subject_aliases").fetchone()
+    assert tuple(record) == (1, 3)
+
+
+def test_ambiguous_alias_and_rebinding_keep_original_evidence(case):
+    db, service, _ = case
+    statement = "张建国和张志平都叫老张。"
+    turn(db, "1", statement)
+    args = dict(source="immediate", session_id="a", user_id="alice")
+    service.form_actions([dict(BELIEF, subject=who) for who in ("张建国", "张志平")],
+                         turn_id="1", **args)
+    result, _ = run_review(case, subject_links=[
+        dict(operation="alias", subject_id=sid, alias="老张", quote=statement)
+        for sid in ("s:1", "s:2")])
+    assert result.updated == 2
+    conn = db._get_conn()
+    assert set(subjects.named(conn, ALICE, "老张来了")) == {1, 2}
+    turn(db, "2", "老张要了两箱。")
+    item = dict(BELIEF, subject="老张", aspect="订货", content="老张要了两箱。")
+    service.form_actions([item], turn_id="2", **args)
+    store = service.short_term
+    unresolved = store.get_active(3)
+    subjects.describe(conn, [unresolved])
+    assert not unresolved["subjects"]
+    turn(db, "3", "两箱那单是张志平的。")
+    result, _ = run_review(case, 2, subject_links=[
+        dict(operation="bind", memory="m0:3", subject_id="s:2", quote="两箱那单是张志平的")])
+    assert result.updated == 1
+    turn(db, "4", "更正，两箱是张建国要的。")
+    result, _ = run_review(case, subject_links=[
+        dict(operation="bind", memory="m0:3", subject_id="s:1", quote="两箱是张建国要的")])
+    assert result.updated == 1
+    assert store.get_active(3)["subject"] == "老张"
+    assert store.has_evidence(3, (("message", "3"),))
+    rows = conn.execute("""SELECT subject_id, evidence_id, retired_by FROM memory_subjects
+                           WHERE memory_uid=? ORDER BY created_at""", (unresolved["memory_uid"],))
+    assert list(map(tuple, rows)) == [(2, 5, 7), (1, 7, None)]
+
+
+def test_same_name_and_related_objects_cannot_overwrite_one_another(case):
+    db, service, _ = case
+    args = dict(source="immediate", session_id="a", user_id="alice")
+    turn(db, "1", "前一个同名项目还差一箱。")
+    service.form_actions([dict(BELIEF, content="还差一箱。")], turn_id="1", **args)
+    turn(db, "2", "另一个同名项目已经交齐。")
+    service.form_actions([dict(BELIEF, subject_id="new", content="已交齐。")], turn_id="2", **args)
+    result, _ = run_review(case, 2, changes=[
+        dict(old="m0:1", new="m0:2", relation="supersedes")])
+    assert (result.updated, result.rejected) == (0, 1)
+    assert len(subjects.subject_ids(db._get_conn(), ALICE, BELIEF["subject"])) == 2
+
+
+def test_semantic_hit_alone_brings_other_facets_without_another_embedding(case):
+    db, service, _ = case
+    turn(db, "1", "北馆的报告早已交给负责人了，记得下次用新版。")
+    service.form_actions([
+        dict(BELIEF, subject="北馆", aspect="版本", content="只使用新版。", importance=0.9),
+        dict(BELIEF, subject="北馆", aspect="状态", content="展览报告已经交付。"),
+    ], source="immediate", session_id="a", user_id="alice", turn_id="1")
+    assert service.consolidate_for_dream()["created"] == 1
+    store = service.short_term
+    count = service.long_term._embed_batch.call_count
+    query = "那份材料送到了吗？"
+    short = store.recall(query, person_id="alice", query_vector=[1., 0.])
+    _, permanent = store.complete_window(short, [], query)
+    assert permanent[0]["aspect"] == "版本"
+    assert permanent[0]["subjects"] == short[0]["subjects"]
+    assert service.long_term.get_important("alice")[0]["subjects"] == short[0]["subjects"]
+    unrelated = store.recall("无关", person_id="alice", query_vector=[0., 1.])
+    assert not store.complete_window(unrelated, [], "无关")[1]
+    assert service.long_term._embed_batch.call_count == count
+
+
+def test_backfill_is_idempotent_and_one_event_can_support_multiple_objects(case):
+    db, service, _ = case
+    turn(db, "1", "西区、东区同一天交付。")
+    service.form_actions([
+        EVENT,
+        dict(BELIEF, subject="西区 A", supported_by=["e1"]),
+        dict(BELIEF, subject="东区 A", supported_by=["e1"]),
+        dict(BELIEF, subject="西区Ａ", retention="long_term"),
+    ], source="immediate", session_id="a", user_id="alice", turn_id="1")
+    conn = db._get_conn()
+    # Recreate the pre-upgrade state in this test database only.
+    conn.execute("DROP TABLE memory_subjects")
+    conn.execute("DROP TABLE subject_aliases")
+    conn.execute("DROP TABLE subjects")
+    conn.execute("UPDATE schema_versions SET version=7 WHERE component='longterm'")
+    conn.execute("DELETE FROM schema_versions WHERE component='short_subjects'")
+    conn.commit()
+    for _ in range(2):
+        service.long_term._init_tables()
+        service.short_term._init_tables()
+    assert conn.execute("SELECT count(*) FROM subjects").fetchone()[0] == 2
+    assert conn.execute("SELECT count(*) FROM memory_subjects").fetchone()[0] == 3
+    episode = service.short_term.get_active(1)
+    subjects.describe(conn, [episode])
+    assert {subjects.name_key(o["name"]) for o in episode["subjects"]} == {"西区a", "东区a"}
+    assert service.short_term.get_active(2)["subject"] == "西区 A"
 
 
 def test_separate_promotions_and_reopening_the_database_preserve_support(case):

@@ -24,6 +24,7 @@ from typing import Any
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
 from .evolution import Meaning, ensure_evolution_schema, search_text
+from . import subjects
 from .recall import reply_only
 from .scope import MemoryScope, WORLD, visible_sql
 
@@ -949,6 +950,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         if current_version < 7:
             ensure_evolution_schema(conn, "memories")
             self._set_schema_version("longterm", 7)
+        if current_version < 8:
+            subjects.ensure_subjects(conn, "memories")
+            self._set_schema_version("longterm", 8)
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_strength ON memories(strength)")
@@ -1158,12 +1162,15 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         memory_id = cur.lastrowid
 
         if meaning:
+            columns = meaning.columns(memory_uid)
             conn.execute(
                 """UPDATE memories SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?,
                        valid_from=CASE WHEN ?='belief' THEN COALESCE(?, event_time_end, event_time, created_at) END
                    WHERE id=?""",
-                (*meaning.columns(memory_uid), meaning.nature, valid_from, memory_id),
+                (*columns, meaning.nature, valid_from, memory_id),
             )
+            if not memory_uid:  # Dream0 carries the original binding, including unresolved mentions.
+                subjects.bind(conn, owner, columns[0], meaning.subject, meaning.subject_id)
 
         if tags:
             for tag in tags:
@@ -1512,6 +1519,31 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             user_id, query, top_k, sources,
         )
 
+        def project(items):
+            from .recall import expand, object_order
+
+            grounded = self._grounded(items or [])
+            if sources or scene or time_range or mem_type or type_weights or context != "auto":
+                return grounded
+            owner = MemoryScope.from_key(user_id)
+            conn = self._get_conn()
+            ids = subjects.named(conn, owner, query)
+            if not ids:
+                return grounded
+            now = time.time()
+            rows = expand(conn, owner, ids, query, grounded, short=False, now=now)
+            subjects.describe(conn, rows)
+            selected = object_order(rows, ids, query)[:top_k]
+            original = {m["id"] for m in grounded}
+            extra = [row for row in selected if row["id"] not in original]
+            if extra:
+                tags = self._get_tags_batch([m["id"] for m in extra])
+                for m in extra:
+                    m["tags"] = tags.get(m["id"], [])
+                    m["effective_strength"] = self._effective_strength(
+                        m["strength"], m["last_strengthen"], now)
+            return selected
+
         # Try vector search first
         try:
             result = self._vector_recall(
@@ -1527,7 +1559,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                 query_vector=_query_vector,
             )
             from xiaomei_brain.base.vector_trace import record_vector_trace
-            recalled = self._grounded(result or [])
+            recalled = project(result)
             record_vector_trace(
                 source="memory.recall",
                 phase="retrieval",
@@ -1549,7 +1581,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             )
             try:
                 result = self._keyword_recall(query, user_id, top_k, sources, scene, time_range, context, type_weights, mem_type)
-                return self._grounded(result or [])
+                return project(result)
             except Exception as e2:
                 logger.error("[Memory RECALL] Keyword recall also failed: %s", e2)
                 return []
@@ -1622,7 +1654,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         for m in memories:
             m.pop("_rank_score", None)
 
-        return self._grounded(memories)[:top_k]
+        selected = self._grounded(memories)[:top_k]
+        subjects.describe(conn, selected)
+        return selected
 
     def _vector_recall(
         self, query: str, user_id: str, top_k: int,
@@ -2578,7 +2612,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         sources = sorted(self.PERSON_VISIBLE_SOURCES)
         placeholders = ",".join("?" * len(sources))
         rows = self._get_conn().execute(
-            f"""SELECT id, user_id, content, source, created_at, last_accessed, type
+            f"""SELECT id, user_id, content, source, created_at, last_accessed, type,
+                       nature, subject, aspect
                 FROM memories
                 WHERE scope_type = 'person' AND scope_id = ?
                   AND source IN ({placeholders})

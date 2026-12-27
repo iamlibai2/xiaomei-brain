@@ -19,7 +19,8 @@ from typing import Any
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
 from .evidence import memory_ref, person_evidence_time
 from .evolution import revise_belief
-from .recall import reply_only
+from . import subjects
+from .recall import expand, reply_only
 from .scope import WORLD, MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
@@ -139,6 +140,7 @@ class TurnBatchMemoryReviewer:
             selected = [item for ref, item in candidates.items() if ref.startswith(layer)]
             for mid in reply_only(self.short_term._get_conn(), selected, short=layer == "m0:"):
                 candidates.pop(f"{layer}{mid}", None)
+        self._include_objects(candidates, set(direct), scope, query)
         prompt = TURN_BATCH_MEMORY_REVIEW_PROMPT.format(
             user_name=user_name or "对方",
             messages=messages_text,
@@ -156,6 +158,9 @@ class TurnBatchMemoryReviewer:
         changes = parsed.get("changes", [])
         if not isinstance(changes, list):
             raise MemoryReviewProtocolError("memory review changes must be a list")
+        links = parsed.get("subject_links", [])
+        if not isinstance(links, list):
+            raise MemoryReviewProtocolError("memory review subject_links must be a list")
 
         allowed_target_ids = {int(ref[3:]) for ref in candidates if ref.startswith("m0:")}
         counts = {
@@ -176,6 +181,7 @@ class TurnBatchMemoryReviewer:
             "DELETE": "deleted",
         }
         pending = []
+        visible_ids = {f"s:{sid}" for sid in subjects.ids_for(list(candidates.values()), scope)}
         for raw in actions:
             if not isinstance(raw, dict):
                 counts["rejected"] += 1
@@ -188,6 +194,8 @@ class TurnBatchMemoryReviewer:
             if operation not in labels:
                 counts["rejected"] += 1
                 continue
+            if raw.get("subject_id") and raw["subject_id"] not in ("new", "unresolved", *visible_ids):
+                raw["subject_id"] = "unresolved"
             pending.append(raw)
         # Similarity ranks candidates for the whole conversation, not individual
         # decisions. Keep ADD separate and resolve local links across this batch.
@@ -204,6 +212,23 @@ class TurnBatchMemoryReviewer:
             counts[labels[result.operation]] += 1
             memory_ids.append(result.memory_id)
 
+        if links:
+            conn = self.short_term._get_conn()
+            local = self.formation.local_refs(results)
+            available = dict(candidates)
+            for key, ref in local.items():
+                if ref and (added := self.short_term.get_active(int(ref[3:]))):
+                    subjects.describe(conn, [added])
+                    available[key] = added
+            for link in links:
+                if isinstance(link, dict) and isinstance(link.get("subject_id"), str):
+                    target = available.get(link["subject_id"])
+                    if target and len(target.get("subjects", ())) == 1:
+                        link = dict(link, subject_id=target["subjects"][0]["id"])
+                if subjects.review_link(conn, scope, link, available, batch["messages"]):
+                    counts["updated"] += 1
+                else:
+                    counts["rejected"] += 1
         if changes:
             self._apply_changes(changes, candidates, self.formation.local_refs(results),
                                 batch, scope, counts)
@@ -379,14 +404,14 @@ class TurnBatchMemoryReviewer:
                 WHERE e.memory_layer='short_term' AND s.scope_type=:scope AND s.scope_id=:owner
                   AND (s.scope_type='person' OR s.scope_verified=1)
             )
-            SELECT 'm0:' || id AS ref, id, nature, subject, aspect, basis, state,
+            SELECT 'm0:' || id AS ref, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
                    content, event_time, event_time_end, created_at
             FROM short WHERE status='active' AND expires_at>:now
         """
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
             sql += """
                 UNION ALL
-                SELECT 'm1:' || id, id, nature, subject, aspect, basis, state,
+                SELECT 'm1:' || id, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
                        content, event_time, event_time_end, created_at
                 FROM memories WHERE scope_type=:scope AND scope_id=:owner AND status='active'
                   AND (valid_until IS NULL OR valid_until>:now)
@@ -401,6 +426,27 @@ class TurnBatchMemoryReviewer:
             """
         return {row["ref"]: dict(row) for row in conn.execute(sql, params)}
 
+    def _include_objects(self, candidates, direct, scope, query):
+        """Give the reviewer a bounded set of prior facets, independent of top K."""
+        conn = self.short_term._get_conn()
+        subjects.describe(conn, list(candidates.values()))
+        seeds = [m for ref, m in candidates.items() if ref in direct]
+        ids = subjects.ids_for(seeds, scope) + subjects.named(conn, scope, query)
+        ids = list(dict.fromkeys(ids or subjects.ids_for(list(candidates.values()), scope)))[:4]
+        if not ids:
+            return
+        now = time.time()
+        pool = []
+        for short in (True, False):
+            for item in expand(conn, scope, ids, query, [], short=short, now=now, events=False):
+                ref = memory_ref(item["id"], short=short)
+                if ref not in candidates:
+                    pool.append((ref, item))
+        pool.sort(key=lambda pair: (pair[1]["state"] == "pending", pair[1]["score"]), reverse=True)
+        extra = dict(pool[:12])
+        subjects.describe(conn, list(extra.values()))
+        candidates.update(extra)
+
     @classmethod
     def _format_candidates(
         cls, items: dict[str, dict[str, Any]], batch_refs: set[str],
@@ -413,8 +459,10 @@ class TurnBatchMemoryReviewer:
                 group = "beliefs"
             else:
                 group = "legacy"
+            obj = subjects.label(item)
+            identity = f" 对象={obj}" if obj else ""
             groups[group].append(
-                f'- [{ref} {cls._format_meaning(item)} time={cls._format_time_range(item)}] '
+                f'- [{ref} {cls._format_meaning(item)} time={cls._format_time_range(item)}{identity}] '
                 f'{item.get("content", "")}'
             )
         return {key: "\n".join(lines) or "（无）" for key, lines in groups.items()}

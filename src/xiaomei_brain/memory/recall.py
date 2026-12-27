@@ -9,6 +9,8 @@ import unicodedata
 from difflib import SequenceMatcher
 
 from .evolution import search_text
+from . import subjects
+from .scope import MemoryScope
 
 
 def _compact(text: str) -> str:
@@ -71,7 +73,9 @@ def _related_claims(items):
     subjects = {}
     for m in items:
         if m.get("nature") == "belief":
-            key = (m["scope_type"], m["scope_id"], _compact(m["subject"]))
+            identities = m.get("subjects")
+            key = (m["scope_type"], m["scope_id"],
+                   identities[0]["id"] if identities else _compact(m["subject"]))
             subjects.setdefault(key, []).append(m)
     for values in subjects.values():
         for index, a in enumerate(values):
@@ -216,23 +220,79 @@ def prioritize(ranked: list[dict]) -> list[dict]:
     return list(ordered.values())
 
 
+def expand(conn, owner, ids, query, items, *, short, now, events=True):
+    """Collect other aspects while retaining the original hit metadata and ranks."""
+    if not ids:
+        return items
+    known = {m["memory_uid"] for m in items if m.get("memory_uid")}
+    extra = [m for m in subjects.members(conn, owner, ids, short=short, now=now, events=events)
+             if m["memory_uid"] not in known]
+    excluded = reply_only(conn, extra, short=short)
+    extra = [m for m in extra if m["id"] not in excluded]
+    for m in extra:
+        m["score"] = relevance(query, m)
+        if not short:
+            m["effective_strength"] = m.get("strength", 0.0)
+            m["tags"] = []
+    extra.sort(key=lambda m: (m["score"], m["created_at"]), reverse=True)
+    return items + extra
+
+
+def object_order(items: list[dict], ids: list[int], query: str) -> list[dict]:
+    """Give the identified objects' current facets space ahead of unrelated episodes."""
+    if not ids:
+        return items
+    selected = {f"s:{sid}" for sid in ids}
+
+    def rank(m):
+        if any(s["id"] in selected for s in m.get("subjects", ())):
+            if m.get("nature") == "belief":
+                aspect = _compact(m.get("aspect") or "")
+                return 3 if aspect and aspect in text else 2
+            return 1
+        return 0
+    text = _compact(query)
+    return sorted(items, key=rank, reverse=True)
+
+
 def complete_window(conn, recent: list[dict], permanent: list[dict], query: str):
     """A hit and its conclusion may now be in different stores. Keep IDs separate."""
     if not any(m.get("memory_uid") for m in permanent + recent):
         return recent, permanent
-    short, long = follow_beliefs(conn, permanent + recent)
+    now = time.time()
+    long_limit = max(8, len(permanent))
+    hits = recent + permanent
+    subjects.describe(conn, hits)
+    owners = {MemoryScope(m["scope_type"], m["scope_id"]) for m in hits
+              if m.get("scope_type") and m.get("scope_id")}
+    ids = []
+    for owner in owners:
+        target = subjects.named(conn, owner, query)
+        if not target:
+            # A semantic hit can identify the object even if no name was used.
+            seeds = [m for m in recent[:2] if m.get("semantic_match", 0) >= 0.5]
+            seeds += [m for m in permanent[:2] if m.get("score", 0) >= 0.75]
+            target = subjects.ids_for(seeds, owner)[:2]
+        if not target:
+            continue
+        ids.extend(target)
+        recent = expand(conn, owner, target, query, recent, short=True, now=now)
+        permanent = expand(conn, owner, target, query, permanent, short=False, now=now)
+    short, long = follow_beliefs(conn, permanent + recent, now=now)
     for incoming, selected in ((short, recent), (long, permanent)):
         for m in incoming:
             if selected is permanent:
                 m["effective_strength"] = m.get("strength", 0.0)
                 m["tags"] = []
-            else:
-                m["structured_value"] = json.loads(m.get("structured_value") or "{}")
             m["score"] = relevance(query, m)
         incoming.sort(key=lambda m: m["score"], reverse=True)
     # Cross-tier conclusions get space before the less relevant tail. The
     # two sections remain independently configurable and bounded.
-    recent = prioritize(short + recent)[:8]
-    permanent = prioritize(long + permanent)[:max(8, len(permanent))]
+    subjects.describe(conn, short + recent + long + permanent)
+    recent = prioritize(object_order(short + recent, ids, query))[:8]
+    permanent = prioritize(object_order(long + permanent, ids, query))[:long_limit]
+    for m in recent:
+        if isinstance(m.get("structured_value"), str):
+            m["structured_value"] = json.loads(m["structured_value"] or "{}")
     _related_claims(recent + permanent)
     return recent, permanent

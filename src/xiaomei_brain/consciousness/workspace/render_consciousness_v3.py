@@ -771,15 +771,19 @@ def _memory_groups(items):
 
 
 def _meaning_label(item):
+    from xiaomei_brain.memory.subjects import label
+
+    identity = label(item)
     if item.get("nature") == "event":
-        return "当时的经历"
+        return "当时的经历" + (f" · 对象 {identity}" if identity else "")
     if item.get("nature") != "belief":
         return item.get("kind") or ""
     basis = {"stated": "对方告知", "observed": "观察", "calculated": "计算",
              "inferred": "推测，未经证实"}.get(item.get("basis"), "")
     if item.get("disputed"):
         basis += "，说法冲突，不可单方定论"
-    return " · ".join(part for part in (item.get("subject"), item.get("aspect"), basis) if part)
+    subject = f"对象 {identity}" if identity else item.get("subject")
+    return " · ".join(part for part in (subject, item.get("aspect"), basis) if part)
 
 
 def _render_short_term_memories(si) -> list[str]:

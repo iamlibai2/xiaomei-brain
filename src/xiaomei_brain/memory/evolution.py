@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
 from .evidence import person_evidence_time
 from .scope import MemoryScope
+from . import subjects
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,8 @@ class Meaning:
     subject: str = ""
     aspect: str = ""
     state: str = "current"
+    # A hint for binding a new memory, not part of the original assertion.
+    subject_id: str = field(default="", compare=False)
 
     @classmethod
     def parse(cls, raw: dict[str, Any]) -> Meaning | None:
@@ -37,7 +40,9 @@ class Meaning:
         state = raw.get("state") or "current"
         if state not in ("current", "pending"):
             raise ValueError("invalid belief state")
-        return cls(nature, basis, subject.strip(), aspect.strip(), state)
+        ref = raw.get("subject_id") or ""
+        return cls(nature, basis, subject.strip(), aspect.strip(), state,
+                   ref if isinstance(ref, str) else "unresolved")
 
     def columns(self, uid: str | None = None) -> tuple[str, ...]:
         return (uid or uuid4().hex, self.nature, self.basis, self.subject, self.aspect,
@@ -116,6 +121,11 @@ def revise_belief(
         after = _belief(conn, owner, new, now)
         if (not before or not after or before["content"] == after["content"]
                 or before["memory_uid"] == after["memory_uid"] or after["basis"] == "inferred"):
+            conn.rollback()
+            return False
+        # A scope may contain many customers. Correct the binding before
+        # allowing one object's new evidence to retire another object's fact.
+        if not subjects.same_object(conn, owner, before["memory_uid"], after["memory_uid"]):
             conn.rollback()
             return False
         stamp = person_evidence_time(conn, owner.id, new, person_messages)

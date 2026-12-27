@@ -16,8 +16,10 @@ from typing import Any, Iterable
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
 from .evolution import Meaning, ensure_evolution_schema, search_text
-from .recall import complete_window, focus_subjects, follow_beliefs, prioritize, relevance, reply_only
+from .recall import (complete_window, expand, focus_subjects, follow_beliefs, object_order,
+                     prioritize, relevance, reply_only)
 from .scope import MemoryScope, visible_sql
+from . import subjects
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,9 @@ class ShortTermMemoryStore(SQLiteStore):
         if "event_time_end" not in columns:
             conn.execute("ALTER TABLE memories0 ADD COLUMN event_time_end REAL DEFAULT NULL")
         ensure_evolution_schema(conn, "memories0")
+        if self._get_schema_version("short_subjects") < 1:
+            subjects.ensure_subjects(conn, "memories0")
+            self._set_schema_version("short_subjects", 1)
         messages_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
         ).fetchone()
@@ -187,7 +192,7 @@ class ShortTermMemoryStore(SQLiteStore):
         conn = self._get_conn()
         meaning = candidate.meaning
         matches = conn.execute(
-            """SELECT id, confidence, importance, reinforcement_count,
+            """SELECT id, memory_uid, confidence, importance, reinforcement_count,
                       event_time, event_time_end
                FROM memories0
                WHERE scope_type = ? AND scope_id = ?
@@ -204,6 +209,17 @@ class ShortTermMemoryStore(SQLiteStore):
         )
 
         existing = matches.fetchone()
+        owner = MemoryScope(candidate.scope_type, candidate.scope_id)
+        if existing and meaning and meaning.nature == "belief":
+            ids = ([subjects.resolve(conn, owner, meaning.subject_id)] if meaning.subject_id
+                   else subjects.subject_ids(conn, owner, meaning.subject))
+            while existing and not self.has_evidence(existing["id"], candidate.evidence_refs):
+                if len(ids) == 1 and ids[0] and conn.execute(
+                    """SELECT 1 FROM memory_subjects WHERE memory_uid=? AND subject_id=?
+                       AND retired_at IS NULL""", (existing["memory_uid"], ids[0]),
+                ).fetchone():
+                    break
+                existing = matches.fetchone()
         if meaning and meaning.nature == "event":
             # Replaying a batch can revisit an older episode with the same wording.
             while existing:
@@ -282,12 +298,14 @@ class ShortTermMemoryStore(SQLiteStore):
             )
             memory_id = int(cur.lastrowid)
             if meaning:
+                columns = meaning.columns()
                 conn.execute(
                     """UPDATE memories0 SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?,
                            valid_from=CASE WHEN ?='belief' THEN COALESCE(event_time_end, event_time, created_at) END
                        WHERE id=?""",
-                    (*meaning.columns(), meaning.nature, memory_id),
+                    (*columns, meaning.nature, memory_id),
                 )
+                subjects.bind(conn, owner, columns[0], meaning.subject, meaning.subject_id)
 
         self._link_evidence(conn, memory_id, candidate.evidence_refs)
         conn.commit()
@@ -637,7 +655,8 @@ class ShortTermMemoryStore(SQLiteStore):
             return []
         # Older callers pass agent_scope_id; it cannot grant additional visibility.
         clauses = visible_sql()
-        params: list[Any] = list(MemoryScope.from_key(person_id))
+        owner = MemoryScope.from_key(person_id)
+        params: list[Any] = list(owner)
         params.extend([cutoff, max(20, min(int(limit) * 8, 100))])
         rows = self._get_conn().execute(
             f"""SELECT * FROM memories0
@@ -651,6 +670,8 @@ class ShortTermMemoryStore(SQLiteStore):
         items = [dict(row) for row in rows]
         excluded = reply_only(conn, items, short=True)
         items = focus_subjects([m for m in items if m["id"] not in excluded], query)
+        ids = subjects.named(conn, owner, query)
+        items = expand(conn, owner, ids, query, items, short=True, now=cutoff)
         extra, _ = follow_beliefs(conn, items, now=cutoff)
         items.extend(extra)
         cached = self._cached_vectors(items) if query_vector is not None else {}
@@ -660,6 +681,7 @@ class ShortTermMemoryStore(SQLiteStore):
             if vector and query_vector is not None and len(vector) == len(query_vector):
                 similarity = self._cosine_similarity(query_vector, vector)
                 if math.isfinite(similarity):
+                    item["semantic_match"] = similarity
                     match += (1 - match) * max(0.0, similarity) * 0.5
             age_hours = max(0.0, cutoff - float(item["last_seen_at"])) / 3600.0
             recency = 1.0 / (1.0 + age_hours / 24.0)
@@ -672,7 +694,9 @@ class ShortTermMemoryStore(SQLiteStore):
             item["score"] = score
             item["structured_value"] = json.loads(item.get("structured_value") or "{}")
         items.sort(key=lambda m: m["score"], reverse=True)
-        return prioritize(items)[: max(1, min(int(limit), 20))]
+        subjects.describe(conn, items)
+        ranked = object_order(items, ids, query)
+        return prioritize(ranked)[: max(1, min(int(limit), 20))]
 
     def complete_window(self, recent, permanent, query):
         return complete_window(self._get_conn(), recent, permanent, query)

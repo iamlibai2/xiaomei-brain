@@ -34,6 +34,7 @@
 ## 设计与计划
 
 - [Agent 能力体系](plan/16-AGENT-CAPABILITY-SYSTEM.md) — 以“能力”统一面向用户的扩展模型
+- [小美记忆系统总体架构设计](plan/22-MEMORY-ARCHITECTURE.md) — 经历、认知、对象关系与动态心智模型
 
 ## 贡献
 

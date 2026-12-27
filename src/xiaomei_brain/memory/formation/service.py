@@ -395,7 +395,9 @@ class MemoryFormationService:
         content = str(raw.get("content") or "").strip()
         if operation == "NOOP" or not content:
             return None
-        if len("".join(content.split())) < 6:
+        if len("".join(content.split())) < 6 and not (
+            raw.get("nature") == "belief" and any(c.isalnum() for c in content)
+        ):
             logger.warning(
                 "[MemoryFormation] rejected incomplete memory fragment: %r",
                 content,
