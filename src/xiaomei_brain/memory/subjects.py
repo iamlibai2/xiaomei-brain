@@ -421,7 +421,7 @@ def ids_for(items: list[dict], owner: MemoryScope) -> list[int]:
 
 
 def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float,
-            events: bool = False, facets_only: bool = False) -> list[dict]:
+            events: bool = False, facets_only: bool = False, bounded: bool = True) -> list[dict]:
     """Fetch bounded live candidates by object, not by vector rank or current tier."""
     if not ids:
         return []
@@ -430,7 +430,7 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
     ).fetchone():
         return []
-    expiry = "AND m.expires_at>:now AND (m.scope_type='person' OR m.scope_verified=1)" if short else ""
+    verified = "AND (m.scope_type='person' OR m.scope_verified=1)" if short else ""
     # An old episode can remain valuable even if its original conclusion was corrected.
     links = """
         UNION SELECT l.source_uid, b.sid FROM bound b
@@ -448,16 +448,19 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
             WHERE s.scope_type=:scope AND s.scope_id=:owner {facets}
         ), linked(uid,sid) AS (SELECT uid,sid FROM bound {links}),
         ranked AS (
-            SELECT m.id, row_number() OVER (
+            SELECT m.id, count(*) OVER (PARTITION BY l.sid,m.nature) AS total, row_number() OVER (
                 PARTITION BY l.sid,m.nature ORDER BY m.created_at DESC,m.id DESC
             ) AS pos FROM linked l JOIN {table} m ON m.memory_uid=l.uid
             WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.status='active'
-              AND (m.valid_until IS NULL OR m.valid_until>:now) {expiry}
+              AND (m.valid_until IS NULL OR m.valid_until>:now) {verified}
               AND (m.nature='belief' OR (:events AND m.nature='event'))
         )
-        SELECT * FROM {table} WHERE id IN (SELECT id FROM ranked WHERE pos<=32)
+        SELECT m.*, r.more_facets FROM {table} m JOIN (
+            SELECT id, MAX(:bounded AND total>32) AS more_facets
+            FROM ranked WHERE NOT :bounded OR pos<=32 GROUP BY id
+        ) r ON r.id=m.id
     """, dict(scope=owner.kind, owner=owner.id, ids=json.dumps(ids),
-              now=now, events=events))
+              now=now, events=events, bounded=bounded))
     return [dict(r) for r in rows]
 
 
@@ -469,10 +472,9 @@ def previous_versions(conn, owner: MemoryScope, current: list[str], anchors: lis
     """
     if not current and not anchors:
         return []
-    tiers = [("memories0", "m0", "AND (m.scope_type='person' OR m.scope_verified=1)",
-              "AND m.expires_at>:now")]
+    tiers = [("memories0", "m0", "AND (m.scope_type='person' OR m.scope_verified=1)")]
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
-        tiers.append(("memories", "m1", "", ""))
+        tiers.append(("memories", "m1", ""))
     versions = " UNION ALL ".join(f"""
         SELECT m.memory_uid AS uid,m.id,'{layer}' AS layer,m.content,m.state,m.status,m.event_time,
                m.subject,m.aspect,m.basis,m.created_at,m.scope_type,m.scope_id,ms.subject_id AS sid
@@ -480,9 +482,9 @@ def previous_versions(conn, owner: MemoryScope, current: list[str], anchors: lis
         JOIN subjects s ON s.id=ms.subject_id AND s.scope_type=m.scope_type AND s.scope_id=m.scope_id
         WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.nature='belief' {verified}
           AND ms.retired_at IS NULL AND COALESCE(ms.role,'primary')='primary'
-          AND ((m.status='active' AND (m.valid_until IS NULL OR m.valid_until>:now) {expiry})
+          AND ((m.status='active' AND (m.valid_until IS NULL OR m.valid_until>:now))
                OR (m.status='historical' AND m.state IN ('corrected','superseded')))
-    """ for table, layer, verified, expiry in tiers)
+    """ for table, layer, verified in tiers)
     return conn.execute(f"""
         WITH versions AS NOT MATERIALIZED ({versions}),
         edges AS (

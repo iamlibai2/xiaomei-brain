@@ -261,8 +261,8 @@ def test_bad_links_private_sources_and_retired_memories(case):
     conn.commit()
     assert [r["text"] for r in lookup(registry, ref)[ref]["sources"]] == ["有效来源"]
     for clause in ["scope_type='world', scope_id='world', scope_verified=1",
-                   "scope_type='person', scope_id='alice', expires_at=0",
-                   "expires_at=9999999999, status='discarded'"]:
+                   "scope_type='person', scope_id='alice', valid_until=0",
+                   "valid_until=NULL, status='discarded'"]:
         conn.execute(f"UPDATE memories0 SET {clause}")
         conn.commit()
         assert not lookup(registry, ref)[ref]["sources"]

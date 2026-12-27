@@ -9,7 +9,7 @@ from dataclasses import replace
 from typing import Any
 
 from .models import FormationResult, MemoryCandidate
-from .policies import retention_seconds
+from .policies import ready_for_consolidation
 from ..evidence import memory_ref
 from .. import subjects
 from ..evolution import Meaning, Revision, link_support
@@ -446,9 +446,6 @@ class MemoryFormationService:
             confidence=candidate.confidence,
             importance=candidate.importance,
             emotion_intensity=candidate.emotion_intensity,
-            retention_seconds=retention_seconds(
-                candidate.tag, candidate.importance, candidate.emotion_intensity,
-            ),
             structured_value=candidate.structured_value,
             meaning=candidate.meaning,
             revisions=revisions,
@@ -483,7 +480,7 @@ class MemoryFormationService:
             return list(method(texts) or [])
 
     def consolidate_for_dream(self, *, cutoff: float | None = None) -> dict[str, Any]:
-        """Consolidate stable memories and let weak expired ones fade.
+        """Consolidate stable memories, retaining all other candidates.
 
         The cutoff freezes the memory set seen by one dream. New memories that
         arrive while dreaming remain untouched until the next dream.
@@ -491,14 +488,14 @@ class MemoryFormationService:
         import time
 
         dream_cutoff = time.time() if cutoff is None else float(cutoff)
-        expired = self.short_term.expire_due(now=dream_cutoff)
         rows = self.short_term._get_conn().execute(
             """SELECT * FROM memories0
                WHERE status = 'active' AND created_at <= ?
+                 AND (valid_until IS NULL OR valid_until > ?)
                  AND scope_type IN ('person', 'agent', 'workspace', 'world')
                  AND (scope_type = 'person' OR scope_verified = 1)
                ORDER BY created_at ASC""",
-            (dream_cutoff,),
+            (dream_cutoff, dream_cutoff),
         ).fetchall()
         consolidated = 0
         created = 0
@@ -517,12 +514,7 @@ class MemoryFormationService:
             except ValueError:
                 retained += 1
                 continue
-            stable = (
-                int(item.get("reinforcement_count", 1)) >= 3
-                or float(item.get("importance", 0.0)) >= 0.8
-                or float(item.get("emotion_intensity", 0.0)) >= 0.85
-            )
-            if not stable:
+            if not ready_for_consolidation(item):
                 retained += 1
                 if (
                     float(item.get("importance", 0.0)) >= 0.65
@@ -574,6 +566,7 @@ class MemoryFormationService:
                     meaning=meaning,
                     memory_uid=item["memory_uid"],
                     valid_from=item["valid_from"],
+                    valid_until=item["valid_until"],
                 )
                 created += 1
             self.short_term.mark_consolidated(int(item["id"]), memory_id)
@@ -585,7 +578,7 @@ class MemoryFormationService:
             "created": created,
             "reused": reused,
             "retained": retained,
-            "expired": expired,
+            "expired": 0,
             "material": material,
         }
 

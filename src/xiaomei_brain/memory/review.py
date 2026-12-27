@@ -401,7 +401,7 @@ class TurnBatchMemoryReviewer:
             )
             SELECT 'm0:' || id AS ref, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
                    content, event_time, event_time_end, created_at, structured_value
-            FROM short WHERE status='active' AND expires_at>:now
+            FROM short WHERE status='active' AND (valid_until IS NULL OR valid_until>:now)
         """
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
             sql += """

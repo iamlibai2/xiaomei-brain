@@ -3,7 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from xiaomei_brain.consciousness.dream.memory_jobs import ConsolidateShortTermJob
+from xiaomei_brain.consciousness.dream.memory_jobs import ConsolidateShortTermJob, ReinforceJob
 from xiaomei_brain.memory.formation import MemoryFormationService
 from xiaomei_brain.memory.short_term import ShortTermMemoryCandidate, ShortTermMemoryStore
 
@@ -23,6 +23,19 @@ def test_consolidation_job_exposes_all_lifecycle_counts() -> None:
     assert result.retained == 3
     assert result.extinct == 1
     assert result.errors == 0
+
+
+def test_weak_old_memories_stay_searchable_after_dream(tmp_path):
+    store = ShortTermMemoryStore(str(tmp_path / "brain.db"))
+    conn = store._get_conn()
+    conn.execute("""CREATE TABLE memories (id, status, strength, last_accessed, last_strengthen, created_at)""")
+    conn.execute("INSERT INTO memories VALUES(1, 'active', 0.1, 1, 2, 1)")
+    ltm = SimpleNamespace(_get_conn=lambda: conn, _delete_from_lance=MagicMock())
+    result = ReinforceJob(ltm).run()
+    assert result.faded == 1 and result.extinct == result.errors == 0
+    assert conn.execute("SELECT status FROM memories").fetchone()[0] == "active"
+    ltm._delete_from_lance.assert_not_called()
+    store.close()
 
 
 def test_dream_ignores_legacy_session_scoped_memories(tmp_path) -> None:

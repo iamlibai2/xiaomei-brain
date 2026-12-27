@@ -143,7 +143,7 @@ class Dream0:
             summary = (
                 f"巩固 {report.memories_consolidated} 条"
                 f"（新建 {report.memories_created}，复用 {report.memories_reused}），"
-                f"保留 {report.memories_retained}，淡忘 {report.memories_expired}"
+                f"保留 {report.memories_retained} 条"
             )
             report.stages.append(DreamStageResult(
                 "memory", title, summary=summary,
@@ -169,8 +169,7 @@ class Dream0:
             report.memories_faded = int(getattr(outcome, "faded", 0))
             summary = (
                 f"自然衰减 {report.memories_faded} 条，"
-                f"因再次使用而强化 {report.memories_reinforced} 条，"
-                f"休眠 {outcome.extinct} 条"
+                f"因再次使用而强化 {report.memories_reinforced} 条"
             )
             report.stages.append(DreamStageResult(
                 "long_term", title, summary=summary,

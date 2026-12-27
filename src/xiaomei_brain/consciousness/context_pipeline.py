@@ -401,20 +401,6 @@ def _build_context_impl(
             recent_dialog_user_id=None,
         )
         memory_ms = round((_time.perf_counter() - memory_started) * 1000)
-        # Persist the exact safe projection supplied to this answer. Desktop
-        # can then explain the recall without running a second, different
-        # retrieval after the turn has completed.
-        from xiaomei_brain.memory.observability import build_memory_references
-        referenced_memories = [
-            {**memory, "memory_layer": "short_term"}
-            for memory in (getattr(self_image.memory, "short_term_memories", []) or [])
-        ] + [
-            {**memory, "memory_layer": "long_term"}
-            for memory in (getattr(self_image.memory, "recalled_memories", []) or [])
-        ]
-        agent.current_memory_references = build_memory_references(
-            referenced_memories,
-        )
         user_id = getattr(agent, 'user_id', '')
         self_image.current_user_name = getattr(agent, 'user_display_name', '')
         self_image.current_user_id = user_id or "global"
@@ -426,7 +412,13 @@ def _build_context_impl(
         self_image._last_user_msg_time = getattr(agent, '_last_user_msg_time', None)
         profile = _load_salience_profile(agent)
         consciousness_started = _time.perf_counter()
-        system_content = inject_consciousness(self_image, mode=mode, user_input=user_input, profile=profile)
+        # Record selected rows, not pre-budget candidates or disabled sources.
+        from xiaomei_brain.memory.observability import build_memory_references
+        shown: list[dict] = []
+        system_content = inject_consciousness(
+            self_image, mode=mode, user_input=user_input, profile=profile, memory_rows=shown,
+        )
+        agent.current_memory_references = build_memory_references(shown, limit=len(shown))
         consciousness_ms = round((_time.perf_counter() - consciousness_started) * 1000)
         execution_wait_started = _time.perf_counter()
         try:

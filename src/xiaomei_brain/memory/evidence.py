@@ -51,7 +51,7 @@ def _owner(conn: sqlite3.Connection, person_id: str, session_id: str) -> str:
 # an expired, discarded or consolidated short reference directly accessible.
 _HISTORY = "status='historical' AND nature='belief' AND state IN ('superseded','corrected')"
 _LONG = f"((status='active' AND (valid_until IS NULL OR valid_until>:now)) OR ({_HISTORY}))"
-_SHORT = f"((status='active' AND expires_at>:now) OR ({_HISTORY}))"
+_SHORT = _LONG
 _LINKS = f"""
     SELECT r.ref, e.evidence_type, e.evidence_id, e.id AS link_id,
            CASE WHEN e.evidence_type = 'artifact' AND json_valid(e.evidence_id)

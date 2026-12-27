@@ -120,15 +120,14 @@ def _connections(conn: sqlite3.Connection, seeds: list[dict], now: float):
     A conflict is symmetric and only meaningful between still-live beliefs.
     UNION (not UNION ALL) terminates even on duplicate or cyclic edges.
     """
-    records = [("memories0", "m0", "AND (scope_type='person' OR scope_verified=1)",
-                "AND expires_at>:now")]
+    records = [("memories0", "m0", "AND (scope_type='person' OR scope_verified=1)")]
     if conn.execute("SELECT 1 FROM sqlite_master WHERE name='memories' AND type='table'").fetchone():
-        records.append(("memories", "m1", "", ""))
+        records.append(("memories", "m1", ""))
     versions = " UNION ALL ".join(f"""
         SELECT memory_uid AS uid, '{prefix}' AS layer, id, scope_type, scope_id, nature,
-               (status='active' AND (valid_until IS NULL OR valid_until>:now) {expiry}) AS live
+               (status='active' AND (valid_until IS NULL OR valid_until>:now)) AS live
         FROM {table} WHERE memory_uid IS NOT NULL AND status IN ('active','historical') {scope}
-    """ for table, prefix, scope, expiry in records)
+    """ for table, prefix, scope in records)
     return conn.execute(f"""
         WITH RECURSIVE versions AS NOT MATERIALIZED ({versions}),
         walk(seed,uid,scope_type,scope_id) AS (
@@ -163,11 +162,11 @@ def _fetch_beliefs(conn, layer, ids, now):
     if not ids:
         return []
     table = "memories0" if layer == "m0" else "memories"
-    expiry = "AND expires_at>:now" if layer == "m0" else ""
+    verified = "AND (scope_type='person' OR scope_verified=1)" if layer == "m0" else ""
     items = [dict(row) for row in conn.execute(f"""
         SELECT * FROM {table} WHERE id IN (SELECT value FROM json_each(:ids))
         AND nature='belief' AND status='active' AND (valid_until IS NULL OR valid_until>:now)
-        {expiry}
+        {verified}
     """, dict(ids=json.dumps(sorted(ids)), now=now))]
     excluded = reply_only(conn, items, short=layer == "m0")
     return [m for m in items if m["id"] not in excluded]
@@ -192,11 +191,15 @@ def follow_beliefs(conn, items, *, now=None):
         if uid not in known:
             continue
         if seed != uid:
-            known[seed].setdefault("conclusions", []).append(uid)
+            conclusions = known[seed].setdefault("conclusions", [])
+            if uid not in conclusions:
+                conclusions.append(uid)
         if peer in known:
             known[uid]["disputed"] = known[peer]["disputed"] = True
-            known[uid].setdefault("alternatives", []).append(peer)
-            known[peer].setdefault("alternatives", []).append(uid)
+            for source, target in ((uid, peer), (peer, uid)):
+                peers = known[source].setdefault("alternatives", [])
+                if target not in peers:
+                    peers.append(target)
     return extra
 
 
@@ -219,14 +222,19 @@ def prioritize(ranked: list[dict]) -> list[dict]:
     return list(ordered.values())
 
 
-def expand(conn, owner, ids, query, items, *, short, now, events=True, facets_only=False):
+def expand(conn, owner, ids, query, items, *, short, now, events=True, facets_only=False, bounded=True):
     """Collect other aspects while retaining the original hit metadata and ranks."""
     if not ids:
         return items
     known = {m["memory_uid"] for m in items if m.get("memory_uid")}
-    extra = [m for m in subjects.members(conn, owner, ids, short=short, now=now, events=events,
-                                         facets_only=facets_only)
-             if m["memory_uid"] not in known]
+    rows = subjects.members(conn, owner, ids, short=short, now=now, events=events,
+                            facets_only=facets_only, bounded=bounded)
+    extra = [m for m in rows if m["memory_uid"] not in known]
+    incomplete = {m["memory_uid"] for m in rows if m.get("more_facets")}
+    if incomplete:
+        for item in items:
+            if item.get("memory_uid") in incomplete:
+                item["more_facets"] = True
     excluded = reply_only(conn, extra, short=short)
     extra = [m for m in extra if m["id"] not in excluded]
     for m in extra:
@@ -292,12 +300,14 @@ def _history(conn, owner, anchors, recent, permanent, now):
                 yield old
 
 
-def _window_slice(items, limit, *, roots, neighbours, query, prior, ambiguous):
-    """Give each object one slot per round; rank facets *within* its branch."""
+def _window_candidates(items, *, roots, neighbours, query, prior, ambiguous, directed):
+    """Round-robin across objects and tiers. Only the renderer knows text cost."""
     branches = defaultdict(list)
     other = []
     text = _compact(query)
-    selected = roots.union(neighbours[:4])
+    # Directed lookup can page through all direct edges even when only the
+    # leading branches are expanded. Their s: IDs allow a further explicit query.
+    selected = roots.union(neighbours if directed else neighbours[:4])
     for item in items:
         refs = [obj["id"] for obj in item.get("subjects", ())]
         primary = subjects.primary_ref(item)
@@ -323,23 +333,34 @@ def _window_slice(items, limit, *, roots, neighbours, query, prior, ambiguous):
         aspect = _compact(item.get("aspect") or "")
         match = max(relevance(query, item), item.get("semantic_match", 0) * 0.5,
                     relevance(query, item["previous"][0]) if previous else 0)
-        priority = (bool(via), bool(aspect and aspect in text), match,
-                    bool(previous), item.get("nature") == "belief", item.get("score", 0))
+        priority = (item.get("nature") == "belief", bool(via), bool(aspect and aspect in text),
+                    match, bool(previous), item.get("score", 0))
         branches[branch].append((priority, item))
 
     for group in branches.values():
         group.sort(key=lambda pair: pair[0], reverse=True)
     groups = sorted(branches.values(), key=lambda group: group[0][0], reverse=True)
-    ranked = [group[i][1] for i in range(min(limit, max(map(len, groups), default=0)))
+    ranked = [group[i][1] for i in range(max(map(len, groups), default=0))
               for group in groups if i < len(group)]
-    picked = prioritize(ranked + other)[:limit]
-    if picked and (ambiguous or len(neighbours) > 4 or sum(map(len, groups)) > limit):
-        picked[0]["window_notice"] = "ambiguous" if ambiguous else "partial"
+    # An episode can mention the owner of a *different* object. Do not walk
+    # from the requested object through its owner into a sibling's evidence.
+    visible_claims = {m.get("memory_uid") for m in ranked if m.get("nature") == "belief"}
+    ranked = [m for m in ranked if m.get("nature") != "event" or not m.get("conclusions")
+              or visible_claims.intersection(m["conclusions"])]
+    # When an object is known, do not fill spare space with unrelated records
+    # just because they shared words with the question. Retain unbound seeds
+    # only as a fallback for objects without any grounded facts yet.
+    picked = prioritize(ranked or other)
+    picked.sort(key=lambda m: m.get("nature") != "belief")
+    for index, item in enumerate(picked):
+        item["window_rank"] = index
+        if ambiguous or len(neighbours) > 4 or item.get("more_facets"):
+            item["window_notice"] = "ambiguous" if ambiguous else "partial"
     return picked
 
 
 def complete_window(conn, recent: list[dict], permanent: list[dict], query: str, *,
-                    person_id=None, rank_extra=None):
+                    person_id=None, rank_extra=None, subject_ref=""):
     """A hit and its conclusion may now be in different stores. Keep IDs separate."""
     if person_id is not None and not person_id:
         return [], []
@@ -353,7 +374,8 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
     elif not any(m.get("memory_uid") for m in permanent + recent):
         return recent, permanent
     now = time.time()
-    long_limit = max(8, len(permanent))
+    if subject_ref and not owner:
+        return [], []
     hits = recent + permanent
     subjects.describe(conn, hits)
     owners = [owner] if owner else {MemoryScope(m["scope_type"], m["scope_id"]) for m in hits
@@ -361,7 +383,13 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
     ids = []
     ambiguous = False
     for owner in owners:
-        target, ambiguous = subjects.mentions(conn, owner, query)
+        if subject_ref:
+            sid = subjects.resolve(conn, owner, subject_ref)
+            if sid is None:
+                return [], []
+            target = [sid]
+        else:
+            target, ambiguous = subjects.mentions(conn, owner, query)
         if not target and not ambiguous:
             # A semantic hit can identify the object even if no name was used.
             seeds = [m for m in recent[:2] if m.get("semantic_match", 0) >= 0.5]
@@ -370,8 +398,8 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         if not target:
             continue
         ids.extend(target)
-        recent = expand(conn, owner, target, query, recent, short=True, now=now)
-        permanent = expand(conn, owner, target, query, permanent, short=False, now=now)
+        recent = expand(conn, owner, target, query, recent, short=True, now=now, bounded=not subject_ref)
+        permanent = expand(conn, owner, target, query, permanent, short=False, now=now, bounded=not subject_ref)
     roots = {f"s:{sid}" for sid in ids}
     neighbours, history = [], []
     if person_id and ids:
@@ -398,8 +426,7 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
                 m["tags"] = []
             m["score"] = relevance(query, m)
         incoming.sort(key=lambda m: m["score"], reverse=True)
-    # Cross-tier conclusions get space before the less relevant tail. The
-    # two sections remain independently configurable and bounded.
+    # Keep provenance for independent visibility switches and evidence references.
     subjects.describe(conn, short + recent + long + permanent)
     recent = prioritize(object_order(short + recent, ids, query))
     permanent = prioritize(object_order(long + permanent, ids, query))
@@ -407,13 +434,32 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         prior = defaultdict(list)
         for old in history:
             prior[old["replaced_by"]].append(old)
-        kwargs = dict(roots=roots, neighbours=neighbours, query=query, prior=prior, ambiguous=ambiguous)
-        recent = _window_slice(recent, 8, **kwargs)
-        permanent = _window_slice(permanent, long_limit, **kwargs)
-    else:
-        recent, permanent = recent[:8], permanent[:long_limit]
+        kwargs = dict(roots=roots, neighbours=neighbours, query=query, prior=prior,
+                      ambiguous=ambiguous, directed=bool(subject_ref))
+        selected = _window_candidates(
+            [dict(m, memory_layer="short_term") for m in recent]
+            + [dict(m, memory_layer="long_term") for m in permanent], **kwargs)
+        recent = [m for m in selected if m["memory_layer"] == "short_term"]
+        permanent = [m for m in selected if m["memory_layer"] == "long_term"]
     for m in recent:
         if isinstance(m.get("structured_value"), str):
             m["structured_value"] = json.loads(m["structured_value"] or "{}")
     _related_claims(recent + permanent)
     return recent, permanent
+
+
+def ordered_memories(recent, permanent):
+    """Combine eligible candidates without conflating equal IDs from different tables."""
+    rows = [dict(m, memory_layer=layer) for layer, group in (
+        ("short_term", recent), ("long_term", permanent)
+    ) for m in group if m.get("status", "active") == "active" and m.get("content")]
+    rows.sort(key=lambda m: (m.get("nature") != "belief", m.get("window_rank", float("inf"))))
+    seen = set()
+    ordered = []
+    for row in rows:
+        key = (row.get("scope_type"), row.get("scope_id"),
+               row.get("memory_uid") or (row["memory_layer"], row.get("id") or row["content"]))
+        if key not in seen:
+            seen.add(key)
+            ordered.append(row)
+    return ordered

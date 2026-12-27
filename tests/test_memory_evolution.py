@@ -392,14 +392,19 @@ def test_alias_window_balances_two_orders_without_vectors_or_a_second_hop(case):
     service.long_term._embed_batch.reset_mock()
     query = "阿槐两单的数量和单价分别多少，152米怎么回事？"
     short, long = store.complete_window([], [], query, person_id="alice")
-    assert len(short) <= 8
+    assert len(short) == 14  # eligible candidates; token budgeting is done at render time
     assert {1, 4, 6, 9} <= {m["id"] for m in short}
     assert {m["id"] for m in long} == {1, 2}
     si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=short, recalled_memories=long))
     current, old = "\n".join(_render_short_term_memories(si)).split("【历史认知（已失效）】")
     assert "152米" not in current and "149米" in current and "85米" in current
     assert "m0:3" in old and "已纠正" in old and "152米" in old and "m0:9" in old
-    assert "仅展示部分" in current and "运输队" not in current
+    assert "运输队" not in current
+    from xiaomei_brain.base.message_utils import estimate_tokens
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+    limited = "\n".join(_render_memory_view(si, budget=520))
+    assert estimate_tokens(limited) <= 520 and "仅展示部分" in limited
+    assert "南仓屋面板" in limited and "北厂墙面板" in limited
     prices = "\n".join(_render_longterm_memories(si))
     assert "86元" in prices and "94元" in prices and "阿槐" in current
     candidates = store.recall(query, person_id="alice", session_id="fresh", query_vector=[1., 0.])
@@ -409,6 +414,77 @@ def test_alias_window_balances_two_orders_without_vectors_or_a_second_hop(case):
     assert store.complete_window(short, long, query, person_id="bob") == ([], [])
     assert store.complete_window([], [], query, person_id="conversation:room") == ([], [])
     service.long_term._embed_batch.assert_not_called()
+
+
+def test_two_orders_complete_across_tiers_without_stale_or_unrelated_filler(case):
+    from xiaomei_brain.consciousness.workspace.inject_consciousness_v3 import _join_sections
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+    from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
+    db, service, _ = case
+    store = service.short_term
+    text = "罗棠舟又叫小桨。罗棠舟订了画册，罗棠舟订了帆布袋。"
+    actions = [dict(EVENT, content="备货时帆布袋数量尚未给出。")]
+    for name, facts in (
+        ("画册", ("按验收合格册数", "每册38元", "142册", "已收1600元", "快递费未定")),
+        ("帆布袋", ("按实际发货个数", "24元含运费", "63个", "已收500元")),
+    ):
+        actions.append(dict(BELIEF, subject=name, aspect="订购人", related_subject="罗棠舟",
+                            quote=f"罗棠舟订了{name}", content=f"罗棠舟订了{name}。"))
+        for aspect, content in zip(("依据", "单价", "数量", "付款", "快递费"), facts):
+            actions.append(dict(BELIEF, subject=name, aspect=aspect, content=content,
+                                importance=0.9 if aspect == "单价" else 0.5,
+                                supported_by=["e1"] if name == "帆布袋" and aspect in {"单价","付款"} else []))
+    reviewed_turn(case, "order", text, actions, subject_links=[
+        dict(operation="alias", subject="罗棠舟", alias="小桨", quote="罗棠舟又叫小桨")])
+    store._get_conn().execute("UPDATE memories0 SET expires_at=1")
+    store._get_conn().commit()
+    assert service.consolidate_for_dream()["created"] == 2
+    reviewed_turn(case, "other", "另一家客户。", [dict(EVENT, content="另一家客户同样订了帆布袋。")])
+    query = "小桨两笔分别怎么算？"
+    recent, permanent = store.complete_window(store.recall(query, person_id="alice"), [],
+                                              query, person_id="alice")
+    si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=recent, recalled_memories=permanent,
+                                               important_memories=permanent))
+    shown = []
+    section = ("memory_view", _render_memory_view)
+    prompt = _join_sections(si, section, memory_rows=shown)
+    assert len(shown) == 11 and len({m["memory_uid"] for m in shown}) == 11
+    assert "另一家客户" not in prompt and "尚未给出" not in prompt
+    for name in ("142册", "63个", "每册38元", "24元含运费", "已收1600元", "已收500元", "快递费未定"):
+        assert prompt.count(name) == 1
+    assert "[m0:" in prompt and "[m1:" in prompt
+    si._context_config = SimpleNamespace(prompt_sections={"long_term_memories": False})
+    assert "每册38元" not in _join_sections(si, section)
+    si._context_config.prompt_sections = {"short_term_memories": False}
+    assert "142册" not in _join_sections(si, section)
+
+    agent = SimpleNamespace(short_term_memory=store, longterm_memory=service.long_term, memory_scope_id="alice")
+    search = create_memory_search_tools(agent)[0]
+    ref = "s:" + str(subjects.subject_ids(db._get_conn(), ALICE, "帆布袋")[0])
+    result = search.execute(query="核对", subject_ref=ref)
+    assert "63个" in result and "24元含运费" in result and "142册" not in result
+    recent, permanent = store.complete_window(store.recall("画册", person_id="alice"), [],
+                                              "画册", person_id="alice")
+    assert all("帆布袋" not in m["content"] for m in recent + permanent)
+    agent.memory_scope_id = "bob"
+    assert "没有找到" in search.execute(query="核对", subject_ref=ref)
+
+
+def test_directed_search_pages_beyond_automatic_facet_limit(case):
+    from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
+    db, service, _ = case
+    turn(db, "check", "冷却机组的36个部件已检修。")
+    service.form_actions([dict(BELIEF, subject="冷却机组", aspect=f"部件{i}", content=f"第{i}号部件已检修。")
+                          for i in range(36)], source="turn_batch_review", user_id="alice",
+                         session_id="a", turn_id="check")
+    ref = "s:" + str(subjects.subject_ids(db._get_conn(), ALICE, "冷却机组")[0])
+    tool = create_memory_search_tools(SimpleNamespace(
+        short_term_memory=service.short_term, memory_scope_id="alice"))[0]
+    first = tool.execute(query="检修", subject_ref=ref)
+    second = tool.execute(query="检修", subject_ref=ref, offset=20)
+    assert "offset=20" in first and "下一页" not in second
+    for i in range(1, 37):
+        assert (first + second).count(f"[m0:{i}]") == 1
 
 
 def test_legacy_bindings_get_no_guessed_role_or_rewritten_evidence():

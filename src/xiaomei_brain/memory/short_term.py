@@ -1,8 +1,8 @@
-"""Short-term memory storage with natural expiration.
+"""Durable memories awaiting consolidation.
 
 Short-term memories are compact interpretations of recent experience.  They
 are not copies of conversation messages and they are deliberately kept out of
-the long-term vector index until consolidation decides they should persist.
+the long-term vector index until consolidation. Age affects ranking, not access.
 """
 
 from __future__ import annotations
@@ -33,7 +33,6 @@ class ShortTermMemoryCandidate:
     confidence: float = 0.7
     importance: float = 0.5
     emotion_intensity: float = 0.0
-    retention_seconds: float = 3 * 24 * 60 * 60
     structured_value: dict[str, Any] | None = None
     evidence_refs: tuple[tuple[str, str], ...] = ()
     formation_source: str = "immediate"
@@ -208,7 +207,6 @@ class ShortTermMemoryStore(SQLiteStore):
             raise ValueError("short-term memory content cannot be empty")
 
         now = time.time()
-        expires_at = now + max(60.0, float(candidate.retention_seconds))
         meaning = candidate.meaning
         if meaning:
             reject_replay(conn, MemoryScope(candidate.scope_type, candidate.scope_id),
@@ -222,7 +220,7 @@ class ShortTermMemoryStore(SQLiteStore):
                  AND normalized_content = ? AND status = 'active'
                  AND nature IS ? AND subject IS ? AND aspect IS ? AND basis IS ?
                  AND (nature IS NOT 'belief' OR state = ?)
-                 AND expires_at > ?
+                 AND (valid_until IS NULL OR valid_until > ?)
                ORDER BY last_seen_at DESC""",
             (candidate.scope_type, candidate.scope_id, normalized,
              meaning.nature if meaning else None, meaning.subject if meaning else None,
@@ -269,7 +267,7 @@ class ShortTermMemoryStore(SQLiteStore):
                            WHEN ? IS NULL THEN event_time_end
                            ELSE MAX(event_time_end, ?)
                        END,
-                       last_seen_at = ?, expires_at = MAX(expires_at, ?)
+                       last_seen_at = ?
                    WHERE id = ?""",
                 (
                     candidate.formation_source,
@@ -283,11 +281,12 @@ class ShortTermMemoryStore(SQLiteStore):
                     candidate.event_time_end,
                     candidate.event_time_end,
                     now,
-                    expires_at,
                     memory_id,
                 ),
             )
         else:
+            # Older schemas require expires_at. Zero means no TTL; neither old
+            # nor new deadlines override status or an explicit valid_until.
             cur = conn.execute(
                 """INSERT INTO memories0 (
                        kind, content, normalized_content, structured_value,
@@ -310,7 +309,7 @@ class ShortTermMemoryStore(SQLiteStore):
                     candidate.emotion_intensity,
                     now,
                     now,
-                    expires_at,
+                    0,
                     candidate.formation_source,
                     candidate.event_time,
                     candidate.event_time_end,
@@ -340,11 +339,11 @@ class ShortTermMemoryStore(SQLiteStore):
         return set(refs).issubset(tuple(row) for row in rows)
 
     def get_active(self, memory_id: int) -> dict[str, Any] | None:
-        """Return one active memory, including expired-state enforcement."""
-        self.expire_due()
+        """An explicit end of validity is independent of retention."""
         row = self._get_conn().execute(
             """SELECT * FROM memories0
-               WHERE id = ? AND (scope_type = 'person' OR scope_verified = 1) AND status = 'active' AND expires_at > ?""",
+               WHERE id = ? AND (scope_type = 'person' OR scope_verified = 1)
+                 AND status = 'active' AND (valid_until IS NULL OR valid_until > ?)""",
             (int(memory_id), time.time()),
         ).fetchone()
         return dict(row) if row else None
@@ -392,7 +391,6 @@ class ShortTermMemoryStore(SQLiteStore):
                 (int(target_memory_id),),
             )
         else:
-            expires_at = now + max(60.0, float(candidate.retention_seconds))
             content = str(existing.get("content") or "")
             normalized = str(existing.get("normalized_content") or "")
             kind = str(existing.get("kind") or candidate.kind)
@@ -424,7 +422,7 @@ class ShortTermMemoryStore(SQLiteStore):
                            ELSE MAX(event_time_end, ?)
                        END,
                        reinforcement_count = reinforcement_count + 1,
-                       last_seen_at = ?, expires_at = MAX(expires_at, ?)
+                       last_seen_at = ?
                    WHERE id = ? AND status = 'active'""",
                 (
                     kind,
@@ -442,7 +440,6 @@ class ShortTermMemoryStore(SQLiteStore):
                     candidate.event_time_end,
                     candidate.event_time_end,
                     now,
-                    expires_at,
                     int(target_memory_id),
                 ),
             )
@@ -472,12 +469,11 @@ class ShortTermMemoryStore(SQLiteStore):
         The shared embedding service is preferred. A deterministic lexical
         score remains available for tests and temporary embedding failures.
         """
-        self.expire_due()
         rows = self._get_conn().execute(
             """SELECT * FROM memories0
                WHERE scope_type = ? AND scope_id = ?
                  AND (scope_type = 'person' OR scope_verified = 1)
-                 AND status = 'active' AND expires_at > ?
+                 AND status = 'active' AND (valid_until IS NULL OR valid_until > ?)
                ORDER BY last_seen_at DESC LIMIT 80""",
             (scope_type, scope_id, time.time()),
         ).fetchall()
@@ -587,12 +583,11 @@ class ShortTermMemoryStore(SQLiteStore):
         if not items:
             return {}
         ids = [int(item["id"]) for item in items]
-        placeholders = ",".join("?" for _ in ids)
         rows = self._get_conn().execute(
-            f"SELECT memory_id, content_hash, vector_json FROM memory0_embeddings "
-            f"WHERE memory_id IN ({placeholders})",
-            ids,
-        ).fetchall()
+            "SELECT memory_id, content_hash, vector_json FROM memory0_embeddings "
+            "WHERE memory_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        )
         contents = {int(item["id"]): item for item in items}
         cached: dict[int, list[float]] = {}
         for row in rows:
@@ -642,17 +637,6 @@ class ShortTermMemoryStore(SQLiteStore):
                 (memory_id, evidence_type, str(evidence_id), now),
             )
 
-    def expire_due(self, *, now: float | None = None) -> int:
-        cutoff = time.time() if now is None else float(now)
-        conn = self._get_conn()
-        cur = conn.execute(
-            """UPDATE memories0 SET status = 'expired'
-               WHERE status = 'active' AND expires_at <= ?""",
-            (cutoff,),
-        )
-        conn.commit()
-        return max(0, int(cur.rowcount))
-
     def recall(
         self,
         query: str,
@@ -666,20 +650,17 @@ class ShortTermMemoryStore(SQLiteStore):
     ) -> list[dict[str, Any]]:
         """Recall active memories after deterministic scope filtering."""
         cutoff = time.time() if now is None else float(now)
-        self.expire_due(now=cutoff)
         if not person_id:
             return []
         # Older callers pass agent_scope_id; it cannot grant additional visibility.
         clauses = visible_sql()
         owner = MemoryScope.from_key(person_id)
-        params: list[Any] = list(owner)
-        params.extend([cutoff, max(20, min(int(limit) * 8, 100))])
         rows = self._get_conn().execute(
             f"""SELECT * FROM memories0
-                WHERE ({clauses}) AND status = 'active' AND expires_at > ?
+                WHERE ({clauses}) AND status = 'active' AND (valid_until IS NULL OR valid_until > ?)
                   AND (scope_type = 'person' OR scope_verified = 1)
-                ORDER BY last_seen_at DESC LIMIT ?""",
-            params,
+                ORDER BY last_seen_at DESC, id DESC""",
+            (*owner, cutoff),
         ).fetchall()
 
         conn = self._get_conn()
@@ -693,6 +674,7 @@ class ShortTermMemoryStore(SQLiteStore):
         cached = self._cached_vectors(items) if query_vector is not None else {}
         for item in items:
             match = relevance(query, item)
+            item["text_match"] = match
             vector = cached.get(item["id"])
             if vector and query_vector is not None and len(vector) == len(query_vector):
                 similarity = self._cosine_similarity(query_vector, vector)
@@ -714,7 +696,7 @@ class ShortTermMemoryStore(SQLiteStore):
         ranked = object_order(items, ids, query)
         return prioritize(ranked)[: max(1, min(int(limit), 20))]
 
-    def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None):
+    def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None, subject_ref=""):
         def score_facets(items):
             vectors = self._cached_vectors(items)
             for item in items:
@@ -722,6 +704,7 @@ class ShortTermMemoryStore(SQLiteStore):
                     item["semantic_match"] = self._cosine_similarity(vectors[item["id"]], query_vector)
 
         return complete_window(self._get_conn(), recent, permanent, query, person_id=person_id,
+                               subject_ref=subject_ref,
                                rank_extra=score_facets if query_vector is not None else None)
 
     def mark_consolidated(self, short_term_id: int, long_term_id: int) -> None:
@@ -741,21 +724,20 @@ class ShortTermMemoryStore(SQLiteStore):
         conn.commit()
 
     def list_active(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        self.expire_due()
         rows = self._get_conn().execute(
             """SELECT * FROM memories0 WHERE status = 'active'
+               AND (valid_until IS NULL OR valid_until > ?)
                ORDER BY last_seen_at DESC LIMIT ?""",
-            (max(1, min(int(limit), 500)),),
+            (time.time(), max(1, min(int(limit), 500))),
         ).fetchall()
         return [dict(row) for row in rows]
 
     def list_for_person(self, person_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
         """The personal memory panel only shows memories owned by this Person."""
-        self.expire_due()
         rows = self._get_conn().execute(
             """SELECT * FROM memories0
                WHERE scope_type = 'person' AND scope_id = ?
-                 AND status = 'active' AND expires_at > ?
+                 AND status = 'active' AND (valid_until IS NULL OR valid_until > ?)
                ORDER BY last_seen_at DESC LIMIT ?""",
             (person_id, time.time(), max(1, min(int(limit), 100)),),
         ).fetchall()

@@ -341,7 +341,8 @@ def refresh_memory_window(
                 person_id=user_id,
                 session_id=session_id or "",
                 agent_scope_id="global",
-                limit=8,
+                # Seeds locate subjects. The text budget applies after subject expansion.
+                limit=20,
                 **({"query_vector": vector} if vector is not None else {}),
             ) or []
         except Exception as e:
@@ -353,6 +354,11 @@ def refresh_memory_window(
                     short_term_memories, recalled_memories, user_input or attention_query,
                     person_id=user_id, query_vector=semantic.get("query_vector"),
                 )
+                if any("window_rank" in m for m in short_term_memories + recalled_memories):
+                    # Important seeds were already considered by the object view.
+                    # Do not reintroduce excluded branches via the legacy list.
+                    included = {m["id"] for m in recalled_memories}
+                    important_memories = [m for m in important_memories if m["id"] in included]
             except Exception:
                 logger.warning("[MemoryWindow] 认知关联回查失败", exc_info=True)
 

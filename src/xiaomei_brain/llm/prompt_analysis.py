@@ -37,6 +37,7 @@ _SECTION_METADATA: dict[str, SectionMetadata] = {
     "视觉观察": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_observed", "conditional", "本轮存在可用的视觉观察。"),
     "短期记忆": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_short_term_memories", "conditional", "记忆窗口为本轮提供了短期记忆。"),
     "长期记忆": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_longterm_memories", "conditional", "本轮召回了相关长期记忆。"),
+    "对象记忆": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_memory_view", "conditional", "按对象合并短期、长期记忆，优先列出当前认知与未决事项。"),
     "记忆关联链": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_relation_chains", "conditional", "本轮召回结果中存在可用的记忆关联链。"),
     "历史摘要": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_dag_summaries", "conditional", "当前会话存在 DAG 历史摘要。"),
     "基石记忆": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_cornerstone", "conditional", "Agent 存在需要保持稳定的基石记忆。"),

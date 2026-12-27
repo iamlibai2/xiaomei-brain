@@ -782,7 +782,9 @@ def _meaning_label(item):
              "inferred": "推测，未经证实"}.get(item.get("basis"), "")
     if item.get("disputed"):
         basis += "，说法冲突，不可单方定论"
-    subject = f"对象 {identity}" if identity else item.get("subject")
+    subject = item.get("subject")
+    if identity:
+        subject = f"对象 {identity}" if subject else identity
     return " · ".join(part for part in (subject, item.get("aspect"), basis) if part)
 
 
@@ -791,102 +793,128 @@ def _window_notes(items):
     if "ambiguous" in notices:
         return ["称呼对应多个对象，不能合并；先核实指的是哪一个。"]
     if "partial" in notices:
-        return ["仅展示部分关联对象或事项，不代表完整清单；缺少依据时不要断言总数或合计。"]
+        return ["仅展示部分关联对象或事项，不代表完整清单；可用 memory_search 按 subject_ref（s:编号）补查。"]
     return []
 
 
-def _version_lines(item, ref, budget):
-    """Share each line's text allowance between today's claim and its predecessor."""
-    previous = item.get("previous", ())
-    content = str(item.get("content", ""))
-    if not previous:
-        return content[:budget], []
+# Budget the combined projection, including labels and evidence references.
+_MEMORY_VIEW_TOKENS = 1800
+
+
+def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY_VIEW_TOKENS):
+    """Compose one ephemeral, evidence-addressable view. Never rewrite stored facts."""
+    from xiaomei_brain.base.message_utils import estimate_tokens
+    from xiaomei_brain.memory.recall import ordered_memories
+    from xiaomei_brain.memory.subjects import primary_ref
+
+    mem = si.memory
+    recent = (getattr(mem, "short_term_memories", None) or []) if short else []
+    permanent = []
+    if long:
+        for field in ("recalled_memories", "important_memories"):
+            permanent.extend(m for m in (getattr(mem, field, None) or [])
+                             if m.get("type") != "pattern" and "pattern" not in (m.get("tags") or []))
+    items = ordered_memories(recent, permanent)
+    if not items:
+        return []
+    title = "对象记忆" if short and long else ("短期记忆" if short else "长期记忆")
+    prefix = [f"\n<{title}>", "以下为摘要，经历不等于现状，未决事项不可定论。用 memory_evidence 按 m0/m1 编号核实原话。"]
+    suffix = f"</{title}>"
+    notices = _window_notes(items)
+    partial = "仅展示部分关联对象或事项，不能假定清单完整。可用 memory_search 按 subject_ref（s:编号）补查。"
+    remaining = budget - estimate_tokens("\n".join([*prefix, *notices, partial, suffix])) - 2
+    if remaining < 0:
+        return []
+    # Order by importance to the question when allocating space; regroup for reading.
+    blocks = {}
+    selected = {}
+    omitted = False
     history = []
-    remaining = budget - min(len(content), budget * 2 // 3)
-    for old in previous:
-        old_ref = _memory_ref(old["id"], short=old["layer"] == "m0")
-        status = "已纠正" if old["state"] == "corrected" else "已被取代"
-        when = _format_memory_time(old)
-        excerpt = old["content"][:remaining // len(previous)]
-        history.append(f"- {old_ref}[{status} → {ref.strip()}；{when}] {excerpt}")
-    return content[:budget - remaining], history
+
+    def add(block, heading, line, row):
+        nonlocal remaining, omitted
+        cost = estimate_tokens(line) + 2
+        if block not in blocks and heading:
+            cost += estimate_tokens(heading) + 2
+        if cost > remaining:
+            omitted = True
+            return False
+        remaining -= cost
+        blocks.setdefault(block, (heading, []))[1].append((line, row))
+        if row.get("memory_uid"):
+            selected[row["memory_uid"]] = row["content"]
+        return True
+
+    def ref_for(m):
+        return _memory_ref(m.get("id"), short=m["memory_layer"] == "short_term")
+
+    def detail(m):
+        # The heading already supplies the primary name, ID and aliases.
+        related = [obj for obj in m.get("subjects", ()) if obj.get("role") == "related"]
+        if primary_ref(m):
+            m = dict(m, subjects=related, subject=None)
+        return _meaning_label(m)
+
+    for item in items:
+        if item.get("nature") != "belief":
+            continue
+        ref = ref_for(item)
+        primary = primary_ref(item)
+        obj = next((s for s in item.get("subjects", ()) if s["id"] == primary), None)
+        if obj:
+            aliases = "、".join(obj.get("aliases", ())[:3])
+            name = f'{primary} {obj["name"]}' + (f"（又称{aliases}）" if aliases else "")
+        else:
+            name = item.get("subject") or "未绑定对象"
+        key = (item.get("scope_type"), item.get("scope_id"), primary or name)
+        heading = f"【对象 {name}】"
+        state = _memory_groups([item])[0][0]
+        when = _format_memory_time(item)
+        line = f"- {ref}[{state} · {detail(item)}；{when}] {item['content']}"
+        if not add(key, heading, line, item):
+            continue
+        for old in item.get("previous", ()):
+            if not (short if old["layer"] == "m0" else long):
+                continue
+            row = dict(old, memory_layer="short_term" if old["layer"] == "m0" else "long_term")
+            status = "已纠正" if old["state"] == "corrected" else "已被取代"
+            history.append((f"- {ref_for(row)}[{status} → {ref.strip()}；{_format_memory_time(row)}] {row['content']}", row))
+
+    for line, row in history:
+        add("history", "【历史认知（已失效）】", line, row)
+    for item in items:
+        if item.get("nature") == "belief":
+            continue
+        is_event = item.get("nature") == "event"
+        # Keep episodes that add context about an earlier version. Do not repeat
+        # a transcript-like summary of several claims or an identical statement.
+        targets = set(item.get("conclusions", ()))
+        if is_event and targets and targets <= selected.keys():
+            if len(targets) > 1 or any(item["content"] == selected[uid] for uid in targets):
+                continue
+        heading = "【相关经历】" if is_event else ""
+        line = f"- {ref_for(item)}[{detail(item)}；{_format_memory_time(item)}] {item['content']}"
+        add("events" if is_event else "other", heading, line, item)
+
+    lines = prefix + notices
+    if omitted and not notices:
+        lines.append(partial)
+    for heading, entries in blocks.values():
+        if heading:
+            lines.append(heading)
+        for line, row in entries:
+            lines.append(line)
+            if shown is not None:
+                shown.append(row)
+    return lines + [suffix]
 
 
 def _render_short_term_memories(si) -> list[str]:
-    """渲染仍在短期保持、尚未巩固为长期认知的近期经历。"""
-    items = getattr(si.memory, "short_term_memories", None) or []
-    if not items:
-        return []
-    lines = [
-        "\n<短期记忆>",
-        "这些是近期记忆摘要，不等于原话。经历不代表现状；报告值不等于核实值，未决事项不可擅自定论。可用行首编号调用 memory_evidence 核实。",
-    ]
-    lines.extend(_window_notes(items))
-    history = []
-    for heading, group in _memory_groups(items[:8]):
-        if heading:
-            lines.append(f"【{heading}】")
-        for item in group:
-            confidence = float(item.get("confidence", 0.0) or 0.0)
-            label = _meaning_label(item)
-            time_label = _format_memory_time(item)
-            ref = _memory_ref(item.get("id"), short=True)
-            content, earlier = _version_lines(item, ref, 240)
-            history.extend(earlier)
-            lines.append(f"- {ref}[{label} 置信度{confidence:.0%}；{time_label}] {content}")
-    if history:
-        lines.extend(["【历史认知（已失效）】", *history])
-    lines.append("</短期记忆>")
-    return lines
+    return _render_memory_view(si, long=False)
 
 
 def _render_longterm_memories(si) -> list[str]:
-    """渲染长期记忆 — important_memories + recalled_memories 去重合并。
-
-    从 si.memory 取原始数据，在 render 层统一格式化。
-    """
-    mem = si.memory
-    items: list[dict] = []
-    seen_ids: set[str] = set()
-    for m in (getattr(mem, 'recalled_memories', None) or []) + (getattr(mem, 'important_memories', None) or []):
-        mid = m.get("id", "")
-        if mid and mid in seen_ids:
-            continue
-        tags = m.get("tags") or []
-        mem_type = m.get("type", "")
-        if mem_type == "pattern" or "pattern" in tags:
-            continue
-        if mid:
-            seen_ids.add(mid)
-        items.append(m)
-
-    if not items:
-        return []
-
-    MAX_MEM_CONTENT = 300
-    lines = [
-        "\n<长期记忆>",
-        "以下是长期记忆摘要，不等于对方的原话或确认。需要核实时可用行首编号调用 memory_evidence。"
-        "“发生于”来自原始消息证据，可用于时间推理；“形成于”只表示何时记住，不能当作事情发生时间。",
-    ]
-    lines.extend(_window_notes(items))
-    history = []
-    for heading, group in _memory_groups(items):
-        if heading:
-            lines.append(f"【{heading}】")
-        for m in group:
-            eff = m.get("effective_strength", 0)
-            level = _strength_level(eff)
-            label = _meaning_label(m) or ",".join(m.get("tags") or [])
-            time_part = _format_memory_time(m)
-            ref = _memory_ref(m.get("id"))
-            content, earlier = _version_lines(m, ref, MAX_MEM_CONTENT)
-            history.extend(earlier)
-            lines.append(f"- {ref}[{level} {eff:.2f}；{time_part}] {content}  [{label}]")
-    if history:
-        lines.extend(["【历史认知（已失效）】", *history])
-    lines.append("</长期记忆>")
-    return lines
+    return _render_memory_view(si, short=False)
 
 
 def _render_relation_chains(si) -> list[str]:

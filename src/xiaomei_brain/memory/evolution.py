@@ -122,7 +122,7 @@ def _live_memories(conn: sqlite3.Connection) -> str:
               FROM memories0
               WHERE scope_type=:scope AND scope_id=:owner AND memory_uid IS NOT NULL
                 AND (scope_type='person' OR scope_verified=1)
-                AND status='active' AND expires_at>:now"""
+                AND status='active' AND (valid_until IS NULL OR valid_until>:now)"""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
         rows += """ UNION ALL SELECT id, 'm1:' || id, memory_uid, nature
                     FROM memories WHERE scope_type=:scope AND scope_id=:owner
@@ -166,7 +166,7 @@ def _belief(conn: sqlite3.Connection, owner: MemoryScope, ref: str, now: float) 
     if layer == "m1" and not conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
         return None
-    live = ("AND expires_at>:now AND (scope_type='person' OR scope_verified=1)"
+    live = ("AND (scope_type='person' OR scope_verified=1)"
             if layer == "m0" else "")
     return conn.execute(f"""
         SELECT id, memory_uid, basis, aspect, state, content, event_time_end, event_time, created_at,

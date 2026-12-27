@@ -183,7 +183,7 @@ def test_recall_shares_only_world_across_persons(tmp_path):
     }
 
 
-def test_expired_memory_is_not_recalled(tmp_path):
+def test_age_does_not_expire_memory_but_explicit_validity_still_applies(tmp_path):
     store = ShortTermMemoryStore(str(tmp_path / "brain.db"))
     memory_id = store.remember(
         ShortTermMemoryCandidate(
@@ -191,16 +191,37 @@ def test_expired_memory_is_not_recalled(tmp_path):
             scope_type="person",
             scope_id="person-a",
             person_id="person-a",
-            retention_seconds=60,
         )
     )
     conn = store._get_conn()
     conn.execute("UPDATE memories0 SET expires_at = ? WHERE id = ?", (time.time() - 1, memory_id))
     conn.commit()
 
+    assert store.recall("temporary", person_id="person-a", now=time.time() + 365 * 86400)[0]["id"] == memory_id
+    assert store.get_active(memory_id)["status"] == "active"
+    conn.execute("UPDATE memories0 SET valid_until=1 WHERE id=?", (memory_id,))
+    conn.commit()
     assert store.recall("temporary", person_id="person-a") == []
-    status = conn.execute("SELECT status FROM memories0 WHERE id = ?", (memory_id,)).fetchone()[0]
-    assert status == "expired"
+    assert store.get_active(memory_id) is None
+
+
+def test_cached_semantic_recall_and_search_reach_beyond_recent_64(tmp_path):
+    from types import SimpleNamespace
+    from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
+
+    store = ShortTermMemoryStore(str(tmp_path / "brain.db"))
+    for i in range(72):
+        store.remember(ShortTermMemoryCandidate(
+            content="灯塔的维护协议" if not i else f"小区的临时通知第{i}件",
+            scope_type="person", scope_id="alice",
+        ), embedder=lambda texts, **kw: [[0, 1] if i else [1, 0]])
+    rows = store.recall("航标检查", person_id="alice", query_vector=[1, 0])
+    assert rows[0]["id"] == 1
+    agent = SimpleNamespace(short_term_memory=store, memory_scope_id="alice")
+    tool = create_memory_search_tools(agent)[0]
+    result = tool.execute(query="灯塔")
+    assert "灯塔的维护协议" in result and "[m0:1]" in result
+    assert "临时通知" not in result
 
 
 def test_formation_defaults_conversation_memory_to_memories0(tmp_path):

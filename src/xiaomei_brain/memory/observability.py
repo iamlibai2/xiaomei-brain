@@ -127,7 +127,7 @@ def list_person_short_term_memory_views(
             # mutate it. It is therefore a truthful content update time.
             "updated_at": _number(row.get("last_seen_at")),
             "last_accessed": _number(row.get("last_seen_at")),
-            "expires_at": _number(row.get("expires_at")),
+            "expires_at": _number(row.get("valid_until")),
             "reinforcement_count": int(row.get("reinforcement_count") or 1),
             "memory_layer": "short_term",
             "memory_scope": (

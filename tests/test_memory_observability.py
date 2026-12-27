@@ -124,7 +124,7 @@ def test_short_term_projection_exposes_review_source_and_update_time() -> None:
         "created_at": 10.0,
         "updated_at": 20.0,
         "last_accessed": 20.0,
-        "expires_at": 30.0,
+        "expires_at": 0.0,
         "reinforcement_count": 2,
         "memory_layer": "short_term",
         "memory_scope": "person",

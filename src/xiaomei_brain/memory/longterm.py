@@ -1641,9 +1641,10 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             WHERE {visible_sql()}
               AND status = 'active'
               AND type = 'common'
+              AND (valid_until IS NULL OR valid_until > ?)
             ORDER BY strength * importance DESC
             LIMIT ?
-        """, (*MemoryScope.from_key(user_id), top_k * 2)).fetchall()
+        """, (*MemoryScope.from_key(user_id), now, top_k * 2)).fetchall()
 
         memories = []
         for row in rows:
@@ -1985,8 +1986,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
     def _relation_owner(self, memory_id: int, user_id: str | None) -> MemoryScope | None:
         """Unscoped maintenance reads stay within the seed's own scope."""
         seed = self._get_conn().execute(
-            "SELECT scope_type, scope_id FROM memories WHERE id = ? AND status = ?",
-            (memory_id, STATUS_ACTIVE),
+            "SELECT scope_type, scope_id FROM memories WHERE id = ? AND status = ? "
+            "AND (valid_until IS NULL OR valid_until > ?)",
+            (memory_id, STATUS_ACTIVE, time.time()),
         ).fetchone()
         if not seed:
             return None
@@ -2381,8 +2383,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                     mem_rows = conn.execute(
                         f"""SELECT id, content, created_at, event_time, event_time_end, type FROM memories
                             WHERE id IN ({mem_placeholders})
-                              AND status = '{STATUS_ACTIVE}' AND {visible_sql()}""",
-                        [*next_ids, *owner],
+                              AND status = '{STATUS_ACTIVE}' AND {visible_sql()}
+                              AND (valid_until IS NULL OR valid_until > ?)""",
+                        [*next_ids, *owner, time.time()],
                     ).fetchall()
                     mem_map = {r["id"]: dict(r) for r in mem_rows}
 

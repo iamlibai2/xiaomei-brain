@@ -519,7 +519,8 @@ def test_build_context_captures_exact_recalled_memory_projection(
     mock_refresh,
     mock_inject,
 ):
-    mock_inject.return_value = "system"
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+    mock_inject.side_effect = lambda si, **kw: "\n".join(_render_memory_view(si, shown=kw["memory_rows"]))
     agent = _make_mock_agent()
     mock_si = MagicMock()
     mock_si.memory.dag_summaries = []

@@ -13,11 +13,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 STRENGTH_DECAY_BASE = 0.9995
-STRENGTH_L4 = 0.2
 MEMORY_REINFORCE_BOOST = 0.1
-MEMORY_EXTINCT_DAYS = 30
 STATUS_ACTIVE = "active"
-STATUS_EXTINCT = "extinct"
 
 
 @dataclass
@@ -93,7 +90,7 @@ class ReinforceJob:
             (STATUS_ACTIVE, cutoff, self.batch_size),
         ).fetchall()
 
-        reinforced = faded = extinct = errors = 0
+        reinforced = faded = errors = 0
         for row in rows:
             memory_id = row["id"]
             try:
@@ -114,16 +111,7 @@ class ReinforceJob:
                     "UPDATE memories SET strength = ?, last_strengthen = ? WHERE id = ?",
                     (new_strength, now, memory_id),
                 )
-                if (
-                    new_strength < STRENGTH_L4
-                    and now - last_accessed > MEMORY_EXTINCT_DAYS * 86400
-                ):
-                    conn.execute(
-                        "UPDATE memories SET status = ? WHERE id = ?",
-                        (STATUS_EXTINCT, memory_id),
-                    )
-                    self.ltm._delete_from_lance(memory_id)
-                    extinct += 1
+                # Strength affects ranking, never visibility or index membership.
             except Exception as exc:
                 logger.warning("[ReinforceJob] failed for #%s: %s", memory_id, exc)
                 errors += 1
@@ -132,9 +120,8 @@ class ReinforceJob:
             job="reinforce",
             reinforced=reinforced,
             faded=faded,
-            extinct=extinct,
             errors=errors,
-            details=f"faded={faded} reinforced={reinforced} extinct={extinct}",
+            details=f"faded={faded} reinforced={reinforced}",
         )
 
 

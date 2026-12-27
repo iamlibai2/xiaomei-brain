@@ -19,7 +19,7 @@ from typing import Any, TYPE_CHECKING
 from ..self_modules import SelfPerception
 from .render_consciousness_v3 import (
     _render_header, _render_being, _render_body, _render_observed,
-    _render_short_term_memories, _render_longterm_memories, _render_relation_chains,
+    _render_memory_view, _render_relation_chains,
     _render_dag_summaries,
     _render_cornerstone, _render_essence, _render_narratives, _render_internal_narratives,
     _render_experience, _render_experience_timeline, _render_learn_queue, _render_desk,
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 
 def inject_consciousness(si, mode: str = "daily", user_input: str = "",
-                        profile: Any = None) -> str:
+                        profile: Any = None, *, memory_rows: list[dict] | None = None) -> str:
     """v3: 渲染 being（身份）+ essence（底色）+ body（身体/情绪）+ narratives（叙事记忆）。
 
     mode 控制渲染范围：flow / daily / task / reflect / legacy。
@@ -55,25 +55,30 @@ def inject_consciousness(si, mode: str = "daily", user_input: str = "",
         "internal": _assemble_internal,
     }
     assemble = _assemble_map.get(mode, _assemble_daily)
-    return assemble(si)
+    return assemble(si, memory_rows=memory_rows)
 
 
 # ── Mode 组装方法 ──────────────────────────────────────
 
-def _join_sections(si, *sections) -> str:
+def _join_sections(si, *sections, memory_rows=None) -> str:
     """Render enabled prompt sections without stopping their producers."""
     context_config = getattr(si, "_context_config", None)
     policy = getattr(context_config, "prompt_sections", {})
     policy = policy if isinstance(policy, dict) else {}
     rendered: list[str] = []
     for name, render in sections:
+        if render is _render_memory_view:
+            rendered.extend(render(si, short=policy.get("short_term_memories", True) is not False,
+                                   long=policy.get("long_term_memories", True) is not False,
+                                   shown=memory_rows))
+            continue
         if policy.get(name, True) is False:
             continue
         rendered.extend(render(si))
     return "\n".join(rendered)
 
 
-def _assemble_flow(si) -> str:
+def _assemble_flow(si, *, memory_rows=None) -> str:
     """flow: 最小化 — 身份、身体、底色、历史摘要"""
     return _join_sections(
         si,
@@ -87,7 +92,7 @@ def _assemble_flow(si) -> str:
     )
 
 
-def _assemble_daily(si) -> str:
+def _assemble_daily(si, *, memory_rows=None) -> str:
     """daily: 完整日常 — 身份、身体、记忆、叙事、桌面"""
     return _join_sections(
         si,
@@ -98,8 +103,7 @@ def _assemble_daily(si) -> str:
         ("body", _render_body),
         ("observed", _render_observed),
         ("procedures", _render_procedures),
-        ("short_term_memories", _render_short_term_memories),
-        ("long_term_memories", _render_longterm_memories),
+        ("memory_view", _render_memory_view),
         ("relation_chains", _render_relation_chains),
         ("dag_summaries", _render_dag_summaries),
         ("narratives", _render_narratives),
@@ -108,10 +112,11 @@ def _assemble_daily(si) -> str:
         ("experience_timeline", _render_experience_timeline),
         ("learn_queue", _render_learn_queue),
         ("desk", _render_desk),
+        memory_rows=memory_rows,
     )
 
 
-def _assemble_task(si) -> str:
+def _assemble_task(si, *, memory_rows=None) -> str:
     """task: 任务导向 — 身份、身体、记忆、经验、学习队列、桌面（不含叙事和关系链）"""
     return _join_sections(
         si,
@@ -122,15 +127,15 @@ def _assemble_task(si) -> str:
         ("body", _render_body),
         ("observed", _render_observed),
         ("experience", _render_experience),
-        ("short_term_memories", _render_short_term_memories),
-        ("long_term_memories", _render_longterm_memories),
+        ("memory_view", _render_memory_view),
         ("dag_summaries", _render_dag_summaries),
         ("learn_queue", _render_learn_queue),
         ("desk", _render_desk),
+        memory_rows=memory_rows,
     )
 
 
-def _assemble_reflect(si) -> str:
+def _assemble_reflect(si, *, memory_rows=None) -> str:
     """reflect: 反思 — 同 daily，完整上下文"""
     return _join_sections(
         si,
@@ -140,8 +145,7 @@ def _assemble_reflect(si) -> str:
         ("essence", _render_essence),
         ("body", _render_body),
         ("observed", _render_observed),
-        ("short_term_memories", _render_short_term_memories),
-        ("long_term_memories", _render_longterm_memories),
+        ("memory_view", _render_memory_view),
         ("relation_chains", _render_relation_chains),
         ("dag_summaries", _render_dag_summaries),
         ("narratives", _render_narratives),
@@ -149,10 +153,11 @@ def _assemble_reflect(si) -> str:
         ("experience_timeline", _render_experience_timeline),
         ("learn_queue", _render_learn_queue),
         ("desk", _render_desk),
+        memory_rows=memory_rows,
     )
 
 
-def _assemble_dream(si) -> str:
+def _assemble_dream(si, *, memory_rows=None) -> str:
     """dream: 梦境 — header + being + cornerstone + essence"""
     return _join_sections(
         si,
@@ -163,7 +168,7 @@ def _assemble_dream(si) -> str:
     )
 
 
-def _assemble_learn(si) -> str:
+def _assemble_learn(si, *, memory_rows=None) -> str:
     """learn: 学习 — header + being + cornerstone + essence"""
     return _join_sections(
         si,
@@ -174,7 +179,7 @@ def _assemble_learn(si) -> str:
     )
 
 
-def _assemble_proactive(si) -> str:
+def _assemble_proactive(si, *, memory_rows=None) -> str:
     """proactive: 主动消息 — daily 完整上下文 + 最近对话。
 
     供 GREET/CARE/EXPRESS/TALK 等主动消息生成使用。
@@ -190,8 +195,7 @@ def _assemble_proactive(si) -> str:
         ("body", _render_body),
         ("observed", _render_observed),
         ("procedures", _render_procedures),
-        ("short_term_memories", _render_short_term_memories),
-        ("long_term_memories", _render_longterm_memories),
+        ("memory_view", _render_memory_view),
         ("relation_chains", _render_relation_chains),
         ("dag_summaries", _render_dag_summaries),
         ("narratives", _render_narratives),
@@ -201,10 +205,11 @@ def _assemble_proactive(si) -> str:
         ("experience_timeline", _render_experience_timeline),
         ("learn_queue", _render_learn_queue),
         ("desk", _render_desk),
+        memory_rows=memory_rows,
     )
 
 
-def _assemble_internal(si) -> str:
+def _assemble_internal(si, *, memory_rows=None) -> str:
     """internal: 内部决策上下文。
 
     调用者显式传入 Person + Session 时，recent_dialog 只属于该会话；
@@ -219,8 +224,7 @@ def _assemble_internal(si) -> str:
         ("body", _render_body),
         ("observed", _render_observed),
         ("procedures", _render_procedures),
-        ("short_term_memories", _render_short_term_memories),
-        ("long_term_memories", _render_longterm_memories),
+        ("memory_view", _render_memory_view),
         ("relation_chains", _render_relation_chains),
         ("dag_summaries", _render_dag_summaries),
         ("narratives", _render_narratives),
@@ -230,4 +234,5 @@ def _assemble_internal(si) -> str:
         ("experience_timeline", _render_experience_timeline),
         ("learn_queue", _render_learn_queue),
         ("desk", _render_desk),
+        memory_rows=memory_rows,
     )
