@@ -63,6 +63,12 @@ class MemoryFormationService:
                 )
             except Exception:
                 logger.warning("[MemoryFormation] Turn evidence lookup failed", exc_info=True)
+        person_text: dict[tuple[str, str], str] = {}
+        if source == "immediate" and any(isinstance(a, dict) and "quote" in a for a in actions):
+            for ref in sources.get("person", ()):
+                message = self.conversation_db.get_user_message(int(ref[1]), session_id)
+                if message:
+                    person_text[ref] = message["content"]
         for raw in actions:
             if not isinstance(raw, dict):
                 continue
@@ -71,6 +77,16 @@ class MemoryFormationService:
                 evidence_by_turn=evidence_by_turn,
                 sources=sources,
             )
+            if source == "immediate" and "quote" in raw:
+                # A quote can narrow the authorized Turn, never search older messages.
+                quote = raw["quote"]
+                if not isinstance(quote, str) or not quote.strip():
+                    continue
+                matches = {ref for ref in evidence if quote.strip() in person_text.get(ref, "")}
+                if not matches:
+                    logger.warning("[MemoryFormation] skipped quote absent from current person input")
+                    continue
+                evidence = tuple(r for r in evidence if r not in sources.get("person", ()) or r in matches)
             if evidence_by_turn is not None and not evidence:
                 logger.warning(
                     "[MemoryFormation] rejected review action without valid evidence turns",

@@ -215,3 +215,105 @@ def test_unknown_basis_ambiguous_ids_and_wrong_sources_do_not_invent_links(case)
     ], user_id="alice", session_id="a", turn_id="t", source="immediate")
     assert len(result) == 3
     assert not supporting_events(db._get_conn(), ALICE, "m0:3")
+
+
+def test_review_gets_the_current_episode_even_on_a_vector_miss(case):
+    db, service, _ = case
+    turn(db, "1", "甲项目差额抹零，主体货款已结清，附件另外结。")
+    service.form_actions([EVENT], source="immediate", user_id="alice", session_id="a", turn_id="1")
+    service.short_term.find_similar = Mock(return_value=[])
+    decision = dict(BELIEF, aspect="附件结算方式", content="客户甲项目A附件单独结算。")
+    actions = [dict(item, evidence_turn_ids=["1"], supported_by=["m0:1"]) for item in (BELIEF, decision)]
+    llm = Mock()
+    llm.chat.return_value = SimpleNamespace(content=json.dumps({"actions": actions}))
+    reviewer = TurnBatchMemoryReviewer(llm_client=llm, conversation_db=db,
+                                       formation_service=service, longterm_memory=service.long_term)
+    result = reviewer.review_next(person_id="alice", session_id="a", batch_turns=1)
+    prompt = llm.chat.call_args.kwargs["messages"][0]["content"]
+    assert "m0:1 nature=event" in prompt.split("【本批已记录的经历】")[1].split("【相关历史经历】")[0]
+    assert result.added == 2
+    assert [service.short_term.get_active(i)["aspect"] for i in result.memory_ids] == [
+        "主体货款", "附件结算方式",
+    ]
+    for mid in result.memory_ids:
+        assert supporting_events(db._get_conn(), ALICE, f"m0:{mid}") == ["m0:1"]
+        assert service.short_term.has_evidence(mid, (("message", "1"),))
+    assert service.short_term.get_active(1)["reinforcement_count"] == 1
+    llm.chat.assert_called_once()
+
+
+def test_immediate_person_quote_cannot_reuse_an_earlier_statement_or_own_recap(case):
+    db, service, extractor = case
+    turn(db, "1", "项目附件另计，单价每米32元。")
+    db.log("a", "user", "请汇总前面的约定。", "alice", metadata={"turn_id": "2"})
+    db.log("a", "user", "刚确认，主体货款结清。", "alice",
+           metadata={"turn_id": "3", "steered_into_turn_id": "2"})
+    db.log("a", "assistant", "单价每米32元。主体结清。", "alice", metadata={"turn_id": "2"})
+    block = json.dumps({"actions": [
+        dict(EVENT, content="本轮告知附件单价每米32元。", quote="单价每米32元"),
+        dict(BELIEF, quote="主体货款结清", supported_by=["e1"]),
+        dict(BELIEF, quote="  ", retention="long_term"),
+    ]})
+    extractor.execute_block(block, user_id="alice", session_id="a", turn_id="2")
+    assert len(service.short_term.list_active()) == 1
+    assert service.short_term.get_active(1)["nature"] == "belief"
+    assert not supporting_events(db._get_conn(), ALICE, "m0:1")
+    assert db._get_conn().execute("SELECT count(*) FROM memories").fetchone()[0] == 0
+    item = read_evidence(db._get_conn(), "alice", "a", ["m0:1"])["memories"][0]
+    assert [s["text"] for s in item["sources"]] == ["刚确认，主体货款结清。"]
+
+
+def test_review_turn_handles_resolve_only_inside_the_current_batch(case):
+    db, service, _ = case
+    turn(db, "a-long-unique-turn-id", "主体款当时还没收到。")
+    turn(db, "receipt-verified", "主体款今天到账，核过结清了。")
+    turn(db, "T1", "请总结一下。")
+    llm = Mock()
+    llm.chat.return_value = SimpleNamespace(content=json.dumps({"actions": [
+        dict(BELIEF, evidence_turn_ids=["T2"]),
+        dict(EVENT, evidence_turn_ids=["T4"]),
+        dict(EVENT, evidence_turn_ids=["_T1"], content="对方提到原先还未收款。"),
+    ]}))
+    reviewer = TurnBatchMemoryReviewer(llm_client=llm, conversation_db=db,
+                                       formation_service=service, longterm_memory=service.long_term)
+    result = reviewer.review_next(person_id="alice", session_id="a")
+    prompt = llm.chat.call_args.kwargs["messages"][0]["content"]
+    assert '<turn id="T2">' in prompt and "receipt-verified" not in prompt
+    assert '<turn id="_T1">' in prompt and "a-long-unique-turn-id" not in prompt
+    assert (result.added, result.rejected) == (2, 1)
+    assert service.short_term.has_evidence(1, (("message", "3"),))
+    assert service.short_term.has_evidence(2, (("message", "1"),))
+
+
+def test_review_groups_by_meaning_not_storage_and_scopes_batch_lookup(case):
+    db, service, _ = case
+    turn(db, "old", "此前我和工厂对过账。", "b", "bob")
+    turn(db, "new", "已经核对过，结清。")
+    args = dict(source="immediate", session_id="a", turn_id="new", user_id="alice")
+    db.log("a", "tool", "实际核算结果", "alice", metadata={"turn_id": "new"})
+    service.form_actions([dict(EVENT, importance=0.9), dict(BELIEF, evidence=["tool_result"],
+                          basis="calculated", retention="long_term")], **args)
+    assert service.consolidate_for_dream()["created"] == 1
+    service.form_actions([dict(EVENT, content="不可见的私人记录")], source="immediate",
+                         session_id="b", turn_id="old", user_id="bob")
+    # Even an incorrect old evidence pointer cannot authorize access.
+    conn = db._get_conn()
+    conn.execute("UPDATE memory_evidence_links SET evidence_id='3' "
+                 "WHERE memory_id=2 AND memory_layer='short_term'")
+    conn.commit()
+    service.short_term.find_similar = Mock(return_value=[])
+    service.long_term.recall.return_value = [
+        dict(conn.execute("SELECT * FROM memories WHERE id=2").fetchone()),
+        {"id": 6, "nature": "event", "content": "早先核对的另一笔业务。"},
+    ]
+    llm = Mock()
+    llm.chat.return_value = SimpleNamespace(content='{"actions":[]}')
+    reviewer = TurnBatchMemoryReviewer(llm_client=llm, conversation_db=db,
+                                       formation_service=service, longterm_memory=service.long_term)
+    reviewer.review_next(person_id="alice", session_id="a", batch_turns=1)
+    prompt = llm.chat.call_args.kwargs["messages"][0]["content"]
+    current, history = prompt.split("【本批已记录的经历】")[1].split("【相关历史经历】")
+    assert "m1:2 nature=event" in current and prompt.count("m1:2 nature=event") == 1
+    assert "m1:6 nature=event" in history.split("【已有认知")[0]
+    assert "m1:1 nature=belief" in history.split("【已有认知")[1]
+    assert "不可见的私人记录" not in prompt

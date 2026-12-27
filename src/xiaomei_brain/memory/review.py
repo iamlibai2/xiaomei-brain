@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Any
@@ -123,11 +124,16 @@ class TurnBatchMemoryReviewer:
             query_vector=query_vector,
         )
         long_candidates = self._long_term_candidates(query, person_id=owner)
+        direct = self._batch_memories(batch, session_id, MemoryScope.from_key(owner))
+        candidates = dict(direct)
+        for short, items in ((True, short_candidates), (False, long_candidates)):
+            for item in items:
+                if ref := memory_ref(item.get("id"), short=short):
+                    candidates.setdefault(ref, item)
         prompt = TURN_BATCH_MEMORY_REVIEW_PROMPT.format(
             user_name=user_name or "对方",
-            short_term_memories=self._format_short_candidates(short_candidates),
-            long_term_memories=self._format_long_candidates(long_candidates),
             messages=messages_text,
+            **self._format_candidates(candidates, set(direct)),
         )
         response = self.llm.chat(
             messages=[{"role": "user", "content": prompt}],
@@ -139,7 +145,7 @@ class TurnBatchMemoryReviewer:
         if not isinstance(actions, list):
             raise MemoryReviewProtocolError("memory review response has no actions list")
 
-        allowed_target_ids = {int(item["id"]) for item in short_candidates}
+        allowed_target_ids = {int(ref[3:]) for ref in candidates if ref.startswith("m0:")}
         counts = {
             "added": 0,
             "updated": 0,
@@ -177,9 +183,7 @@ class TurnBatchMemoryReviewer:
             pending, source="turn_batch_review", user_id=owner, session_id=session_id,
             evidence_by_turn=evidence_by_turn, allowed_target_ids=allowed_target_ids,
             allowed_support_refs={
-                memory_ref(item["id"], short=short)
-                for short, candidates in ((True, short_candidates), (False, long_candidates))
-                for item in candidates if item.get("nature") == "event"
+                ref for ref, item in candidates.items() if item.get("nature") == "event"
             },
             embedder=embedder,
         )
@@ -228,8 +232,13 @@ class TurnBatchMemoryReviewer:
                 grouped[turn_id].append(message)
         lines: list[str] = []
         evidence: dict[str, tuple[tuple[str, str], ...]] = {}
-        for turn_id in batch["turn_ids"]:
-            lines.append(f'<turn id="{turn_id}">')
+        for number, turn_id in enumerate(batch["turn_ids"], 1):
+            # Short, batch-local handles keep the model from copying long opaque IDs.
+            # Accept original references for recorded responses without shadowing one.
+            label = f"T{number}"
+            while label in grouped:
+                label = f"_{label}"
+            lines.append(f'<turn id="{label}">')
             refs: list[tuple[str, str]] = []
             for message in grouped.get(turn_id, []):
                 speaker = "person" if message["role"] == "user" else "agent"
@@ -240,7 +249,7 @@ class TurnBatchMemoryReviewer:
                 lines.append(f"[{timestamp} {speaker}] {content[:2000]}")
                 refs.append((speaker, str(message["id"])))
             lines.append("</turn>")
-            evidence[turn_id] = tuple(refs)
+            evidence[label] = evidence[turn_id] = tuple(refs)
         return "\n".join(lines), evidence
 
     def _short_term_candidates(
@@ -291,26 +300,74 @@ class TurnBatchMemoryReviewer:
         return (f'nature=belief subject={item["subject"]} aspect={item["aspect"]} '
                 f'basis={item["basis"]}')
 
-    @staticmethod
-    def _format_short_candidates(items: list[dict[str, Any]]) -> str:
-        if not items:
-            return "（无相关短期记忆）"
-        return "\n".join(
-            f'- [{memory_ref(item["id"], short=True)} {TurnBatchMemoryReviewer._format_meaning(item)} '
-            f'time={TurnBatchMemoryReviewer._format_time_range(item)}] '
-            f'{item.get("content", "")}'
-            for item in items
-        )
+    def _batch_memories(
+        self, batch: dict[str, Any], session_id: str, owner: MemoryScope,
+    ) -> dict[str, dict[str, Any]]:
+        """Find what these exact messages/outputs already produced, even outside top K."""
+        conn = self.short_term._get_conn()
+        refs = {("message", str(row["id"])) for row in batch["messages"]}
+        for turn_id in batch["turn_ids"]:
+            sources = self.db.get_turn_evidence(
+                session_id, turn_id, owner.key, include_outputs=True,
+            )
+            for key in ("tool_result", "artifact"):
+                refs.update(sources.get(key, ()))
 
-    @staticmethod
-    def _format_long_candidates(items: list[dict[str, Any]]) -> str:
-        if not items:
-            return "（无相关长期记忆）"
-        return "\n".join(
-            f'- [{memory_ref(item.get("id"))} {TurnBatchMemoryReviewer._format_meaning(item)} '
-            f'time={TurnBatchMemoryReviewer._format_time_range(item)}] {item.get("content", "")}'
-            for item in items
-        )
+        # A promotion keeps the original evidence on the consolidated short row.
+        # Match both layer and ID; m0:7 and m1:7 are unrelated.
+        params = dict(refs=json.dumps(sorted(refs)), scope=owner.kind, owner=owner.id, now=time.time())
+        sql = """
+            WITH matched AS (
+                SELECT DISTINCT e.memory_layer, e.memory_id
+                FROM memory_evidence_links e
+                WHERE (e.evidence_type, e.evidence_id) IN (
+                    SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]')
+                    FROM json_each(:refs)
+                )
+            ), short AS (
+                SELECT s.* FROM memories0 s JOIN matched e ON e.memory_id=s.id
+                WHERE e.memory_layer='short_term' AND s.scope_type=:scope AND s.scope_id=:owner
+                  AND (s.scope_type='person' OR s.scope_verified=1)
+            )
+            SELECT 'm0:' || id AS ref, id, nature, subject, aspect, basis,
+                   content, event_time, event_time_end, created_at
+            FROM short WHERE status='active' AND expires_at>:now
+        """
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
+            sql += """
+                UNION ALL
+                SELECT 'm1:' || id, id, nature, subject, aspect, basis,
+                       content, event_time, event_time_end, created_at
+                FROM memories WHERE scope_type=:scope AND scope_id=:owner AND status='active'
+                  AND (valid_until IS NULL OR valid_until>:now)
+                  AND id IN (
+                      SELECT memory_id FROM matched WHERE memory_layer='long_term'
+                      UNION ALL
+                      SELECT p.memory_id FROM short s JOIN memory_evidence_links p
+                        ON p.memory_layer='long_term' AND p.memory_id=s.consolidated_memory_id
+                       AND p.evidence_type='short_term_memory' AND p.evidence_id=CAST(s.id AS TEXT)
+                      WHERE s.status='consolidated'
+                  )
+            """
+        return {row["ref"]: dict(row) for row in conn.execute(sql, params)}
+
+    @classmethod
+    def _format_candidates(
+        cls, items: dict[str, dict[str, Any]], batch_refs: set[str],
+    ) -> dict[str, str]:
+        groups = {name: [] for name in ("batch_events", "history_events", "beliefs", "legacy")}
+        for ref, item in items.items():
+            if item.get("nature") == "event":
+                group = "batch_events" if ref in batch_refs else "history_events"
+            elif item.get("nature") == "belief":
+                group = "beliefs"
+            else:
+                group = "legacy"
+            groups[group].append(
+                f'- [{ref} {cls._format_meaning(item)} time={cls._format_time_range(item)}] '
+                f'{item.get("content", "")}'
+            )
+        return {key: "\n".join(lines) or "（无）" for key, lines in groups.items()}
 
     @staticmethod
     def _format_timestamp(value: Any) -> str:
