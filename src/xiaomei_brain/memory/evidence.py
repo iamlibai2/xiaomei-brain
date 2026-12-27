@@ -47,28 +47,30 @@ def _owner(conn: sqlite3.Connection, person_id: str, session_id: str) -> str:
 
 # Both the summary and every intermediate row must belong to the caller.
 # Shared knowledge grants no access to the private turns it was learned from.
-# A consolidated memories0 row can only be reached through its live parent.
-_LINKS = """
+# Only an explicit evidence lookup may visit a retired belief. This never makes
+# an expired, discarded or consolidated short reference directly accessible.
+_HISTORY = "status='historical' AND nature='belief' AND state IN ('superseded','corrected')"
+_LONG = f"((status='active' AND (valid_until IS NULL OR valid_until>:now)) OR ({_HISTORY}))"
+_SHORT = f"((status='active' AND expires_at>:now) OR ({_HISTORY}))"
+_LINKS = f"""
     SELECT r.ref, e.evidence_type, e.evidence_id, e.id AS link_id,
            CASE WHEN e.evidence_type = 'artifact' AND json_valid(e.evidence_id)
                 THEN e.evidence_id END AS revision
     FROM (
         SELECT value AS ref, 'long_term' AS layer, m.id
         FROM json_each(:refs) JOIN memories m ON m.id = substr(value, 4)
-        WHERE value LIKE 'm1:%' AND m.scope_type = 'person' AND m.scope_id = :owner AND m.status = 'active'
-          AND (m.valid_until IS NULL OR m.valid_until > :now)
+        WHERE value LIKE 'm1:%' AND m.scope_type = 'person' AND m.scope_id = :owner AND {_LONG}
         UNION ALL
         SELECT value, 'short_term', s.id
         FROM json_each(:refs) JOIN memories0 s ON s.id = substr(value, 4)
         WHERE value LIKE 'm0:%' AND s.scope_type = 'person' AND s.scope_id = :owner
-          AND s.status = 'active' AND s.expires_at > :now
+          AND {_SHORT}
         UNION ALL
         SELECT value, 'short_term', s.id
-        FROM json_each(:refs) JOIN memories m ON m.id = substr(value, 4)
+        FROM json_each(:refs) JOIN (SELECT * FROM memories WHERE {_LONG}) m ON m.id = substr(value, 4)
         JOIN memory_evidence_links p ON p.memory_layer = 'long_term' AND p.memory_id = m.id
         JOIN memories0 s ON s.id = p.evidence_id AND s.consolidated_memory_id = m.id
-        WHERE value LIKE 'm1:%' AND m.scope_type = 'person' AND m.scope_id = :owner AND m.status = 'active'
-          AND (m.valid_until IS NULL OR m.valid_until > :now)
+        WHERE value LIKE 'm1:%' AND m.scope_type = 'person' AND m.scope_id = :owner
           AND p.evidence_type = 'short_term_memory' AND s.status = 'consolidated'
           AND CAST(s.id AS TEXT) = p.evidence_id
           AND s.scope_type = m.scope_type AND s.scope_id = m.scope_id
@@ -103,6 +105,17 @@ _SOURCES = f"""
         )
     )
 """
+
+
+def person_evidence_time(conn: sqlite3.Connection, owner: str, ref: str,
+                         message_ids: set[str]) -> float | None:
+    """An update must be grounded in a live, scoped statement in this batch."""
+    return conn.execute(f"""
+        SELECT MAX(m.created_at) {_SOURCES}
+        AND l.evidence_type='message' AND m.role='user'
+        AND l.evidence_id IN (SELECT value FROM json_each(:messages))
+    """, dict(owner=owner, group=owner.startswith("conversation:"), now=time.time(),
+              refs=json.dumps([ref]), messages=json.dumps(sorted(message_ids)))).fetchone()[0]
 
 
 _INTERNAL = re.compile(r"<(think|memory)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.I | re.S)
@@ -164,10 +177,42 @@ def read_evidence(conn: sqlite3.Connection, person_id: str, session_id: str, ref
         params = dict(owner=owner, group=owner.startswith("conversation:"), now=time.time(),
                       refs=json.dumps(list(results)))
         _collect(conn, params, person_id, results)
+        _collect_changes(conn, params, results)
     for item in results.values():
         if not item["sources"]:
             item["note"] = "未找到可回查的原始证据，不能据此确认原话。"
     return {"memories": list(results.values())}
+
+
+def _collect_changes(conn: sqlite3.Connection, params: dict, results: dict) -> None:
+    """One hop, by stable identity. Return references, never copy a related message."""
+    rows = conn.execute(f"""
+        WITH versions AS NOT MATERIALIZED (
+            SELECT id, 'm0:' || id AS ref, memory_uid AS uid, state
+            FROM memories0 WHERE scope_type='person' AND scope_id=:owner
+              AND nature='belief' AND {_SHORT}
+            UNION ALL
+            SELECT id, 'm1:' || id, memory_uid, state
+            FROM memories WHERE scope_type='person' AND scope_id=:owner
+              AND nature='belief' AND {_LONG}
+        )
+        SELECT v.ref, v.state, l.relation, n.ref AS other, v.uid=l.source_uid AS is_new
+        FROM json_each(:refs) q JOIN versions v ON v.id=substr(q.value,4) AND v.ref=q.value
+        LEFT JOIN memory_links l ON (l.source_uid=v.uid OR l.target_uid=v.uid)
+             AND l.relation IN ('supersedes','corrects','conflicts')
+        LEFT JOIN versions n ON n.uid=CASE WHEN v.uid=l.source_uid THEN l.target_uid ELSE l.source_uid END
+        ORDER BY l.created_at DESC
+    """, params)
+    for row in rows:
+        item = results[row["ref"]]
+        if not item["sources"]:
+            continue
+        item["state"] = row["state"]
+        if row["state"] in ("superseded", "corrected"):
+            item["note"] = "历史认知，已被替代或纠正，不能当作当前事实。"
+        if row["other"] and len(item.get("changes", [])) < MAX_REFS:
+            side = "old" if row["is_new"] else "new"
+            item.setdefault("changes", []).append({"relation": row["relation"], side: row["other"]})
 
 
 def _collect(conn: sqlite3.Connection, params: dict, person_id: str, results: dict) -> None:

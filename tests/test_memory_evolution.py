@@ -317,3 +317,145 @@ def test_review_groups_by_meaning_not_storage_and_scopes_batch_lookup(case):
     assert "m1:6 nature=event" in history.split("【已有认知")[0]
     assert "m1:1 nature=belief" in history.split("【已有认知")[1]
     assert "不可见的私人记录" not in prompt
+
+
+def test_group_revision_respects_owner_even_with_foreign_candidates_and_joint_evidence(case):
+    db, service, _ = case
+    turn(db, "private", "私人单据暂未结清。")
+    service.form_actions([BELIEF], source="immediate", user_id="alice", session_id="a", turn_id="private")
+    args = dict(source="immediate", user_id="alice", session_id="g")
+    turn(db, "1", "我们这批款还差两千。", "g")
+    service.form_actions([dict(BELIEF, content="这批单据暂未结清。")], turn_id="1", **args)
+    turn(db, "2", "我们这批款已经结清了。", "g")
+    service.form_actions([dict(BELIEF, content="群内确认这批单据已结清。", evidence=["person", "agent"])],
+                         turn_id="2", **args)
+    service.short_term.find_similar = Mock(return_value=[service.short_term.get_active(1)])
+    result = review_changes(case, [
+        dict(old=old, new="m0:3", relation="supersedes") for old in ("m0:1", "m0:2")
+    ], session="g")
+    assert (result.updated, result.rejected) == (1, 1)
+    assert service.short_term.get_active(1)["state"] == "current"
+    assert [r["id"] for r in service.short_term.list_for_person("conversation:room")] == [3]
+    history = read_evidence(db._get_conn(), "alice", "g", ["m0:2"])["memories"][0]
+    assert history["state"] == "superseded"
+    assert not read_evidence(db._get_conn(), "alice", "a", ["m0:2"])["memories"][0]["sources"]
+
+
+def test_review_reorders_a_chain_by_evidence_not_json_order(case):
+    db, service, _ = case
+    for day in range(1, 4):
+        item = dict(BELIEF, aspect="发货日期", content=f"本批发货改至5月{day}日。")
+        turn(db, str(day), item["content"])
+        service.form_actions([item], source="immediate", user_id="alice", session_id="a",
+                             turn_id=str(day))
+    result = review_changes(case, [
+        dict(old="m0:2", new="m0:3", relation="supersedes"),
+        dict(old="m0:1", new="m0:2", relation="supersedes"),
+    ], turns=3)
+    assert result.updated == 2
+    assert [m["id"] for m in service.short_term.list_active()] == [3]
+    middle = read_evidence(db._get_conn(), "alice", "a", ["m0:2"])["memories"][0]
+    assert {"relation": "supersedes", "old": "m0:1"} in middle["changes"]
+    assert {"relation": "supersedes", "new": "m0:3"} in middle["changes"]
+
+
+def test_unresolved_conflict_is_not_a_replacement_and_invalid_changes_do_not_mutate(case):
+    db, service, _ = case
+    args = dict(source="immediate", user_id="alice", session_id="a")
+    turn(db, "1", "现场说已签收。")
+    service.form_actions([dict(BELIEF, content="现场说货物已签收。"), EVENT], turn_id="1", **args)
+    turn(db, "2", "发货方说尚未到达。")
+    service.form_actions([dict(BELIEF, content="发货方说尚未送达。"),
+                          dict(BELIEF, content="只是我自己的猜测。", evidence=["agent"])],
+                         turn_id="2", **args)
+    r = review_changes(case, [
+        dict(old="m0:1", new="m0:4", relation="supersedes"),
+        dict(old="m0:2", new="m0:3", relation="corrects"),
+        dict(old="m0:3", new="m0:1", relation="supersedes"),
+        dict(old="m0:1", new="m0:1", relation="corrects"),
+        dict(old="m0:1", new="m0:3", relation="conflicts"),
+    ])
+    assert (r.updated, r.rejected) == (1, 4)
+    assert len(service.short_term.list_active()) == 4
+    out = read_evidence(db._get_conn(), "alice", "a", ["m0:1"])["memories"][0]
+    assert out["changes"] == [{"relation": "conflicts", "new": "m0:3"}]
+
+
+def test_review_corrects_long_term_using_new_local_id_and_keeps_history_on_promotion(case):
+    db, service, _ = case
+    turn(db, "1", "单价每米32元。")
+    price = dict(BELIEF, aspect="单价", content="项目A单价每米32元。", importance=0.9)
+    service.form_actions([price], source="immediate", turn_id="1", session_id="a", user_id="alice")
+    service.consolidate_for_dream()
+    turn(db, "2", "刚才单价说错了，应为每米23元。")
+    new = dict(price, id="b1", content="项目A单价每米23元。", evidence_turn_ids=["T2"])
+    r = review_changes(case, [dict(old="m1:1", new="b1", relation="corrects")], actions=[new])
+    assert (r.added, r.updated, r.rejected) == (1, 1, 0)
+    assert service.short_term.get_active(2)["content"] == new["content"]
+    assert service.consolidate_for_dream()["created"] == 1
+    conn = db._get_conn()
+    old, latest = read_evidence(conn, "alice", "a", ["m1:1", "m1:2"])["memories"]
+    assert old["state"] == "corrected" and old["sources"][0]["text"] == "单价每米32元。"
+    assert latest["changes"] == [{"relation": "corrects", "old": "m1:1"}]
+    assert latest["state"] == "current" and "23元" in latest["sources"][0]["text"]
+    store = service.long_term
+    # Even when the external vector index still ranks the older version first.
+    table = Mock()
+    table.search().metric().where().limit().to_list.return_value = [
+        {"id": 1, "_distance": 0.01}, {"id": 2, "_distance": 0.2},
+    ]
+    store._get_lance_table = Mock(return_value=table)
+    assert store.add_relation(2, 1, "temporal")
+    assert store.get_relation_chain(2, user_id="alice") == []
+    assert store.get_related(2, user_id="alice") == []
+    assert store.get_relation_chain(1, user_id="alice") == []
+    for rows in (store.get_recent(user_id="alice"), store.get_important(user_id="alice"),
+                 store._vector_recall("单价", "alice", 5, query_vector=[1, 0]),
+                 store._keyword_recall("单价", "alice", 5), store.list_person_memories("alice"),
+                 store.search_by_tags(["event"], user_id="alice")):
+        assert [r["id"] for r in rows] == [2]
+
+
+def review_changes(case, changes, *, actions=(), turns=2, person="alice", session="a"):
+    db, service, _ = case
+    llm = Mock()
+    llm.chat.return_value = SimpleNamespace(content=json.dumps({"actions": actions, "changes": changes}))
+    reviewer = TurnBatchMemoryReviewer(llm_client=llm, conversation_db=db,
+                                       formation_service=service, longterm_memory=service.long_term)
+    result = reviewer.review_next(person_id=person, session_id=session, batch_turns=turns)
+    llm.chat.assert_called_once()
+    return result
+
+
+def test_review_closes_earlier_claims_without_rewriting_experiences(case):
+    db, service, _ = case
+    args = dict(source="immediate", user_id="alice", session_id="a")
+    turn(db, "1", "第一车签收820平方，每平方100元，已收8万，余款约好23日打。")
+    gap = dict(BELIEF, aspect="账面差额", basis="calculated", content="第一车尚差2000元。")
+    pending = dict(BELIEF, aspect="到账状态", content="第一车尾款未确认到账。")
+    service.form_actions([dict(EVENT, content="对方提供第一车的签收记录和初次收款。"),
+                          dict(gap, supported_by=["e1"]), pending], turn_id="1", **args)
+    turn(db, "2", "第一车尾款25日收到，结清。")
+    service.form_actions([dict(BELIEF, content="第一车货款已结清。")], turn_id="2", **args)
+    turn(db, "3", "第二车预付款未付，等到账再发货。")
+    service.form_actions([dict(BELIEF, subject="第二车", content="第二车等待预付款。")],
+                         turn_id="3", **args)
+    service.short_term.find_similar = Mock(return_value=[])
+    result = review_changes(case, [
+        dict(old=ref, new="m0:4", relation="supersedes") for ref in ("m0:2", "m0:3")
+    ], turns=3)
+    assert (result.updated, result.added, result.rejected) == (2, 0, 0)
+    assert {m["id"] for m in service.short_term.recall("货款", person_id="alice")} == {1, 4, 5}
+    assert {m["id"] for m in service.short_term.list_for_person("alice")} == {1, 4, 5}
+    conn = db._get_conn()
+    old = conn.execute("SELECT * FROM memories0 WHERE id=2").fetchone()
+    assert old["state"] == "superseded" and old["content"] == gap["content"]
+    assert old["valid_until"] == service.short_term.get_active(4)["valid_from"]
+    current, prior = read_evidence(conn, "alice", "a", ["m0:4", "m0:2"])["memories"]
+    assert {c["old"] for c in current["changes"]} == {"m0:2", "m0:3"}
+    assert prior["state"] == "superseded" and "历史" in prior["note"]
+    assert prior["changes"] == [{"relation": "supersedes", "new": "m0:4"}]
+    assert "签收820" in prior["sources"][0]["text"]
+    assert "25日收到" in current["sources"][0]["text"]
+    other = read_evidence(conn, "bob", "b", ["m0:2"])["memories"][0]
+    assert not other["sources"] and "changes" not in other

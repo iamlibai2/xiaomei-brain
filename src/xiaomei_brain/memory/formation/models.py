@@ -35,3 +35,4 @@ class FormationResult:
     content: str
     scope_type: str
     scope_id: str
+    local_id: str = ""

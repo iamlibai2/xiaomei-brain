@@ -17,8 +17,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
-from .evidence import memory_ref
-from .scope import MemoryScope, conversation_owner
+from .evidence import memory_ref, person_evidence_time
+from .evolution import revise_belief
+from .scope import WORLD, MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
 
@@ -124,10 +125,13 @@ class TurnBatchMemoryReviewer:
             query_vector=query_vector,
         )
         long_candidates = self._long_term_candidates(query, person_id=owner)
-        direct = self._batch_memories(batch, session_id, MemoryScope.from_key(owner))
+        scope = MemoryScope.from_key(owner)
+        direct = self._batch_memories(batch, session_id, scope)
         candidates = dict(direct)
         for short, items in ((True, short_candidates), (False, long_candidates)):
             for item in items:
+                if item.get("scope_id") and (item.get("scope_type"), item["scope_id"]) not in (scope, WORLD):
+                    continue
                 if ref := memory_ref(item.get("id"), short=short):
                     candidates.setdefault(ref, item)
         prompt = TURN_BATCH_MEMORY_REVIEW_PROMPT.format(
@@ -144,6 +148,9 @@ class TurnBatchMemoryReviewer:
         actions = parsed.get("actions")
         if not isinstance(actions, list):
             raise MemoryReviewProtocolError("memory review response has no actions list")
+        changes = parsed.get("changes", [])
+        if not isinstance(changes, list):
+            raise MemoryReviewProtocolError("memory review changes must be a list")
 
         allowed_target_ids = {int(ref[3:]) for ref in candidates if ref.startswith("m0:")}
         counts = {
@@ -192,6 +199,10 @@ class TurnBatchMemoryReviewer:
             counts[labels[result.operation]] += 1
             memory_ids.append(result.memory_id)
 
+        if changes:
+            self._apply_changes(changes, candidates, self.formation.local_refs(results),
+                                batch, scope, counts)
+
         self.db.advance_memory_review_checkpoint(
             person_id,
             session_id,
@@ -220,6 +231,40 @@ class TurnBatchMemoryReviewer:
             result.rejected,
         )
         return result
+
+    def _apply_changes(
+        self, changes: list[Any], candidates: dict[str, dict[str, Any]],
+        local: dict[str, str | None], batch: dict[str, Any], owner: MemoryScope,
+        counts: dict[str, int],
+    ) -> None:
+        # Only the reviewer sees both earlier beliefs and all completed turns.
+        allowed = {ref for ref, item in candidates.items() if item.get("nature") == "belief"}
+        allowed.update(ref for ref in local.values() if ref)
+        originals = {str(m["id"]) for m in batch["messages"] if m["role"] == "user"}
+        conn = self.short_term._get_conn()
+        stamps = {}
+        pairs = []
+        for change in changes:
+            if not isinstance(change, dict):
+                counts["rejected"] += 1
+                continue
+            old, new = change.get("old"), change.get("new")
+            if not isinstance(old, str) or not isinstance(new, str):
+                counts["rejected"] += 1
+                continue
+            old, new = local.get(old, old), local.get(new, new)
+            if not old or not new or old not in allowed or new not in allowed:
+                counts["rejected"] += 1
+                continue
+            if new not in stamps:
+                stamps[new] = person_evidence_time(conn, owner.id, new, originals)
+            pairs.append((old, new, change.get("relation")))
+        # Apply A->B before B->C even when the model lists the latest change first.
+        for old, new, relation in sorted(pairs, key=lambda pair: stamps[pair[1]] or 0):
+            if revise_belief(conn, owner, old, new, relation, originals):
+                counts["updated"] += 1
+            else:
+                counts["rejected"] += 1
 
     @staticmethod
     def _format_batch(

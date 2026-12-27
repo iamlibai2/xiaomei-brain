@@ -280,9 +280,10 @@ class ShortTermMemoryStore(SQLiteStore):
             memory_id = int(cur.lastrowid)
             if meaning:
                 conn.execute(
-                    """UPDATE memories0 SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?
+                    """UPDATE memories0 SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?,
+                           valid_from=CASE WHEN ?='belief' THEN COALESCE(event_time_end, event_time, created_at) END
                        WHERE id=?""",
-                    (*meaning.columns(), memory_id),
+                    (*meaning.columns(), meaning.nature, memory_id),
                 )
 
         self._link_evidence(conn, memory_id, candidate.evidence_refs)

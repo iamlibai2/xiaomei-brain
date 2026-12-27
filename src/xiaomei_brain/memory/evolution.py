@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
+from .evidence import person_evidence_time
 from .scope import MemoryScope
 
 
@@ -78,6 +79,70 @@ def _live_memories(conn: sqlite3.Connection) -> str:
                       AND memory_uid IS NOT NULL AND status='active'
                       AND (valid_until IS NULL OR valid_until>:now)"""
     return rows
+
+
+def _belief(conn: sqlite3.Connection, owner: MemoryScope, ref: str, now: float) -> sqlite3.Row | None:
+    layer, _, number = ref.partition(":")
+    if layer not in ("m0", "m1") or not number.isdecimal():
+        return None
+    table = "memories0" if layer == "m0" else "memories"
+    live = ("AND expires_at>:now AND (scope_type='person' OR scope_verified=1)"
+            if layer == "m0" else "")
+    return conn.execute(f"""
+        SELECT id, memory_uid, basis, content, event_time_end, event_time, created_at,
+               COALESCE(valid_from, event_time_end, event_time, created_at) AS since
+        FROM {table}
+        WHERE id=:id AND scope_type=:scope AND scope_id=:owner
+          AND nature='belief' AND state='current' AND memory_uid IS NOT NULL
+          AND status='active' AND (valid_until IS NULL OR valid_until>:now) {live}
+    """, dict(id=number, scope=owner.kind, owner=owner.id, now=now)).fetchone()
+
+
+def revise_belief(
+    conn: sqlite3.Connection, owner: MemoryScope, old: str, new: str,
+    relation: str, person_messages: set[str],
+) -> bool:
+    """Record a reviewed change of understanding, not a rewrite of the original."""
+    if owner.kind != "person" or old == new or relation not in ("supersedes", "corrects", "conflicts"):
+        return False
+    now = time.time()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        before = _belief(conn, owner, old, now)
+        after = _belief(conn, owner, new, now)
+        if (not before or not after or before["content"] == after["content"]
+                or before["memory_uid"] == after["memory_uid"] or after["basis"] == "inferred"):
+            conn.rollback()
+            return False
+        stamp = person_evidence_time(conn, owner.id, new, person_messages)
+        previous = before["event_time_end"] or before["event_time"] or before["created_at"]
+        if not stamp or stamp <= previous:
+            conn.rollback()
+            return False
+        # A joint source can include the later reply. Only the person's statement
+        # establishes ordering, but the version starts once both sources exist.
+        effective_at = max(stamp, after["since"])
+        linked = conn.execute(
+            """INSERT OR IGNORE INTO memory_links(source_uid,target_uid,relation,created_at)
+               VALUES (?,?,?,?)""", (after["memory_uid"], before["memory_uid"], relation, now),
+        )
+        if linked.rowcount != 1:
+            conn.rollback()
+            return False
+        if relation != "conflicts":
+            table = "memories0" if old.startswith("m0:") else "memories"
+            state = "superseded" if relation == "supersedes" else "corrected"
+            conn.execute(f"""
+                UPDATE {table} SET status='historical', state=?, valid_until=?,
+                    valid_from=COALESCE(valid_from, ?)
+                WHERE id=? AND memory_uid=?""",
+                (state, effective_at, before["since"], before["id"], before["memory_uid"]),
+            )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def link_support(conn: sqlite3.Connection, owner: MemoryScope, event: str, belief: str) -> bool:

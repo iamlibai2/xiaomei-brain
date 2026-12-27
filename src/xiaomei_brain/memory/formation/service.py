@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any
 
 from .models import FormationResult, MemoryCandidate
@@ -139,10 +140,22 @@ class MemoryFormationService:
                 embedder=embedder,
             )
             if result is not None:
+                key = raw.get("id")
+                if isinstance(key, str) and key and ":" not in key:
+                    result = replace(result, local_id=key)
                 results.append(result)
                 accepted.append((raw, result))
         self._link_supports(accepted, MemoryScope.from_key(user_id), allowed_support_refs)
         return results
+
+    @staticmethod
+    def local_refs(results: list[FormationResult]) -> dict[str, str | None]:
+        local: dict[str, str | None] = {}
+        for result in results:
+            if key := result.local_id:
+                local[key] = (memory_ref(result.memory_id, short=result.layer == "short_term")
+                              if key not in local else None)
+        return local
 
     def _link_supports(
         self,
@@ -151,12 +164,7 @@ class MemoryFormationService:
         allowed_refs: set[str] | None,
     ) -> None:
         # Resolve local IDs only after the batch; never interpret them as database IDs.
-        local: dict[str, str | None] = {}
-        for raw, result in accepted:
-            key = raw.get("id")
-            if isinstance(key, str) and key and ":" not in key:
-                local[key] = (memory_ref(result.memory_id, short=result.layer == "short_term")
-                              if key not in local else None)
+        local = self.local_refs([result for _, result in accepted])
         for raw, result in accepted:
             refs = raw.get("supported_by")
             if not isinstance(refs, list) or raw.get("nature") != "belief":
@@ -335,6 +343,7 @@ class MemoryFormationService:
                     event_time_end=item.get("event_time_end"),
                     meaning=meaning,
                     memory_uid=item["memory_uid"],
+                    valid_from=item["valid_from"],
                 )
                 created += 1
             self.short_term.mark_consolidated(int(item["id"]), memory_id)
