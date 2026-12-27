@@ -25,6 +25,7 @@ class MemoryCandidate:
     event_time: float | None = None
     event_time_end: float | None = None
     meaning: Meaning | None = None
+    valid_until: float | None = None
 
 
 @dataclass(frozen=True)

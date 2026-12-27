@@ -40,6 +40,7 @@ class ShortTermMemoryCandidate:
     event_time_end: float | None = None
     meaning: Meaning | None = None
     revisions: tuple[Revision, ...] = ()
+    valid_until: float | None = None
 
 
 class ShortTermMemoryStore(SQLiteStore):
@@ -182,6 +183,7 @@ class ShortTermMemoryStore(SQLiteStore):
     def normalize_content(content: str) -> str:
         return "".join(str(content or "").strip().lower().split())
 
+
     def remember(self, candidate: ShortTermMemoryCandidate, *, embedder: Any = None) -> int:
         """Add a candidate or reinforce an exact scoped memory."""
         conn = self._get_conn()
@@ -220,12 +222,13 @@ class ShortTermMemoryStore(SQLiteStore):
                  AND normalized_content = ? AND status = 'active'
                  AND nature IS ? AND subject IS ? AND aspect IS ? AND basis IS ?
                  AND (nature IS NOT 'belief' OR state = ?)
+                 AND valid_until IS ?
                  AND (valid_until IS NULL OR valid_until > ?)
                ORDER BY last_seen_at DESC""",
             (candidate.scope_type, candidate.scope_id, normalized,
              meaning.nature if meaning else None, meaning.subject if meaning else None,
              meaning.aspect if meaning else None, meaning.basis if meaning else None,
-             meaning.state if meaning else None, now),
+             meaning.state if meaning else None, candidate.valid_until, now),
         )
 
         existing = matches.fetchone()
@@ -293,8 +296,8 @@ class ShortTermMemoryStore(SQLiteStore):
                        scope_type, scope_id, scope_verified, person_id, session_id,
                        confidence, importance, emotion_intensity,
                        reinforcement_count, status, created_at, last_seen_at,
-                       expires_at, formation_source, event_time, event_time_end
-                   ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?, ?, ?, ?)""",
+                       expires_at, formation_source, event_time, event_time_end, valid_until
+                   ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     candidate.kind,
                     content,
@@ -313,6 +316,7 @@ class ShortTermMemoryStore(SQLiteStore):
                     candidate.formation_source,
                     candidate.event_time,
                     candidate.event_time_end,
+                    candidate.valid_until,
                 ),
             )
             memory_id = int(cur.lastrowid)
@@ -707,21 +711,26 @@ class ShortTermMemoryStore(SQLiteStore):
                                subject_ref=subject_ref,
                                rank_extra=score_facets if query_vector is not None else None)
 
-    def mark_consolidated(self, short_term_id: int, long_term_id: int) -> None:
-        conn = self._get_conn()
-        conn.execute(
+    @staticmethod
+    def finish_promotion(conn, item: dict, long_term_id: int) -> None:
+        """Switch tiers and attach the original sources inside the destination transaction."""
+        changed = conn.execute(
             """UPDATE memories0
                SET status = 'consolidated', consolidated_memory_id = ?
-               WHERE id = ? AND status = 'active'""",
-            (long_term_id, short_term_id),
+               WHERE id = ? AND status = 'active' AND memory_uid IS ?
+                 AND scope_type = ? AND scope_id = ? AND last_seen_at = ?
+                 AND (valid_until IS NULL OR valid_until > ?)""",
+            (long_term_id, item["id"], item["memory_uid"], item["scope_type"],
+             item["scope_id"], item["last_seen_at"], time.time()),
         )
+        if changed.rowcount != 1:
+            raise subjects.InvalidBinding("source changed during consolidation")
         conn.execute(
             """INSERT OR IGNORE INTO memory_evidence_links
                (memory_layer, memory_id, evidence_type, evidence_id, created_at)
                VALUES ('long_term', ?, 'short_term_memory', ?, ?)""",
-            (long_term_id, str(short_term_id), time.time()),
+            (long_term_id, str(item["id"]), time.time()),
         )
-        conn.commit()
 
     def list_active(self, *, limit: int = 100) -> list[dict[str, Any]]:
         rows = self._get_conn().execute(

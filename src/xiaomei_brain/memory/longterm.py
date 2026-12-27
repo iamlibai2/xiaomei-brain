@@ -1133,6 +1133,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         memory_uid: str | None = None,
         valid_from: float | None = None,
         evidence_refs: tuple[tuple[str, str], ...] = (),
+        promote_from: dict | None = None,
     ) -> int:
         """Store a memory entry. Returns the ID.
 
@@ -1158,6 +1159,18 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         now = time.time()
 
         with subjects.writing(conn):
+            if promote_from is not None:
+                # Re-read under the same lock as the insert. A concurrent dream
+                # may have already promoted this UID since the candidate scan.
+                current = conn.execute(
+                    """SELECT 1 FROM memories0 WHERE id=? AND status='active'
+                       AND scope_type=? AND scope_id=? AND memory_uid IS ?
+                       AND valid_until IS ? AND last_seen_at=? AND content=?""",
+                    (promote_from["id"], *owner, memory_uid, valid_until,
+                     promote_from["last_seen_at"], content),
+                ).fetchone()
+                if not current:
+                    raise subjects.InvalidBinding("stale consolidation candidate")
             if meaning and evidence_refs:
                 reject_replay(conn, owner, meaning, content, evidence_refs)
             cur = conn.execute(
@@ -1190,6 +1203,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                        (memory_layer, memory_id, evidence_type, evidence_id, created_at)
                        VALUES ('long_term', ?, ?, ?, ?)""", (memory_id, kind, ref, now),
                 )
+            if promote_from is not None:
+                from .short_term import ShortTermMemoryStore
+                ShortTermMemoryStore.finish_promotion(conn, promote_from, memory_id)
 
         # Add to LanceDB (async-friendly, don't block on failure)
         index_text = search_text(content, meaning.subject, meaning.aspect) if meaning else content
@@ -1904,6 +1920,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                 f"""SELECT m.* FROM memories m
                     WHERE {visible_sql("m")}
                       AND m.status = '{STATUS_ACTIVE}'
+                      AND (m.valid_until IS NULL OR m.valid_until > ?)
                       AND m.id IN (
                           SELECT memory_id FROM memory_tags
                           WHERE tag IN ({placeholders})
@@ -1911,7 +1928,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                           HAVING COUNT(DISTINCT tag) = ?
                       )
                     ORDER BY m.importance DESC""",
-                [*MemoryScope.from_key(user_id), *tags, len(tags)],
+                [*MemoryScope.from_key(user_id), time.time(), *tags, len(tags)],
             ).fetchall()
         else:
             placeholders = ",".join("?" * len(tags))
@@ -1920,9 +1937,10 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                     JOIN memory_tags mt ON m.id = mt.memory_id
                     WHERE {visible_sql("m")}
                       AND m.status = '{STATUS_ACTIVE}'
+                      AND (m.valid_until IS NULL OR m.valid_until > ?)
                       AND mt.tag IN ({placeholders})
                     ORDER BY m.importance DESC""",
-                [*MemoryScope.from_key(user_id), *tags],
+                [*MemoryScope.from_key(user_id), time.time(), *tags],
             ).fetchall()
 
         result = []
@@ -2065,8 +2083,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         mem_rows = conn.execute(
             f"""SELECT id, user_id, content, created_at, importance
                 FROM memories
-                WHERE id IN ({placeholders}) AND status = '{STATUS_ACTIVE}' AND {visible_sql()}""",
-            [*other_ids, *owner],
+                WHERE id IN ({placeholders}) AND status = '{STATUS_ACTIVE}' AND {visible_sql()}
+                  AND (valid_until IS NULL OR valid_until > ?)""",
+            [*other_ids, *owner, time.time()],
         ).fetchall()
         mem_map = {r["id"]: dict(r) for r in mem_rows}
 
@@ -2136,8 +2155,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         mem_rows = conn.execute(
             f"""SELECT id, content, user_id, created_at, importance
                 FROM memories
-                WHERE id IN ({placeholders}) AND status = '{STATUS_ACTIVE}' AND {visible_sql()}""",
-            [*other_ids, *owner],
+                WHERE id IN ({placeholders}) AND status = '{STATUS_ACTIVE}' AND {visible_sql()}
+                  AND (valid_until IS NULL OR valid_until > ?)""",
+            [*other_ids, *owner, time.time()],
         ).fetchall()
         mem_map = {r["id"]: dict(r) for r in mem_rows}
 
@@ -2578,8 +2598,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         """
         conn = self._get_conn()
         sql = f"""SELECT * FROM memories
-               WHERE status = '{STATUS_ACTIVE}' AND {visible_sql()}"""
-        params: list = list(MemoryScope.from_key(user_id))
+               WHERE status = '{STATUS_ACTIVE}' AND {visible_sql()}
+                 AND (valid_until IS NULL OR valid_until > ?)"""
+        params: list = [*MemoryScope.from_key(user_id), time.time()]
         if sources:
             src_placeholders = ",".join("?" * len(sources))
             sql += f" AND source IN ({src_placeholders})"
@@ -2631,6 +2652,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                 WHERE scope_type = 'person' AND scope_id = ?
                   AND source IN ({placeholders})
                   AND status = ?
+                  AND (valid_until IS NULL OR valid_until > ?)
                   AND type = 'common'
                 -- "Latest memory" means when a memory was formed. Recall is
                 -- a read and must not make an old memory look newly created.
@@ -2640,6 +2662,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                 person_id,
                 *sources,
                 STATUS_ACTIVE,
+                time.time(),
                 normalized_limit,
                 normalized_offset,
             ),

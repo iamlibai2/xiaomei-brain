@@ -19,7 +19,7 @@ from typing import Any
 
 from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
-from .evidence import memory_ref, person_evidence_time
+from .evidence import artifact_snapshot_name, memory_ref, person_evidence_time
 from .evolution import Revision, revise_belief
 from . import subjects
 from .recall import expand, reply_only
@@ -108,7 +108,9 @@ class TurnBatchMemoryReviewer:
         owner = conversation_owner(self.db._get_conn(), person_id, session_id)
         if not owner:
             return MemoryReviewResult(person_id=person_id, session_id=session_id)
-        messages_text, evidence_by_turn = self._format_batch(batch)
+        outputs = {tid: self.db.get_turn_evidence(session_id, tid, owner, include_outputs=True)
+                   for tid in batch["turn_ids"]}
+        messages_text, evidence_by_turn = self._format_batch(batch, outputs)
         statements = [str(m["content"]) for m in batch["messages"] if m["role"] == "user"]
         query = "\n".join(statements)
         embedder = self._embedding_batch
@@ -127,7 +129,7 @@ class TurnBatchMemoryReviewer:
         )
         long_candidates = self._long_term_candidates(query, person_id=owner)
         scope = MemoryScope.from_key(owner)
-        direct = self._batch_memories(batch, session_id, scope)
+        direct = self._batch_memories(batch, outputs, scope)
         candidates = dict(direct)
         for short, items in ((True, short_candidates), (False, long_candidates)):
             for item in items:
@@ -291,9 +293,8 @@ class TurnBatchMemoryReviewer:
                 logger.info("[MemoryReview] revision rejected: %s", exc)
                 counts["rejected"] += 1
 
-    @staticmethod
     def _format_batch(
-        batch: dict[str, Any],
+        self, batch: dict[str, Any], outputs: dict,
     ) -> tuple[str, dict[str, tuple[tuple[str, str], ...]]]:
         grouped: dict[str, list[dict[str, Any]]] = {turn_id: [] for turn_id in batch["turn_ids"]}
         for message in batch["messages"]:
@@ -318,6 +319,12 @@ class TurnBatchMemoryReviewer:
                 )
                 lines.append(f"[{timestamp} {speaker}] {content[:2000]}")
                 refs.append((speaker, str(message["id"])))
+            for n, (_, ref) in enumerate(outputs[turn_id].get("artifact", ())[:8], 1):
+                name = artifact_snapshot_name(self.db._get_conn(), batch["session_id"], ref)
+                if name:
+                    selector = f"artifact:{n}"
+                    lines.append(f"[{selector} 产物快照，不代表送达] {json.dumps(name, ensure_ascii=False)}")
+                    refs.append((selector, ref))
             lines.append("</turn>")
             evidence[label] = evidence[turn_id] = tuple(refs)
         return "\n".join(lines), evidence
@@ -371,15 +378,12 @@ class TurnBatchMemoryReviewer:
                 f'basis={item["basis"]} state={item.get("state") or "current"}')
 
     def _batch_memories(
-        self, batch: dict[str, Any], session_id: str, owner: MemoryScope,
+        self, batch: dict[str, Any], outputs: dict, owner: MemoryScope,
     ) -> dict[str, dict[str, Any]]:
         """Find what these exact messages/outputs already produced, even outside top K."""
         conn = self.short_term._get_conn()
         refs = {("message", str(row["id"])) for row in batch["messages"]}
-        for turn_id in batch["turn_ids"]:
-            sources = self.db.get_turn_evidence(
-                session_id, turn_id, owner.key, include_outputs=True,
-            )
+        for sources in outputs.values():
             for key in ("tool_result", "artifact"):
                 refs.update(sources.get(key, ()))
 

@@ -364,16 +364,17 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
     """A hit and its conclusion may now be in different stores. Keep IDs separate."""
     if person_id is not None and not person_id:
         return [], []
+    now = time.time()
     owner = MemoryScope.from_key(person_id) if person_id else None
     if owner:
         def visible(m):
             return ((m.get("scope_type"), m.get("scope_id")) in (owner, WORLD)
-                    and m.get("status", "active") == "active")
+                    and m.get("status", "active") == "active"
+                    and (m.get("valid_until") is None or m["valid_until"] > now))
         recent = [dict(m) for m in recent if visible(m)]
         permanent = [dict(m) for m in permanent if visible(m)]
     elif not any(m.get("memory_uid") for m in permanent + recent):
         return recent, permanent
-    now = time.time()
     if subject_ref and not owner:
         return [], []
     hits = recent + permanent
@@ -450,9 +451,11 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
 
 def ordered_memories(recent, permanent):
     """Combine eligible candidates without conflating equal IDs from different tables."""
+    now = time.time()
     rows = [dict(m, memory_layer=layer) for layer, group in (
         ("short_term", recent), ("long_term", permanent)
-    ) for m in group if m.get("status", "active") == "active" and m.get("content")]
+    ) for m in group if m.get("status", "active") == "active" and m.get("content")
+            and (m.get("valid_until") is None or m["valid_until"] > now)]
     rows.sort(key=lambda m: (m.get("nature") != "belief", m.get("window_rank", float("inf"))))
     seen = set()
     ordered = []

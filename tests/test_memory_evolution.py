@@ -777,6 +777,89 @@ def test_backfill_is_idempotent_and_one_event_can_support_multiple_objects(case)
     assert service.short_term.get_active(2)["subject"] == "西区 A"
 
 
+def test_calculated_belief_keeps_its_meaning_on_recall(case):
+    from xiaomei_brain.memory.recall import ordered_memories
+
+    claim = dict(BELIEF, subject="展厅", aspect="面积", basis="calculated", content="展厅面积为50平方米。")
+    reviewed_turn(case, "1", "展厅是长10米、宽5米的长方形。", [claim])
+    window = case[1].short_term.complete_window([], [], "展厅", person_id="alice")
+    item, = ordered_memories(*window)
+    assert (item["nature"], item["basis"], item["content"]) == ("belief", "calculated", claim["content"])
+
+
+def test_review_artifact_proves_a_revision_not_delivery(case):
+    db, service, _ = case
+    turn(db, "1", "帮我生成一张草稿。")
+    artifact = dict(id="test", turn_id="1", name="草稿.xlsx", source_relative_path="private/file")
+    db.save_artifact("a", artifact, user_id="alice")
+    db.save_artifact("b", dict(artifact, name="其他人.xlsx"), user_id="bob")
+    draft = dict(EVENT, evidence_turn_ids=["T1"], evidence=["artifact:1"], content="已经发给对方并签收。")
+    result, prompt = run_review(case, actions=[draft, dict(draft, evidence=["artifact:2"]),
+        dict(BELIEF, evidence_turn_ids=["T1"], evidence=["artifact:1"], basis="observed")])
+    assert (result.added, result.rejected) == (1, 2)
+    assert "草稿.xlsx" in prompt and "private/file" not in prompt and "其他人.xlsx" not in prompt
+    content = service.short_term.get_active(1)["content"]
+    assert "不代表已经送达" in content and "签收" not in content
+    def sources():
+        return read_evidence(db._get_conn(), "alice", "a", ["m0:1"])["memories"][0]["sources"]
+    assert sources()[0]["name"] == "草稿.xlsx"
+    db.save_artifact("a", dict(artifact, name="修订版.xlsx"), user_id="alice")
+    assert not sources()
+
+
+def test_valid_through_not_retention_window(case, monkeypatch):
+    from datetime import datetime
+    import time
+    from xiaomei_brain.memory.recall import ordered_memories
+
+    db, service, _ = case
+
+    def view():
+        return ordered_memories(*service.short_term.complete_window([], [], "北馆设备", person_id="alice"))
+
+    claim = dict(BELIEF, subject="北馆设备", aspect="试用条件", content="北馆设备免租至2099年5月8日。",
+                 valid_through="2099-05-08", importance=0.9)
+    reviewed_turn(case, "1", "北馆设备免租至2099年5月8日。归还方式待定。", [
+        claim, dict(claim, valid_through="2099-06-01"),
+        dict(BELIEF, subject="北馆设备", aspect="归还", content="归还方式待定。", state="pending"),
+    ])
+    end = datetime(2099, 5, 9).timestamp()
+    assert service.short_term.get_active(1)["valid_until"] == end
+    assert service.consolidate_for_dream()["created"] == 1
+    before = view()
+    assert len(before) == 2
+    monkeypatch.setattr(time, "time", lambda: end)
+    assert [r["aspect"] for r in view()] == ["归还"]
+    assert not service.long_term.get_recent(user_id="alice")
+    assert not service.long_term.list_person_memories("alice")
+    assert not service.long_term.search_by_tags(["event"], "alice")
+    assert db._get_conn().execute("SELECT content FROM memories WHERE id=1").fetchone()[0] == claim["content"]
+
+
+def test_interrupted_promotion_rolls_back_and_retries_once(case):
+    db, service, _ = case
+    short, long = service.short_term, service.long_term
+    source, = reviewed_turn(case, "1", BELIEF["content"], [dict(BELIEF, importance=0.9)])
+    conn = db._get_conn()
+    conn.execute("""CREATE TRIGGER interrupt BEFORE INSERT ON memory_evidence_links
+                    WHEN NEW.evidence_type='short_term_memory'
+                    BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    conn.commit()
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        service.consolidate_for_dream()
+    assert short.get_active(source) and long.count() == 0
+    long._add_to_lance.assert_not_called()
+    conn.execute("DROP TRIGGER interrupt")
+    conn.commit()
+    short.close()
+    long.close()
+    assert service.consolidate_for_dream()["created"] == 1
+    assert not short.get_active(source) and long.count() == 1
+    assert not service.consolidate_for_dream()["consolidated"]
+    long._add_to_lance.assert_called_once()
+    assert read_evidence(conn, "alice", "a", ["m1:1"])["memories"][0]["sources"][0]["text"] == BELIEF["content"]
+
+
 def test_separate_promotions_and_reopening_the_database_preserve_support(case):
     db, service, _ = case
     turn(db, "1", "这批差额抹零，主体货款结清。")

@@ -378,10 +378,14 @@ def test_explicit_long_term_candidate_bypasses_memories0(tmp_path):
 
 
 def test_dream_consolidates_repeated_memory_and_retains_weak_one(tmp_path):
+    from xiaomei_brain.base.sqlite_store import SQLiteStore
+    from xiaomei_brain.memory.longterm import LongTermMemory
+
     short_term = ShortTermMemoryStore(str(tmp_path / "brain.db"))
-    long_term = MagicMock()
-    long_term.store.return_value = 88
-    long_term._get_conn.return_value.execute.return_value.fetchone.return_value = None
+    long_term = object.__new__(LongTermMemory)
+    SQLiteStore.__init__(long_term, short_term.db_path)
+    long_term._init_tables()
+    long_term._add_to_lance = MagicMock()
     service = MemoryFormationService(short_term=short_term, long_term=long_term)
     repeated = ShortTermMemoryCandidate(
         content="博士不喜欢苹果",
@@ -410,4 +414,7 @@ def test_dream_consolidates_repeated_memory_and_retains_weak_one(tmp_path):
     }
     active = short_term.list_active()
     assert [item["content"] for item in active] == ["博士今天穿了蓝色衣服"]
-    long_term.store.assert_called_once()
+    long_term._add_to_lance.assert_called_once()
+    assert long_term.count() == 1
+    long_term.close()
+    short_term.close()

@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import time
+from pathlib import PureWindowsPath
 from typing import Any
 
 from .scope import MemoryScope
@@ -15,6 +16,15 @@ MAX_REFS = 8
 _MAX_SOURCES = 8
 _MAX_TEXT = 1600
 _REF = re.compile(r"(m[01]:)?([1-9][0-9]{0,18})")
+
+
+def artifact_snapshot_name(conn: sqlite3.Connection, session_id: str, ref: str) -> str:
+    """Return only the filename of the exact artifact revision from this session."""
+    row = conn.execute(
+        """SELECT name FROM artifacts WHERE id=? AND turn_id=? AND updated_at=? AND session_id=?""",
+        (*json.loads(ref), session_id),
+    ).fetchone()
+    return PureWindowsPath(str(row[0] or "")).name[:120] if row else ""
 
 
 def memory_ref(memory_id: int | str | None, *, short: bool = False) -> str:

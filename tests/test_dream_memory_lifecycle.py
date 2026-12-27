@@ -3,8 +3,10 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from xiaomei_brain.base.sqlite_store import SQLiteStore
 from xiaomei_brain.consciousness.dream.memory_jobs import ConsolidateShortTermJob, ReinforceJob
 from xiaomei_brain.memory.formation import MemoryFormationService
+from xiaomei_brain.memory.longterm import LongTermMemory
 from xiaomei_brain.memory.short_term import ShortTermMemoryCandidate, ShortTermMemoryStore
 
 
@@ -74,13 +76,11 @@ def test_dream_reuses_exact_long_term_memory_instead_of_duplicating(tmp_path) ->
         importance=0.9,
     )
     short_id = short_term.remember(candidate)
-    existing = {"id": 42}
-    cursor = MagicMock()
-    cursor.fetchone.return_value = existing
-    conn = MagicMock()
-    conn.execute.side_effect = [cursor, MagicMock()]
-    long_term = MagicMock()
-    long_term._get_conn.return_value = conn
+    long_term = object.__new__(LongTermMemory)
+    SQLiteStore.__init__(long_term, short_term.db_path)
+    long_term._init_tables()
+    long_term._add_to_lance = MagicMock()
+    existing = long_term.store(candidate.content, user_id="person-a")
     service = MemoryFormationService(short_term=short_term, long_term=long_term)
 
     result = service.consolidate_for_dream()
@@ -88,10 +88,12 @@ def test_dream_reuses_exact_long_term_memory_instead_of_duplicating(tmp_path) ->
     assert result["consolidated"] == 1
     assert result["created"] == 0
     assert result["reused"] == 1
-    long_term.store.assert_not_called()
+    assert long_term.count() == 1
     row = short_term._get_conn().execute(
         "SELECT status, consolidated_memory_id FROM memories0 WHERE id = ?",
         (short_id,),
     ).fetchone()
     assert row["status"] == "consolidated"
-    assert row["consolidated_memory_id"] == 42
+    assert row["consolidated_memory_id"] == existing
+    long_term.close()
+    short_term.close()

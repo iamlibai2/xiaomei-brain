@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections import Counter, defaultdict
 from dataclasses import replace
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from .models import FormationResult, MemoryCandidate
 from .policies import ready_for_consolidation
-from ..evidence import memory_ref
+from ..evidence import artifact_snapshot_name, memory_ref
 from .. import subjects
 from ..evolution import Meaning, Revision, link_support
 from ..recall import reply_only
@@ -18,6 +20,18 @@ from ..short_term import ShortTermMemoryCandidate, ShortTermMemoryStore
 from ..scope import MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
+
+
+def _valid_until(day: str, statements: list[str]) -> float:
+    """An inclusive local calendar day, not a retention policy or a guessed timestamp."""
+    try:
+        until = date.fromisoformat(day)
+        date_text = rf"(?<!\d){until.year}(?:年0?{until.month}月0?{until.day}日|[-/]0?{until.month}[-/]0?{until.day}(?!\d))"
+        if day != until.isoformat() or not any(re.search(date_text, s) for s in statements):
+            raise ValueError
+        return datetime.combine(until + timedelta(days=1), datetime.min.time()).timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        raise subjects.InvalidBinding("unverified validity date") from None
 
 
 class MemoryFormationService:
@@ -85,7 +99,8 @@ class MemoryFormationService:
         owner = MemoryScope.from_key(user_id)
         messages = list(review_messages or ())
         links = subject_links if isinstance(subject_links, list) else []
-        if evidence_by_turn is None and any(isinstance(a, dict) and "quote" in a for a in actions):
+        if evidence_by_turn is None and any(isinstance(a, dict) and ("quote" in a or "valid_through" in a)
+                                            for a in actions):
             for ref in sources.get("person", ()):
                 message = self.conversation_db.get_user_message(int(ref[1]), session_id)
                 if message:
@@ -152,9 +167,26 @@ class MemoryFormationService:
             )
             if candidate is None:
                 continue
+            if source == "turn_batch_review" and any(kind == "artifact" for kind, _ in evidence):
+                # A snapshot proves only that a particular revision was produced.
+                # Use the stored name, not a free-form claim about sending or receipt.
+                if (len(evidence) != 1 or not candidate.meaning or candidate.meaning.nature != "event"
+                        or candidate.operation != "ADD"):
+                    continue
+                name = artifact_snapshot_name(self.conversation_db._get_conn(), session_id, evidence[0][1])
+                if not name:
+                    continue
+                candidate = replace(candidate, content=f"生成产物《{name}》，不代表已经送达。")
             if candidate.meaning and candidate.meaning.nature == "belief":
                 meaning = candidate.meaning
                 original = [r for r in evidence if r in person_text]
+                if source == "turn_batch_review" and raw.get("valid_through") is not None:
+                    try:
+                        until = _valid_until(raw["valid_through"], [person_text[r] for r in original])
+                    except subjects.InvalidBinding as exc:
+                        logger.warning("[MemoryFormation] skipped unsupported validity date: %s", exc)
+                        continue
+                    candidate = replace(candidate, valid_until=until)
                 if meaning.related_subject:
                     if (meaning.basis != "stated" or len(original) != 1 or owner.kind != "person"
                             or not self._grounded_relation(raw, meaning, owner, person_text[original[0]],
@@ -428,6 +460,7 @@ class MemoryFormationService:
                 confidence=candidate.confidence,
                 event_time=candidate.event_time,
                 event_time_end=candidate.event_time_end,
+                valid_until=candidate.valid_until,
                 meaning=candidate.meaning,
                 evidence_refs=candidate.evidence_refs,
             )
@@ -453,6 +486,7 @@ class MemoryFormationService:
             formation_source=source,
             event_time=candidate.event_time,
             event_time_end=candidate.event_time_end,
+            valid_until=candidate.valid_until,
         )
         short_id = self.short_term.apply_action(
             short_candidate,
@@ -526,50 +560,59 @@ class MemoryFormationService:
             meaning = Meaning.parse(item)
             # A typed memory keeps its own identity across tiers. Same text at a
             # different point in time is not evidence of the same occurrence.
-            existing = self.long_term._get_conn().execute(
-                """SELECT id FROM memories
-                   WHERE scope_type = ? AND scope_id = ? AND status = 'active'
-                     AND (memory_uid = ?
-                       OR (? IS NULL AND nature IS NULL AND TRIM(content) = TRIM(?)))
-                   ORDER BY created_at ASC LIMIT 1""",
-                (*owner, item["memory_uid"], item["memory_uid"], item["content"]),
-            ).fetchone()
-            if existing:
-                memory_id = int(existing["id"])
-                self.long_term._get_conn().execute(
-                    """UPDATE memories
-                       SET importance = MAX(importance, ?),
-                           confidence = MAX(COALESCE(confidence, 0), ?),
-                           strength = MIN(0.95, strength + 0.1 * (1.0 - strength)),
-                           last_strengthen = ?
-                       WHERE id = ?""",
-                    (
-                        float(item.get("importance", 0.5)),
-                        float(item.get("confidence", 0.7)),
-                        dream_cutoff,
-                        memory_id,
-                    ),
-                )
-                self.long_term._get_conn().commit()
-                reused += 1
-            else:
-                memory_id = self.long_term.store(
-                    content=item["content"],
-                    source="dream",
-                    tags=[item.get("kind") or "event"],
-                    importance=float(item.get("importance", 0.5)),
-                    user_id=user_id,
-                    mem_type="common",
-                    confidence=float(item.get("confidence", 0.7)),
-                    event_time=item.get("event_time"),
-                    event_time_end=item.get("event_time_end"),
-                    meaning=meaning,
-                    memory_uid=item["memory_uid"],
-                    valid_from=item["valid_from"],
-                    valid_until=item["valid_until"],
-                )
-                created += 1
-            self.short_term.mark_consolidated(int(item["id"]), memory_id)
+            try:
+                existing = self.long_term._get_conn().execute(
+                    """SELECT id FROM memories
+                       WHERE scope_type = ? AND scope_id = ? AND status = 'active' AND valid_until IS ?
+                         AND (memory_uid = ?
+                           OR (? IS NULL AND nature IS NULL AND TRIM(content) = TRIM(?)))
+                       ORDER BY created_at ASC LIMIT 1""",
+                    (*owner, item["valid_until"], item["memory_uid"], item["memory_uid"], item["content"]),
+                ).fetchone()
+                if existing:
+                    memory_id = int(existing["id"])
+                    conn = self.short_term._get_conn()
+                    with subjects.writing(conn):
+                        changed = conn.execute(
+                            """UPDATE memories
+                               SET importance = MAX(importance, ?),
+                                   confidence = MAX(COALESCE(confidence, 0), ?),
+                                   strength = MIN(0.95, strength + 0.1 * (1.0 - strength)),
+                                   last_strengthen = ?
+                               WHERE id = ? AND scope_type = ? AND scope_id = ? AND status = 'active'
+                                 AND valid_until IS ? AND memory_uid IS ?""",
+                            (
+                                float(item.get("importance", 0.5)),
+                                float(item.get("confidence", 0.7)),
+                                dream_cutoff,
+                                memory_id, *owner, item["valid_until"], item["memory_uid"],
+                            ),
+                        )
+                        if not changed.rowcount:
+                            raise subjects.InvalidBinding("target changed during consolidation")
+                        self.short_term.finish_promotion(conn, item, memory_id)
+                    reused += 1
+                else:
+                    memory_id = self.long_term.store(
+                        content=item["content"],
+                        source="dream",
+                        tags=[item.get("kind") or "event"],
+                        importance=float(item.get("importance", 0.5)),
+                        user_id=user_id,
+                        mem_type="common",
+                        confidence=float(item.get("confidence", 0.7)),
+                        event_time=item.get("event_time"),
+                        event_time_end=item.get("event_time_end"),
+                        meaning=meaning,
+                        memory_uid=item["memory_uid"],
+                        valid_from=item["valid_from"],
+                        valid_until=item["valid_until"], promote_from=item,
+                    )
+                    created += 1
+            except subjects.InvalidBinding:
+                # A concurrent correction or promotion won. Never revive the snapshot.
+                retained += 1
+                continue
             consolidated += 1
             if owner.kind in {"agent", "world"} and len(material) < 20:
                 material.append(str(item.get("content") or ""))
@@ -697,10 +740,13 @@ class MemoryFormationService:
                 not isinstance(t, str) or t not in evidence_by_turn for t in turns
             ):
                 return ()
+            if len(turns) != 1 and any(s.startswith("artifact:") for s in (requested or ())):
+                return ()
             sources = {}
             for turn in turns:
                 for speaker, mid in evidence_by_turn[turn]:
-                    sources.setdefault(speaker, []).append(("message", mid))
+                    kind = "artifact" if speaker.startswith("artifact:") else "message"
+                    sources.setdefault(speaker, []).append((kind, mid))
         if requested is None:
             # Legacy actions: dialogue provenance only, never all tools or files.
             refs = [r for kind in ("person", "agent", "message") for r in sources.get(kind, ())]
