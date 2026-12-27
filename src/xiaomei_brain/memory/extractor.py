@@ -1,8 +1,8 @@
 """MemoryExtractor: extract long-term memories from conversations.
 
 Three formation modes:
-1. Every-turn: LLM-judged extraction every turn (Mem0 route, default)
-2. Turn review: scoped review after every three complete conversation Turns
+1. Every-turn: optional episodes with evidence in the final reply
+2. Turn review: subjects, beliefs and revisions after three complete Turns
 3. Dream: deep analysis during idle/nighttime
 """
 
@@ -22,7 +22,6 @@ from .review import MemoryReviewResult, TurnBatchMemoryReviewer
 from xiaomei_brain.prompts import (
     DREAM_EXTRACT_PROMPT,
     TASK_COMPLETION_PROMPT,
-    MEMORY_DECISION_PROMPT,
 )
 
 logger = logging.getLogger(__name__)
@@ -31,7 +30,7 @@ class MemoryExtractor:
     """Memory extractor — extracts memories from conversations.
 
     Formation modes:
-    1. Every-turn: LLM-judged extraction every turn (Mem0 route, default)
+    1. Every-turn: optional episodes, not object or belief decisions
     2. Turn review: scoped review after every three complete conversation Turns
     3. Dream: deep analysis at night / idle
     """
@@ -307,17 +306,26 @@ class MemoryExtractor:
         if not user_id:
             return []
         # ── 尝试 JSON 格式 ──────────────────────────────────────────────
-        parsed = self._parse_json_actions(llm_output)
+        parsed = self._parse_json_actions(llm_output, salvage=source != "immediate")
         if parsed:
             ids, content_to_id = self._execute_json_actions(
                 parsed, source, importance, user_id,
                 session_id=session_id, turn_id=turn_id,
             )
-            for rel in parsed.get("relations", []):
-                self._execute_json_relation(rel, content_to_id, user_id)
+            if source != "immediate":
+                for rel in parsed.get("relations", []):
+                    self._execute_json_relation(rel, content_to_id, user_id)
             return ids
 
         # ── 回退：行格式 ────────────────────────────────────────────────
+        if source == "immediate":
+            # Legacy WORK can still emit ADD lines. A damaged JSON block is
+            # not prose, and salvaging its text would lose the evidence.
+            llm_output = "\n".join(
+                line for line in llm_output.splitlines() if line.strip().upper().startswith("ADD|")
+            )
+            if not llm_output:
+                return []
         return self._execute_line_actions(
             llm_output,
             source,
@@ -327,7 +335,7 @@ class MemoryExtractor:
             turn_id=turn_id,
         )
 
-    def _parse_json_actions(self, llm_output: str) -> dict | None:
+    def _parse_json_actions(self, llm_output: str, *, salvage: bool = True) -> dict | None:
         """从 LLM 输出中解析 JSON 格式的动作列表。
 
         Returns parsed dict or None if not valid JSON.
@@ -365,11 +373,7 @@ class MemoryExtractor:
 
         # ── Truncated JSON salvage ──────────────────────────────────────
         # JSON 被截断时，尝试用正则提取 actions 列表中完整的条目
-        salvage = self._salvage_truncated_json(block)
-        if salvage:
-            return salvage
-
-        return None
+        return self._salvage_truncated_json(block) if salvage else None
 
     def _salvage_truncated_json(self, block: str) -> dict | None:
         """从被截断的 JSON 中 salvage 尽可能多的 actions。
@@ -414,8 +418,6 @@ class MemoryExtractor:
         if formation_service is not None:
             results = formation_service.form_actions(
                 parsed.get("actions", []) if isinstance(parsed, dict) else [],
-                subject_links=parsed.get("subject_links") if source == "immediate" else None,
-                changes=parsed.get("changes") if source == "immediate" else None,
                 source=source,
                 user_id=user_id,
                 session_id=session_id,
@@ -969,65 +971,9 @@ class MemoryExtractor:
         session_id: str = "",
         turn_id: str = "",
     ) -> list[int]:
-        """执行 MEMORY block（合并模式，无需调 LLM）。
-
-        判断是否有有效 ACTION，有则执行，无则跳过。
-        支持：行格式（ADD|UPDATE|MERGE|DELETE）和 JSON 格式（{"actions": [...]})。
-        """
-        block_clean = memory_block.strip()
-        if not block_clean:
-            return []
-
-        # ── JSON 格式检测 ─────────────────────────────────────────────
-        try:
-            import json
-            data = json.loads(block_clean)
-            if isinstance(data, dict) and any(k in data for k in ("actions", "relations", "subject_links")):
-                return self._execute_actions(
-                    memory_block,
-                    source="immediate",
-                    user_id=user_id,
-                    session_id=session_id,
-                    turn_id=turn_id,
-                )
-        except json.JSONDecodeError:
-            pass
-
-        # ── 截断 JSON salvage（直接从 block 提取，不走 _execute_actions） ─
-        parsed = self._parse_json_actions(memory_block)
-        if parsed and parsed.get("actions"):
-            ids, content_to_id = self._execute_json_actions(
-                parsed,
-                source="immediate",
-                importance=0.5,
-                user_id=user_id,
-                session_id=session_id,
-                turn_id=turn_id,
-            )
-            for rel in parsed.get("relations", []):
-                self._execute_json_relation(rel, content_to_id, user_id)
-            return ids
-
-        # ── 行格式检测 ────────────────────────────────────────────────
-        valid_actions = ("ADD|", "UPDATE|", "MERGE|", "DELETE|")
-        has_valid = False
-        has_relates = False
-        for line in block_clean.split("\n"):
-            stripped = line.strip().upper()
-            if any(stripped.startswith(action) for action in valid_actions):
-                has_valid = True
-            if stripped.startswith("RELATES"):
-                has_relates = True
-
-        if not has_valid and not has_relates:
-            return []
-
+        """Record reply episodes. The scoped reviewer reads the original turns independently."""
         return self._execute_actions(
-            memory_block,
-            source="immediate",
-            user_id=user_id,
-            session_id=session_id,
-            turn_id=turn_id,
+            memory_block, "immediate", user_id=user_id, session_id=session_id, turn_id=turn_id,
         )
 
     # ── Task 完成提取 ─────────────────────────────────────────────

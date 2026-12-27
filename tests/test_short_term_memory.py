@@ -316,7 +316,7 @@ def test_formation_links_only_messages_from_current_turn(tmp_path):
     )
 
     results = service.form_actions(
-        [{"type": "ADD", "content": "current evidence"}],
+        [{"type": "ADD", "nature": "event", "content": "current evidence", "evidence": ["person"]}],
         source="immediate",
         user_id="person-a",
         session_id="session-a",

@@ -50,7 +50,12 @@ class MemoryFormationService:
         review_counts: dict[str, int] | None = None,
         embedder: Any = None,
     ) -> list[FormationResult]:
-        if not isinstance(actions, list) or not (actions or subject_links or changes):
+        if not isinstance(actions, list):
+            return []
+        if source == "immediate":
+            # Only a review can change what we know about an object.
+            subject_links = changes = None
+        if not (actions or subject_links or changes):
             return []
         if self.conversation_db is not None and session_id:
             user_id = conversation_owner(self.conversation_db._get_conn(), user_id, session_id)
@@ -72,10 +77,14 @@ class MemoryFormationService:
                 )
             except Exception:
                 logger.warning("[MemoryFormation] Turn evidence lookup failed", exc_info=True)
+        if source == "immediate":
+            actions = self._episode_actions(actions, sources)
+            if not actions:
+                return []
         owner = MemoryScope.from_key(user_id)
         messages = list(review_messages or ())
         links = subject_links if isinstance(subject_links, list) else []
-        if source == "immediate" and (links or any(isinstance(a, dict) and "quote" in a for a in actions)):
+        if evidence_by_turn is None and any(isinstance(a, dict) and "quote" in a for a in actions):
             for ref in sources.get("person", ()):
                 message = self.conversation_db.get_user_message(int(ref[1]), session_id)
                 if message:
@@ -185,14 +194,9 @@ class MemoryFormationService:
                     continue
             try:
                 updates = self._revisions(revisions.get(key, []), local, review_candidates)
-                if updates and source == "immediate":
-                    # Stage even a correction to long-term memory in memories0:
-                    # the binding, new evidence and retirement share one commit.
-                    candidate = replace(candidate, retention="short_term")
                 if updates and (ids[key] != 1 or not candidate.meaning
                                 or candidate.meaning.nature != "belief"
-                                or candidate.operation != "ADD" or candidate.retention != "short_term"
-                                or (source == "immediate" and "quote" not in raw)):
+                                or candidate.operation != "ADD" or candidate.retention != "short_term"):
                     raise subjects.InvalidBinding("revision requires a unique evidenced ADD")
                 result = self.form(
                     candidate, source=source, user_id=user_id, session_id=session_id,
@@ -225,6 +229,22 @@ class MemoryFormationService:
                 if review_counts is not None:
                     review_counts["updated" if ok else "rejected"] += 1
         return results
+
+    @staticmethod
+    def _episode_actions(actions, sources):
+        """Reject old belief/edit instructions rather than relabel them as events."""
+        episodes = []
+        for action in actions:
+            if not isinstance(action, dict) or action.get("nature") not in (None, "event"):
+                continue
+            if str(action.get("operation") or action.get("type") or "ADD").upper() != "ADD":
+                continue
+            if sources or "evidence" in action:
+                # A real turn needs explicit evidence. WORK also uses execute_block
+                # but its legacy untyped ADD has no conversation to cite.
+                action = dict(action, nature="event")
+            episodes.append(action)
+        return episodes
 
     @staticmethod
     def _revisions(changes, local, candidates) -> tuple[Revision, ...]:
@@ -533,7 +553,7 @@ class MemoryFormationService:
         scope_type, scope_id = MemoryScope.from_key(user_id)
 
         retention = str(raw.get("retention") or "").strip().lower()
-        if source == "turn_batch_review":
+        if source == "turn_batch_review" or (source == "immediate" and raw.get("nature") == "event"):
             retention = "short_term"
         elif retention not in self.VALID_RETENTION:
             retention = "long_term" if source in self.LONG_TERM_SOURCES else "short_term"

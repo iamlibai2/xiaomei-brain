@@ -83,7 +83,8 @@ def test_long_turn_keeps_the_person_separate_from_the_reply_and_outputs(stores):
         {"content": "我说明了本次单据的进度", "self": True, "evidence": ["agent"]},
         {"content": "工具返回了核对结果", "evidence": ["tool_result:21"]},
         {"content": "结算草稿已生成", "evidence": ["artifact"]},
-    ], source="dialogue", session_id="s", turn_id="turn", user_id="alice")
+    ], source="immediate", session_id="s", turn_id="turn", user_id="alice")
+    assert {m["nature"] for m in short.list_active()} == {"event"}
     assert _links(db, fact.memory_id) == {("message", str(original))}
     assert _links(db, reply.memory_id) == {("message", str(answer))}
     assert reply.scope_id == "alice"
@@ -167,7 +168,8 @@ def test_immediate_person_evidence_does_not_change_group_ownership(stores):
     db.log("s", "assistant", "收到", "alice", metadata=meta)
     db.log("private", "user", "私聊内容", "alice", metadata=meta)
     extractor = MemoryExtractor(longterm_memory=long, conversation_db=db, formation_service=service)
-    action = {"content": "按实际签收数量结算", "evidence": ["person"], "self": True}
+    action = {"nature": "event", "content": "对方说按实际签收数量结算", "evidence": ["person"],
+              "quote": "按签收结算", "self": True}
     mid, = extractor.execute_block(json.dumps({"actions": [action]}), user_id="alice",
                                    session_id="s", turn_id="g")
     assert short.get_active(mid)["scope_id"] == "conversation:room"
@@ -176,9 +178,13 @@ def test_immediate_person_evidence_does_not_change_group_ownership(stores):
     assert not db.get_turn_evidence("s", "g", "conversation:elsewhere")
     second = db.log("s", "user", "确认按签收结算", "bob", metadata={"turn_id": "g2"})
     action.update(type="REINFORCE", target_memory_id=mid)
-    extractor.execute_block(json.dumps({"actions": [action]}), user_id="bob",
-                            session_id="s", turn_id="g2")
-    assert _links(db, mid) == {("message", str(first)), ("message", str(second))}
+    second_event = dict(nature="event", content="另一人确认按签收结算。",
+                        quote="确认按签收结算", evidence=["person"])
+    mid2, = extractor.execute_block(json.dumps({"actions": [action, second_event]}), user_id="bob",
+                                    session_id="s", turn_id="g2")
+    assert short.get_active(mid2)["scope_id"] == "conversation:room"
+    assert _links(db, mid) == {("message", str(first))}
+    assert _links(db, mid2) == {("message", str(second))}
     assert not short.recall("结算", person_id="alice")
 
 
@@ -335,7 +341,8 @@ def test_offline_evidence_repair_needs_explicit_source_and_only_changes_copy(sto
     first = db.log("s", "user", "以签收数量为准", "alice", metadata={"turn_id": "t"})
     bad = db.log("s", "assistant", "", "alice",
                  metadata={"turn_id": "t", "tool_calls": [{"id": "a"}]})
-    fact, = service.form_actions([{"content": "本项目按签收数量结算", "importance": 0.9}],
+    fact, = service.form_actions([{"content": "本项目按签收数量结算", "importance": 0.9,
+                                  "nature": "event", "evidence": ["person"]}],
                                  user_id="alice", source="immediate", session_id="s", turn_id="t")
     service.consolidate_for_dream()
     conn = db._get_conn()
