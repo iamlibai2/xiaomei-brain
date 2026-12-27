@@ -19,6 +19,7 @@ from __future__ import annotations
 # 仅用于复盘。实时对话保留原话依据，不决定对象边界或认知版本。
 _REVIEW_UNITS = """\
 - 经历（nature=event）：发生过什么。保留有意义的完整事件、决定或变化，不记一份回复摘要。可标本批唯一 id，如 e1。
+- 按原话区分发言人和行动者。自述保留发言人，转述保留实际行动者，不从关联对象或旧摘要猜身份。
 - 认知（nature=belief）：现在知道什么。写明 subject（具体对象及范围，可是人、项目、物品等）、aspect（单一事项）、basis（stated 明确告知、observed 观察、calculated 计算）。正文须能脱离对话独立理解。
 - 已识别的同一对象可另填 subject_id（复制材料中 s: 开头的对象编号，不是记忆编号），subject 仍写具体称谓。无编号时保留完整名称和限定范围。明确是同名新对象填 new；仅有临时指代或不能确定是哪一个填 unresolved，不猜编号。称谓相似不是同一对象的证据。
 - 人和独立变化的事物分别建对象，用一条 belief 表达关系，不把人名拼进事项名称，不另记反向关系。关系必须由对方直接陈述（stated、evidence=["person"]），同时填 evidence_turn_ids 和 quote。quote 照抄能说明关系的连续原话，不要把整理后的对象名称写回引文。仅同时提到、否定或猜测不建肯定关系。引用本批前一条认知的主对象用 @加该条唯一 id。
@@ -74,7 +75,7 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """回顾和{user_name}的对话，从原话�
 输出前逐项检查：一个 aspect 只对应一个可独立变更的值或判断；结论写清对象，历史过程留在经历中。对照新旧结论，数值或依据已变时，不要把互斥说法当成两个独立现状。计算前提有误，旧的计算结论也要纠正。只保存有后续价值的结果；不重复保存中间计算、“对话没提供”或只约束本次对话的指令。
 只输出 JSON，下面仅示范结构，不复用示例的内容和编号：
 {{"actions":[
-  {{"operation":"ADD","nature":"event","id":"e1","content":"负责人确认春季展览改至5月8日，在北馆举办。","evidence_turn_ids":["T1"],"evidence":["person"]}},
+  {{"operation":"ADD","nature":"event","id":"e1","content":"春季展览改至5月8日，在北馆举办。","evidence_turn_ids":["T1"],"evidence":["person"]}},
   {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"开幕日期","basis":"stated","content":"春季展览改为5月8日开幕。","supersedes":["m0:7"],"supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"]}},
   {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"场馆","basis":"stated","content":"此前记错，春季展览在北馆举办。","corrects":["m1:3"],"supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"]}},
   {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"策划人","related_subject":"许宁","basis":"stated","content":"春季展览由许宁策划。","evidence_turn_ids":["T2"],"evidence":["person"],"quote":"这次春展请许宁来策划。"}}
@@ -153,7 +154,8 @@ MEMORY_DECISION_PROMPT = """\
 ## 记忆决策
 
 先正常回答{user_name}。仅当本轮有值得记住的新经历时，在最终答复末尾另起一行写：
-<MEMORY>{{"actions":[{{"type":"ADD","nature":"event","content":"负责人告知春展改期至5月8日。","evidence":["person"],"quote":"春展改期至5月8日"}}]}}</MEMORY>
+<MEMORY>{{"actions":[{{"type":"ADD","nature":"event","content":"春展改期至5月8日。","evidence":["person"],"quote":"春展改期至5月8日"}}]}}</MEMORY>
+写清谁做了什么。{user_name}自述的“我”用其名字记录，转述按原话区分发言人和行动者；不明时不猜姓名或职务。摘录尽量保留主语和动作。
 一件事简记一条，保留明确的时间、决定、变化和未决条件。前文仅用来理解指代，不重复旧事，不记一次性要求、操作流水或猜测。明确目标加 tag="目标"，特别重要或明确嘱托记住的经历可加 importance=0.9。
 evidence 只选本轮直接来源：person（quote 摘连续原话）、agent（自己的话）、tool_result（工具结果）、artifact（产物）。多份输出用 tool_result:调用ID 或 artifact:产物ID。复述不算确认，计划不算完成。
 """

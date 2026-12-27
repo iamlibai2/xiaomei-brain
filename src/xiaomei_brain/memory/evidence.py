@@ -167,8 +167,12 @@ def _project(row: sqlite3.Row, *, group: bool, person_id: str, limit: int) -> di
         item["truncated"] = True
     if source == "tool_result":
         item["tool"] = row["tool_name"]
-    if group and source == "person":
-        item["speaker"] = "当前发言人" if row["user_id"] == person_id else "群内其他发言人"
+    if source == "person":
+        if group:
+            item["speaker"] = "当前发言人" if row["user_id"] == person_id else "群内其他发言人"
+        else:
+            name = (row["speaker_name"] or "").strip()
+            item["speaker"] = name if name and name != row["user_id"] else "当前发言人"
     return item
 
 
@@ -229,7 +233,7 @@ def _collect(conn: sqlite3.Connection, params: dict, person_id: str, results: di
     # Rank identifiers first: don't sort/copy potentially large tool outputs.
     rows = conn.execute(f"""
         SELECT r.*, m.user_id, m.role, m.tool_name, substr(m.content,1,16384) AS content,
-               a.name, a.artifact_id
+               a.name, a.artifact_id, p.display_name AS speaker_name
         FROM (
             SELECT l.ref, l.evidence_type, m.id AS mid, a.id AS aid,
                    COALESCE(m.created_at, a.updated_at) AS stamp,
@@ -240,6 +244,7 @@ def _collect(conn: sqlite3.Connection, params: dict, person_id: str, results: di
             {_SOURCES}
             GROUP BY l.ref, l.evidence_type, l.evidence_id
         ) r LEFT JOIN messages m ON m.id = r.mid LEFT JOIN artifacts a ON a.id = r.aid
+        LEFT JOIN persons p ON :group=0 AND m.role='user' AND p.person_id=m.user_id
         WHERE r.n <= :limit ORDER BY r.n
     """, {**params, "limit": _MAX_SOURCES + 1})
     remaining = {ref: 12000 // len(results) for ref in results}

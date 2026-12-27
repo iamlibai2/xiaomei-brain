@@ -49,6 +49,21 @@ def lookup(registry, *refs, person="alice", session="new"):
     return {m["ref"]: m for m in json.loads(output)["memories"]}
 
 
+def test_private_speaker_follows_original_message_not_the_subject(case):
+    db, people, service, registry = case
+    quote = "小林说他已经确认了，我刚跟场馆复核。"
+    db.log("old", "user", quote, "alice", metadata={"turn_id": "t"})
+    fact, = service.form_actions([{"content": "小林确认了场馆", "evidence": ["person"]}],
+                                 source="dialogue", user_id="alice", session_id="old", turn_id="t")
+    ref = f"m0:{fact.memory_id}"
+    assert lookup(registry, ref)[ref]["sources"][0]["speaker"] == "当前发言人"
+    people.create_person("小周", person_id="alice")
+    source, = lookup(registry, ref)[ref]["sources"]
+    assert source["source"] == "person" and source["speaker"] == "小周"
+    assert source["text"] == quote
+    assert not lookup(registry, ref, person="bob", session="private")[ref]["sources"]
+
+
 def test_agent_can_check_a_quote_without_dynamic_prefetch(case):
     from xiaomei_brain.agent.core import Agent
     from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_short_term_memories
@@ -135,7 +150,8 @@ def test_same_number_in_two_memory_layers_and_legacy_reference(case):
 
 
 def test_promoted_quote_is_not_the_tool_calculation(case):
-    db, _, service, registry = case
+    db, people, service, registry = case
+    people.create_person("小周", person_id="alice")
     meta = {"turn_id": "t"}
     quote = "折弯另结，差的73元抹零。"
     db.log("old", "user", quote, "alice", metadata=meta)
@@ -158,6 +174,9 @@ def test_promoted_quote_is_not_the_tool_calculation(case):
     assert list(out) == refs
     original, = out[parent]["sources"]
     assert original["source"] == "person" and original["text"] == quote
+    assert original["speaker"] == "小周"
+    assert "speaker" not in out[short]["sources"][0]
+    assert "speaker" not in out[refs[2]]["sources"][0]
     assert out[short]["sources"][0]["tool"] == "calc"
     assert "144米" in out[short]["sources"][0]["text"]
     assert out[refs[2]]["sources"][0]["source"] == "agent"
@@ -173,6 +192,7 @@ def test_promoted_quote_is_not_the_tool_calculation(case):
 
 def test_group_not_speaker_and_revoked_sessions(case):
     db, people, service, registry = case
+    people.create_person("小周", person_id="alice")
     db.log("group", "user", "同意分开发货", "alice", metadata={"turn_id": "t"})
     fact, = service.form_actions([
         {"content": "同意将两批材料分开发货", "evidence": ["person"]},
@@ -180,6 +200,7 @@ def test_group_not_speaker_and_revoked_sessions(case):
     ref = f"m0:{fact.memory_id}"
     found = lookup(registry, ref, person="bob", session="group")
     assert found[ref]["sources"][0]["speaker"] == "群内其他发言人"
+    assert lookup(registry, ref, session="group")[ref]["sources"][0]["speaker"] == "当前发言人"
     assert not lookup(registry, ref, session="other")[ref]["sources"]
     assert not lookup(registry, ref)[ref]["sources"]
     people.ensure_session("same-room", "conversation", "group")
