@@ -18,7 +18,7 @@ from typing import Any
 
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
 from .evidence import memory_ref, person_evidence_time
-from .evolution import revise_belief
+from .evolution import Revision, revise_belief
 from . import subjects
 from .recall import expand, reply_only
 from .scope import WORLD, MemoryScope, conversation_owner
@@ -181,7 +181,6 @@ class TurnBatchMemoryReviewer:
             "DELETE": "deleted",
         }
         pending = []
-        visible_ids = {f"s:{sid}" for sid in subjects.ids_for(list(candidates.values()), scope)}
         for raw in actions:
             if not isinstance(raw, dict):
                 counts["rejected"] += 1
@@ -194,14 +193,25 @@ class TurnBatchMemoryReviewer:
             if operation not in labels:
                 counts["rejected"] += 1
                 continue
-            if raw.get("subject_id") and raw["subject_id"] not in ("new", "unresolved", *visible_ids):
-                raw["subject_id"] = "unresolved"
             pending.append(raw)
+        # New beliefs and revisions are written together; known pairs can
+        # still be reviewed even if this batch contains no new actions.
+        local_ids = {a["id"] for a in pending if isinstance(a.get("id"), str)
+                     and a["id"] and ":" not in a["id"]}
+        inline, existing = [], []
+        for change in changes:
+            if (isinstance(change, dict) and isinstance(change.get("new"), str)
+                    and change["new"] in local_ids):
+                inline.append(change)
+            else:
+                existing.append(change)
         # Similarity ranks candidates for the whole conversation, not individual
         # decisions. Keep ADD separate and resolve local links across this batch.
         results = self.formation.form_actions(
             pending, source="turn_batch_review", user_id=owner, session_id=session_id,
             evidence_by_turn=evidence_by_turn, allowed_target_ids=allowed_target_ids,
+            subject_links=links, changes=inline, review_candidates=candidates,
+            review_messages=batch["messages"], review_counts=counts,
             allowed_support_refs={
                 ref for ref, item in candidates.items() if item.get("nature") == "event"
             },
@@ -212,25 +222,8 @@ class TurnBatchMemoryReviewer:
             counts[labels[result.operation]] += 1
             memory_ids.append(result.memory_id)
 
-        if links:
-            conn = self.short_term._get_conn()
-            local = self.formation.local_refs(results)
-            available = dict(candidates)
-            for key, ref in local.items():
-                if ref and (added := self.short_term.get_active(int(ref[3:]))):
-                    subjects.describe(conn, [added])
-                    available[key] = added
-            for link in links:
-                if isinstance(link, dict) and isinstance(link.get("subject_id"), str):
-                    target = available.get(link["subject_id"])
-                    if target and len(target.get("subjects", ())) == 1:
-                        link = dict(link, subject_id=target["subjects"][0]["id"])
-                if subjects.review_link(conn, scope, link, available, batch["messages"]):
-                    counts["updated"] += 1
-                else:
-                    counts["rejected"] += 1
-        if changes:
-            self._apply_changes(changes, candidates, self.formation.local_refs(results),
+        if existing:
+            self._apply_changes(existing, candidates, self.formation.local_refs(results),
                                 batch, scope, counts)
 
         self.db.advance_memory_review_checkpoint(
@@ -288,12 +281,15 @@ class TurnBatchMemoryReviewer:
                 continue
             if new not in stamps:
                 stamps[new] = person_evidence_time(conn, owner.id, new, originals)
-            pairs.append((old, new, change.get("relation")))
+            pairs.append((new, Revision(old, change.get("relation"), change.get("same_aspect_reason", ""))))
         # Apply A->B before B->C even when the model lists the latest change first.
-        for old, new, relation in sorted(pairs, key=lambda pair: stamps[pair[1]] or 0):
-            if revise_belief(conn, owner, old, new, relation, originals):
+        for new, revision in sorted(pairs, key=lambda pair: stamps[pair[0]] or 0):
+            try:
+                with subjects.writing(conn):
+                    revise_belief(conn, owner, new, (revision,), originals)
                 counts["updated"] += 1
-            else:
+            except subjects.InvalidBinding as exc:
+                logger.info("[MemoryReview] revision rejected: %s", exc)
                 counts["rejected"] += 1
 
     @staticmethod

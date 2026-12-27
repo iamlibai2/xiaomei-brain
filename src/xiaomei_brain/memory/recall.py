@@ -70,14 +70,12 @@ def focus_subjects(items: list[dict], query: str) -> list[dict]:
 
 def _related_claims(items):
     """Co-present nearby facets without deciding they contradict each other."""
-    subjects = {}
+    groups = {}
     for m in items:
         if m.get("nature") == "belief":
-            identities = m.get("subjects")
-            key = (m["scope_type"], m["scope_id"],
-                   identities[0]["id"] if identities else _compact(m["subject"]))
-            subjects.setdefault(key, []).append(m)
-    for values in subjects.values():
+            key = (m["scope_type"], m["scope_id"], subjects.primary_ref(m) or _compact(m["subject"]))
+            groups.setdefault(key, []).append(m)
+    for values in groups.values():
         for index, a in enumerate(values):
             for b in values[:index]:
                 x, y = _compact(a["aspect"]), _compact(b["aspect"])

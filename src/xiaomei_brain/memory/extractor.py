@@ -338,7 +338,7 @@ class MemoryExtractor:
         # 尝试直接解析
         try:
             data = json.loads(block)
-            if isinstance(data, dict) and ("actions" in data or "relations" in data):
+            if isinstance(data, dict) and any(k in data for k in ("actions", "relations", "subject_links")):
                 return data
         except json.JSONDecodeError:
             pass
@@ -414,6 +414,8 @@ class MemoryExtractor:
         if formation_service is not None:
             results = formation_service.form_actions(
                 parsed.get("actions", []) if isinstance(parsed, dict) else [],
+                subject_links=parsed.get("subject_links") if source == "immediate" else None,
+                changes=parsed.get("changes") if source == "immediate" else None,
                 source=source,
                 user_id=user_id,
                 session_id=session_id,
@@ -980,7 +982,7 @@ class MemoryExtractor:
         try:
             import json
             data = json.loads(block_clean)
-            if isinstance(data, dict) and ("actions" in data or "relations" in data):
+            if isinstance(data, dict) and any(k in data for k in ("actions", "relations", "subject_links")):
                 return self._execute_actions(
                     memory_block,
                     source="immediate",

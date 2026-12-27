@@ -68,6 +68,250 @@ def run_review(case, turns=1, **response):
     return result, llm.chat.call_args.kwargs["messages"][0]["content"]
 
 
+def immediate(case, tid, text, actions, **extra):
+    db, _, extractor = case
+    turn(db, tid, text)
+    return extractor.execute_block(json.dumps(dict(actions=actions, **extra), ensure_ascii=False),
+                                   user_id="alice", session_id="a", turn_id=tid)
+
+
+def test_separate_person_two_orders_and_one_correction(case):
+    db, service, _ = case
+    conn = db._get_conn()
+    store = service.short_term
+    seller = dict(operation="alias", subject="林远舟", alias="老帆", quote="林远舟就是老帆")
+    order = dict(BELIEF, subject="南棚屋面板", aspect="订货人", related_subject="林远舟",
+                 content="南棚屋面板订货人是林远舟。", quote="他订了南棚屋面板")
+    assert immediate(case, "1", "林远舟就是老帆。他订了南棚屋面板。", [order],
+                     subject_links=[seller]) == [1]
+    person, = subjects.subject_ids(conn, ALICE, "林远舟")
+    assert subjects.subject_ids(conn, ALICE, "老帆") == [person]
+    assert conn.execute("SELECT evidence_id FROM subject_aliases").fetchone()[0] == 1
+    south, = subjects.subject_ids(conn, ALICE, "南棚屋面板")
+    assert south != person
+    amount = dict(BELIEF, subject="南棚屋面板", aspect="签收量", content="南棚签收112米。",
+                  quote="签收了112米")
+    assert immediate(case, "2", "南棚这笔按签收量结算，签收了112米。", [
+        dict(BELIEF, subject="南棚屋面板", aspect="结算口径", id="basis",
+             content="南棚按签收量结算。", quote="按签收量结算"),
+        dict(amount, subject_id="@basis")]) == [2, 3]
+    assert immediate(case, "3", "老帆又订了北库的，另算。", [
+        dict(order, subject="北库屋面板", related_subject="老帆", content="北库屋面板由老帆订购。",
+             quote="老帆又订了北库的")]) == [4]
+    north, = subjects.subject_ids(conn, ALICE, "北库屋面板")
+    assert conn.execute("SELECT count(*) FROM subjects").fetchone()[0] == 3
+    first, second = (store.get_active(i) for i in (1, 4))
+    subjects.describe(conn, [first, second])
+    for item, primary in ((first, south), (second, north)):
+        assert subjects.primary_ref(item) == f"s:{primary}"
+        assert subjects.endpoints(conn, item["memory_uid"]) == (primary, person)
+        assert "老帆" in subjects.label(item)
+    assert not subjects.same_object(conn, ALICE, first["memory_uid"], second["memory_uid"])
+    change = dict(old="m0:3", new="new", relation="corrects")
+    assert immediate(case, "4", "南棚签收量刚才报错了，应该是110米。", [
+        dict(amount, content="南棚签收110米。", id="new", quote="应该是110米")],
+        changes=[change]) == [5]
+    assert {m["id"] for m in store.list_active()} == {1, 2, 4, 5}
+    assert subjects.endpoints(conn, store.get_active(5)["memory_uid"]) == (south, None)
+    old, new = read_evidence(conn, "alice", "a", ["m0:3", "m0:5"])["memories"]
+    assert old["state"] == "corrected" and "112米" in old["sources"][0]["text"]
+    assert new["changes"] == [{"relation": "corrects", "old": "m0:3"}]
+    assert "110米" in new["sources"][0]["text"]
+    assert not service.form_actions([amount], source="immediate", user_id="alice",
+                                    session_id="a", turn_id="2")
+    assert {m["id"] for m in store.list_active()} == {1, 2, 4, 5}
+
+
+def test_review_alias_evidence_relation_and_mentions_survive_promotion(case):
+    db, service, _ = case
+    conn = db._get_conn()
+    turn(db, "1", "吴维就是小吴。只在本条答复中用英文。")
+    turn(db, "2", "小吴负责二号机巡检。")
+    turn(db, "3", "本周的巡检表已经发出。")
+    assignment = dict(BELIEF, id="r", subject="二号机巡检", aspect="负责人",
+                      related_subject="小吴", content="二号机巡检由小吴负责。",
+                      quote="小吴负责二号机巡检", evidence_turn_ids=["T2"], importance=0.9)
+    result, _ = run_review(case, 3, actions=[
+        assignment,
+        dict(assignment, id="wrong", evidence_turn_ids=["T1"], subject="三号机巡检"),
+        dict(BELIEF, lifetime="task", content="对方要求用英文答复。", evidence_turn_ids=["T1"]),
+        dict(EVENT, content="小吴接手了二号机巡检。", evidence_turn_ids=["T2"]),
+    ], subject_links=[
+        dict(operation="alias", subject="吴维", alias="小吴", quote="吴维就是小吴"),
+        dict(operation="bind", subject_id="r", memory="e1", quote="小吴负责二号机巡检"),
+    ])
+    assert (result.added, result.updated, result.rejected) == (2, 2, 2)
+    assert not subjects.subject_ids(conn, ALICE, "三号机巡检")
+    assert conn.execute("SELECT evidence_id FROM subject_aliases").fetchone()[0] == 1
+    rows = conn.execute("SELECT role, evidence_id FROM memory_subjects ORDER BY rowid")
+    assert list(map(tuple, rows)) == [("primary", 3), ("related", 3), ("mention", 3)]
+    assert service.consolidate_for_dream()["created"] == 1
+    item = dict(conn.execute("SELECT * FROM memories WHERE id=1").fetchone())
+    subjects.describe(conn, [item])
+    assert [obj["name"] for obj in item["subjects"]] == ["二号机巡检", "吴维"]
+    assert item["subjects"][1]["role"] == "related"
+    assert item["subjects"][1]["aliases"] == ["小吴"]
+
+
+def test_reassign_one_relationship_without_overwriting_other_roles_or_orders(case):
+    db, service, _ = case
+    conn = db._get_conn()
+    first = dict(BELIEF, subject="一号机", aspect="负责人", related_subject="王斌",
+                 quote="一号机由王斌负责", content="一号机负责人为王斌。")
+    assert immediate(case, "1", "一号机由王斌负责，他也是检验人，二号机也由王斌负责。", [
+        first, dict(first, aspect="检验人", content="一号机检验人为王斌。", quote="他也是检验人"),
+        dict(first, subject="二号机", content="二号机负责人为王斌。", quote="二号机也由王斌负责"),
+    ]) == [1, 2, 3]
+    replacement = dict(first, id="new", related_subject="王菲", quote="一号机负责人换成王菲",
+                       content="一号机负责人为王菲。")
+    change = dict(new="new", relation="supersedes")
+    for old in ("m0:3", "m0:2"):
+        assert immediate(case, "wrong" + old, replacement["quote"], [replacement],
+                         changes=[dict(change, old=old)]) == []
+        assert not subjects.subject_ids(conn, ALICE, "王菲")
+        assert {m["id"] for m in service.short_term.list_active()} == {1, 2, 3}
+    assert immediate(case, "4", replacement["quote"], [replacement],
+                     changes=[dict(change, old="m0:1")]) == [4]
+    active = {m["id"]: m for m in service.short_term.list_active()}
+    assert set(active) == {2, 3, 4}
+    subjects.describe(conn, list(active.values()))
+    assert [active[i]["subjects"][1]["name"] for i in (2, 3, 4)] == ["王斌", "王斌", "王菲"]
+
+
+def test_only_alias_and_relationships_do_not_cross_owners(case):
+    db, service, extractor = case
+    conn = db._get_conn()
+    alias = dict(operation="alias", subject="林远舟", alias="老帆", quote="林远舟就是老帆")
+    turn(db, "1", alias["quote"])
+    extractor.execute_block(json.dumps({"subject_links": [alias]}),
+                            user_id="alice", session_id="a", turn_id="1")
+    person, = subjects.subject_ids(conn, ALICE, "老帆")
+    assert not service.short_term.list_active()
+    fact = dict(BELIEF, aspect="订货人", related_subject="林远舟", quote="林远舟订了材料",
+                content="林远舟订了材料。")
+    for sid, owner in (("b", "bob"), ("g", "conversation:room")):
+        turn(db, "2", fact["quote"], sid=sid, person="bob")
+        args = dict(source="immediate", user_id="bob", session_id=sid, turn_id="2")
+        assert not service.form_actions([
+            dict(fact, related_subject_id=f"s:{person}"), dict(fact, subject_id=f"s:{person}"),
+            dict(fact, quote="我记录了这次确认"), dict(fact, evidence=["agent"]),
+            dict(fact, related_subject=fact["subject"]), dict(fact, related_subject_id="@missing"),
+            dict(fact, lifetime="task"),
+        ], subject_links=[alias], **args)
+        scope = MemoryScope.from_key(owner)
+        assert not subjects.subject_ids(conn, scope, fact["subject"])
+        assert not subjects.subject_ids(conn, scope, "老帆")
+        assert service.form_actions([fact], **args)
+        assert person not in subjects.subject_ids(conn, scope, "林远舟")
+
+
+def test_revision_rollback_preserves_long_term_evidence_and_allows_retry(case):
+    db, service, _ = case
+    original = dict(BELIEF, subject="展会", aspect="地点", quote="地点北馆",
+                    content="展会地点为北馆。", retention="long_term")
+    assert immediate(case, "1", "地点北馆", [original]) == [1]
+    change = dict(old="m1:1", new="b", relation="corrects")
+    action = dict(original, id="b", content="展会地点为南馆。", quote="地点应为南馆")
+    turn(db, "2", action["quote"])
+    args = dict(user_id="alice", session_id="a", turn_id="2", source="immediate", changes=[change])
+    conn = service.short_term._get_conn()
+    conn.execute("""CREATE TEMP TRIGGER fail_retirement BEFORE UPDATE OF status ON memories
+                    BEGIN SELECT RAISE(ABORT, 'simulate failed retirement'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="failed retirement"):
+        service.form_actions([action], **args)
+    conn.execute("DROP TRIGGER fail_retirement")
+    assert not conn.in_transaction
+    assert not conn.execute("SELECT id FROM memories0").fetchall()
+    assert not conn.execute("SELECT * FROM memory_links").fetchall()
+    assert conn.execute("SELECT status FROM memories").fetchone()[0] == "active"
+    assert conn.execute("SELECT COUNT(*) FROM memory_subjects").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM memory_evidence_links").fetchone()[0] == 1
+    assert service.form_actions([action], **args)[0].memory_id == 1
+    service.form_actions([action], **args)
+    assert not service.form_actions([original], source="immediate", user_id="alice",
+                                    session_id="a", turn_id="1")
+    assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
+    assert conn.execute("SELECT reinforcement_count FROM memories0").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM memory_links").fetchone()[0] == 1
+
+
+def test_replay_new_relation_wrong_name_and_rebinding_keep_direction(case):
+    db, service, _ = case
+    conn = db._get_conn()
+    statement = "许宁策划春展，秋展尚未布置。"
+    relation = dict(BELIEF, subject="春展", subject_id="new", aspect="策划人",
+                    related_subject="许宁", related_subject_id="new",
+                    content="春展的策划人是许宁。", quote="许宁策划春展")
+    turn(db, "1", statement)
+    args = dict(source="immediate", user_id="alice", session_id="a", turn_id="1")
+    for _ in range(2):
+        assert service.form_actions([relation], **args)[0].memory_id == 1
+    assert conn.execute("SELECT count(*) FROM subjects").fetchone()[0] == 2
+    assert not service.form_actions([
+        dict(relation, related_subject="罗兰", related_subject_id="s:2"),
+        dict(relation, related_subject="罗兰"),
+        dict(relation, subject="秋展", subject_id="s:1"),
+    ], **args)
+    assert service.form_actions([dict(BELIEF, subject="秋展", aspect="进度", content="秋展尚未布置。")],
+                                **args)[0].memory_id == 2
+    turn(db, "2", "许宁策划的是秋展，刚才写错了。")
+    result, _ = run_review(case, 2, subject_links=[
+        dict(operation="bind", memory="m0:1", subject_id="s:3", quote="许宁策划的是秋展"),
+        dict(operation="bind", memory="m0:1", subject_id="s:2", quote="许宁策划的是秋展")])
+    assert (result.updated, result.rejected) == (1, 1)
+    order = service.short_term.get_active(1)
+    assert subjects.endpoints(conn, order["memory_uid"]) == (3, 2)
+    subjects.describe(conn, [order])
+    assert subjects.primary_ref(order) == "s:3"
+    assert order["subjects"][1]["name"] == "许宁"
+    assert order["subject"] == "春展"  # original wording remains auditable
+
+
+def test_legacy_bindings_get_no_guessed_role_or_rewritten_evidence():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("""CREATE TABLE memory_subjects (
+            memory_uid TEXT, subject_id INTEGER, evidence_id INTEGER, created_at REAL,
+            retired_at REAL, retired_by INTEGER)""")
+        conn.execute("INSERT INTO memory_subjects VALUES ('legacy', 7, 15, 100, NULL, NULL)")
+        subjects.ensure_roles(conn)
+        subjects.ensure_roles(conn)
+        assert conn.execute("SELECT * FROM memory_subjects").fetchone() == (
+            "legacy", 7, 15, 100, None, None, None)
+        assert subjects.endpoints(conn, "legacy") == (7, None)
+        conn.execute("INSERT INTO memory_subjects VALUES ('legacy', 8, 16, 101, NULL, NULL, NULL)")
+        assert subjects.endpoints(conn, "legacy") == (None, None)
+
+
+def test_review_separates_report_from_confirmation_and_does_not_use_alias_in_content(case):
+    db, service, _ = case
+    turn(db, "1", "林远舟就是老帆。他订了南棚屋面板。")
+    turn(db, "2", "厂家暂报116米，还没有签字。")
+    turn(db, "3", "南棚现场实际签收112米。只在此次答复中列三项。")
+    item = dict(BELIEF, subject="南棚屋面板", aspect="现场签收量")
+    result, _ = run_review(case, 3, actions=[
+        dict(item, id="o", aspect="订货人", related_subject="林远舟", evidence_turn_ids=["T1"],
+             quote="他订了南棚屋面板", content="林远舟订购了南棚屋面板。"),
+        dict(EVENT, content="厂家暂报南棚屋面板116米。", quote="厂家暂报116米",
+             evidence_turn_ids=["T2"]),
+        dict(item, id="p", subject_id="@o", state="pending", evidence_turn_ids=["T2"],
+             quote="还没有签字", content="南棚实际签收量尚未确定。", supported_by=["e1"]),
+        dict(item, id="b", subject_id="@o", evidence_turn_ids=["T3"],
+             quote="现场实际签收112米", content="南棚现场实际签收112米。"),
+        dict(item, subject_id="@o", evidence_turn_ids=["T3"], lifetime="task",
+             content="以后回复列三项。", quote="只在此次答复中列三项"),
+    ], subject_links=[dict(operation="alias", subject="林远舟", alias="老帆", quote="林远舟就是老帆")],
+       changes=[dict(old="p", new="b", relation="supersedes")])
+    assert (result.added, result.updated, result.rejected) == (4, 2, 1)
+    active = service.short_term.list_active()
+    assert {m["id"] for m in active} == {1, 2, 4}
+    assert all("老帆" not in m["content"] for m in active)
+    assert all("116" not in m["content"] for m in active if m["nature"] == "belief")
+    report, old, actual = read_evidence(db._get_conn(), "alice", "a",
+                                        ["m0:2", "m0:3", "m0:4"])["memories"]
+    assert "116米" in report["sources"][0]["text"] and old["state"] == "superseded"
+    assert len(actual["sources"]) == 1 and "112米" in actual["sources"][0]["text"]
+
+
 def test_review_and_recall_collect_other_facets_even_outside_both_top_k(case):
     from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _meaning_label
 
@@ -99,7 +343,9 @@ def test_review_and_recall_collect_other_facets_even_outside_both_top_k(case):
     store.find_similar = Mock(return_value=[])
     new = f"m0:{records[1].memory_id}"
     result, prompt = run_review(case, 3, changes=[
-        dict(old=ref, new=new, relation="supersedes") for ref in ("m0:2", "m0:3")
+        dict(old=ref, new=new, relation="supersedes",
+             same_aspect_reason="两条都是这笔折弯件待核的实际签收量，已由双方回单确认。")
+        for ref in ("m0:2", "m0:3")
     ])
     assert "m0:3 nature=belief" in prompt and "m1:1 nature=belief" in prompt
     assert "数量未定" in prompt and "对象=s:1" in prompt
@@ -158,6 +404,9 @@ def test_alias_needs_the_named_persons_words_and_survives_dream(case):
     assert result.updated == 1 and not subjects.subject_ids(conn, ALICE, "老张")
     record = conn.execute("SELECT evidence_id,retired_by FROM subject_aliases").fetchone()
     assert tuple(record) == (1, 3)
+    service.form_actions([], turn_id="1", subject_links=[
+        dict(operation="alias", subject="张建国", alias="老张", quote=statement)], **args)
+    assert not subjects.subject_ids(conn, ALICE, "老张")
 
 
 def test_ambiguous_alias_and_rebinding_keep_original_evidence(case):
@@ -633,7 +882,9 @@ def test_review_closes_earlier_claims_without_rewriting_experiences(case):
                          turn_id="3", **args)
     service.short_term.find_similar = Mock(return_value=[])
     result = review_changes(case, [
-        dict(old=ref, new="m0:4", relation="supersedes") for ref in ("m0:2", "m0:3")
+        dict(old=ref, new="m0:4", relation="supersedes",
+             same_aspect_reason="两项都是第一车主体货款尾款是否仍未结清，不含附件。")
+        for ref in ("m0:2", "m0:3")
     ], turns=3)
     assert (result.updated, result.added, result.rejected) == (2, 0, 0)
     assert {m["id"] for m in service.short_term.recall("货款", person_id="alice")} == {1, 4, 5}

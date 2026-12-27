@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter, defaultdict
 from dataclasses import replace
 from typing import Any
 
 from .models import FormationResult, MemoryCandidate
 from .policies import retention_seconds
 from ..evidence import memory_ref
-from ..evolution import Meaning, link_support
+from .. import subjects
+from ..evolution import Meaning, Revision, link_support
 from ..recall import reply_only
 from ..short_term import ShortTermMemoryCandidate, ShortTermMemoryStore
 from ..scope import MemoryScope, conversation_owner
@@ -41,9 +43,14 @@ class MemoryFormationService:
         evidence_by_turn: dict[str, tuple[tuple[str, str], ...]] | None = None,
         allowed_target_ids: set[int] | None = None,
         allowed_support_refs: set[str] | None = None,
+        subject_links: list[dict] | None = None,
+        changes: list[dict] | None = None,
+        review_candidates: dict[str, dict] | None = None,
+        review_messages: list[dict] | None = None,
+        review_counts: dict[str, int] | None = None,
         embedder: Any = None,
     ) -> list[FormationResult]:
-        if not actions:
+        if not isinstance(actions, list) or not (actions or subject_links or changes):
             return []
         if self.conversation_db is not None and session_id:
             user_id = conversation_owner(self.conversation_db._get_conn(), user_id, session_id)
@@ -65,30 +72,61 @@ class MemoryFormationService:
                 )
             except Exception:
                 logger.warning("[MemoryFormation] Turn evidence lookup failed", exc_info=True)
-        person_text: dict[tuple[str, str], str] = {}
-        if source == "immediate" and any(isinstance(a, dict) and "quote" in a for a in actions):
+        owner = MemoryScope.from_key(user_id)
+        messages = list(review_messages or ())
+        links = subject_links if isinstance(subject_links, list) else []
+        if source == "immediate" and (links or any(isinstance(a, dict) and "quote" in a for a in actions)):
             for ref in sources.get("person", ()):
                 message = self.conversation_db.get_user_message(int(ref[1]), session_id)
                 if message:
-                    person_text[ref] = message["content"]
+                    messages.append(message)
+        person_text = {("message", str(m["id"])): m["content"] or ""
+                       for m in messages if m["role"] == "user"}
+        # Independent aliases may be the only information in a turn. Resolve them
+        # before claims so a new name and its alias refer to the same identity.
+        deferred = []
+        for link in links:
+            if isinstance(link, dict) and "subject_id" not in link and "subject" in link:
+                ok = subjects.review_link(self.short_term._get_conn(), owner, link, {}, messages)
+                if review_counts is not None:
+                    review_counts["updated" if ok else "rejected"] += 1
+            else:
+                deferred.append(link)
+        ids = Counter(a["id"] for a in actions if isinstance(a, dict) and
+                      isinstance(a.get("id"), str) and a["id"] and ":" not in a["id"])
+        referenced = {ref[1:] for a in actions if isinstance(a, dict)
+                      for ref in (a.get("subject_id"), a.get("related_subject_id"))
+                      if isinstance(ref, str) and ref.startswith("@")}
+        local = {}
+        revisions = defaultdict(list)
+        for change in changes if isinstance(changes, list) else ():
+            if not isinstance(change, dict) or not isinstance(change.get("new"), str):
+                continue
+            revisions[change["new"]].append(change)
+            if isinstance(change.get("old"), str):
+                referenced.add(change["old"])
         for raw in actions:
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or raw.get("lifetime", "ongoing") != "ongoing":
+                continue
+            key = raw.get("id") if isinstance(raw.get("id"), str) else ""
+            raw = self._resolve_subjects(raw, local, review_candidates, owner)
+            if raw is None:
                 continue
             evidence = self._evidence_for_action(
                 raw,
                 evidence_by_turn=evidence_by_turn,
                 sources=sources,
             )
-            if source == "immediate" and "quote" in raw:
+            if "quote" in raw:
                 # A quote can narrow the authorized Turn, never search older messages.
                 quote = raw["quote"]
                 if not isinstance(quote, str) or not quote.strip():
                     continue
                 matches = {ref for ref in evidence if quote.strip() in person_text.get(ref, "")}
-                if not matches:
-                    logger.warning("[MemoryFormation] skipped quote absent from current person input")
+                if len(matches) != 1:
+                    logger.warning("[MemoryFormation] quote has no unique person source")
                     continue
-                evidence = tuple(r for r in evidence if r not in sources.get("person", ()) or r in matches)
+                evidence = tuple(r for r in evidence if r not in person_text or r in matches)
             if evidence_by_turn is not None and not evidence:
                 logger.warning(
                     "[MemoryFormation] rejected review action without valid evidence turns",
@@ -104,6 +142,19 @@ class MemoryFormationService:
             )
             if candidate is None:
                 continue
+            if candidate.meaning and candidate.meaning.nature == "belief":
+                meaning = candidate.meaning
+                original = [r for r in evidence if r in person_text]
+                if meaning.related_subject and (
+                        meaning.basis != "stated" or "quote" not in raw
+                        or len(original) != 1 or owner.kind != "person"
+                        or not subjects.stated_target(self.short_term._get_conn(), owner,
+                            meaning.related_subject, meaning.related_subject_id, person_text[original[0]])):
+                    logger.warning("[MemoryFormation] relation needs direct person evidence")
+                    continue
+                if len(original) == 1:
+                    candidate = replace(candidate, meaning=replace(
+                        meaning, evidence_id=int(original[0][1])))
             target_memory_id = self._target_memory_id(raw)
             if target_memory_id is not None and (
                 allowed_target_ids is not None
@@ -132,22 +183,87 @@ class MemoryFormationService:
                         candidate.operation,
                     )
                     continue
-            result = self.form(
-                candidate,
-                source=source,
-                user_id=user_id,
-                session_id=session_id,
-                target_memory_id=target_memory_id,
-                embedder=embedder,
-            )
+            try:
+                updates = self._revisions(revisions.get(key, []), local, review_candidates)
+                if updates and source == "immediate":
+                    # Stage even a correction to long-term memory in memories0:
+                    # the binding, new evidence and retirement share one commit.
+                    candidate = replace(candidate, retention="short_term")
+                if updates and (ids[key] != 1 or not candidate.meaning
+                                or candidate.meaning.nature != "belief"
+                                or candidate.operation != "ADD" or candidate.retention != "short_term"
+                                or (source == "immediate" and "quote" not in raw)):
+                    raise subjects.InvalidBinding("revision requires a unique evidenced ADD")
+                result = self.form(
+                    candidate, source=source, user_id=user_id, session_id=session_id,
+                    target_memory_id=target_memory_id, embedder=embedder, revisions=updates,
+                )
+            except subjects.InvalidBinding as exc:
+                logger.warning("[MemoryFormation] skipped binding: %s", exc)
+                continue
             if result is not None:
-                key = raw.get("id")
-                if isinstance(key, str) and key and ":" not in key:
+                if ids[key] == 1:
                     result = replace(result, local_id=key)
+                    if review_counts is not None:
+                        review_counts["updated"] += len(updates)
+                    if deferred or key in referenced:
+                        conn = self.short_term._get_conn()
+                        table = "memories0" if result.layer == "short_term" else "memories"
+                        added = conn.execute(f"""SELECT id, memory_uid, scope_type, scope_id, nature
+                            FROM {table} WHERE id=? AND scope_type=? AND scope_id=? AND status='active'""",
+                                             (result.memory_id, *owner)).fetchone()
+                        if added:
+                            local[key] = dict(added, ref=memory_ref(result.memory_id, short=table == "memories0"))
+                            subjects.describe(conn, [local[key]])
                 results.append(result)
                 accepted.append((raw, result))
-        self._link_supports(accepted, MemoryScope.from_key(user_id), allowed_support_refs)
+        self._link_supports(accepted, owner, allowed_support_refs)
+        if deferred:
+            available = {**(review_candidates or {}), **local}
+            for link in deferred:
+                ok = subjects.review_link(self.short_term._get_conn(), owner, link, available, messages)
+                if review_counts is not None:
+                    review_counts["updated" if ok else "rejected"] += 1
         return results
+
+    @staticmethod
+    def _revisions(changes, local, candidates) -> tuple[Revision, ...]:
+        result = []
+        for change in changes:
+            old = change.get("old")
+            if not isinstance(old, str):
+                raise subjects.InvalidBinding("missing previous belief")
+            if old in local:
+                old = local[old]["ref"]
+            elif candidates is not None and old not in candidates:
+                raise subjects.InvalidBinding("previous belief outside review candidates")
+            result.append(Revision(old, change.get("relation"), change.get("same_aspect_reason", "")))
+        return tuple(result)
+
+    def _resolve_subjects(self, raw, local, candidates, owner):
+        """A local @id always names the primary of a successful earlier belief."""
+        if raw.get("nature") != "belief":
+            return raw
+        raw = dict(raw)
+        for field in ("subject_id", "related_subject_id"):
+            ref = raw.get(field, "")
+            if ref in ("", "new", "unresolved"):
+                continue
+            if not isinstance(ref, str):
+                return None
+            if ref.startswith("@"):
+                ref = subjects.primary_ref(local.get(ref[1:], {}))
+                if not ref:
+                    return None
+                raw[field] = ref
+            elif candidates is not None and not any(
+                    obj["id"] == ref for m in candidates.values() for obj in m.get("subjects", ())):
+                return None
+            name = raw.get(field.removesuffix("_id"))
+            if not isinstance(name, str) or not subjects.identify(
+                    self.short_term._get_conn(), owner, name, ref):
+                return None
+        return raw
 
     @staticmethod
     def local_refs(results: list[FormationResult]) -> dict[str, str | None]:
@@ -200,6 +316,7 @@ class MemoryFormationService:
         session_id: str = "",
         target_memory_id: int | None = None,
         embedder: Any = None,
+        revisions: tuple[Revision, ...] = (),
     ) -> FormationResult | None:
         if candidate.operation == "NOOP" or not candidate.content.strip():
             return None
@@ -218,8 +335,8 @@ class MemoryFormationService:
                 event_time=candidate.event_time,
                 event_time_end=candidate.event_time_end,
                 meaning=candidate.meaning,
+                evidence_refs=candidate.evidence_refs,
             )
-            self._link_long_term_evidence(memory_id, candidate.evidence_refs)
             return FormationResult(
                 "long_term", memory_id, candidate.operation, candidate.content,
                 candidate.scope_type, candidate.scope_id,
@@ -240,6 +357,7 @@ class MemoryFormationService:
             ),
             structured_value=candidate.structured_value,
             meaning=candidate.meaning,
+            revisions=revisions,
             evidence_refs=candidate.evidence_refs,
             formation_source=source,
             event_time=candidate.event_time,
@@ -531,10 +649,13 @@ class MemoryFormationService:
             if (candidate.operation != "REINFORCE" or not previous
                     or previous.nature != "belief" or candidate.meaning != previous):
                 return False
-            if not candidate.evidence_refs or self.short_term.has_evidence(
-                target_memory_id, candidate.evidence_refs,
-            ):
+            if (not candidate.evidence_refs or self.short_term.has_evidence(
+                    target_memory_id, candidate.evidence_refs)
+                    or not candidate.meaning.matches_binding(
+                        self.short_term._get_conn(), MemoryScope(candidate.scope_type, candidate.scope_id),
+                        existing["memory_uid"])):
                 return False
+            return self.short_term.normalize_content(candidate.content) == existing["normalized_content"]
         if candidate.operation == "DELETE":
             return True
         old_content = str(existing.get("content") or "")
@@ -561,24 +682,6 @@ class MemoryFormationService:
             return max(0.0, min(float(value), 1.0))
         except (TypeError, ValueError):
             return default
-
-    def _link_long_term_evidence(
-        self,
-        memory_id: int,
-        evidence_refs: tuple[tuple[str, str], ...],
-    ) -> None:
-        if not evidence_refs:
-            return
-        conn = self.short_term._get_conn()
-        import time
-        for evidence_type, evidence_id in evidence_refs:
-            conn.execute(
-                """INSERT OR IGNORE INTO memory_evidence_links
-                   (memory_layer, memory_id, evidence_type, evidence_id, created_at)
-                   VALUES ('long_term', ?, ?, ?, ?)""",
-                (memory_id, evidence_type, evidence_id, time.time()),
-            )
-        conn.commit()
 
     def _evidence_time_range(
         self,

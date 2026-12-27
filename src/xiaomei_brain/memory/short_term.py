@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
-from .evolution import Meaning, ensure_evolution_schema, search_text
+from .evolution import Meaning, Revision, ensure_evolution_schema, reject_replay, revise_belief, search_text
 from .recall import (complete_window, expand, focus_subjects, follow_beliefs, object_order,
                      prioritize, relevance, reply_only)
 from .scope import MemoryScope, visible_sql
@@ -40,6 +40,7 @@ class ShortTermMemoryCandidate:
     event_time: float | None = None
     event_time_end: float | None = None
     meaning: Meaning | None = None
+    revisions: tuple[Revision, ...] = ()
 
 
 class ShortTermMemoryStore(SQLiteStore):
@@ -108,6 +109,8 @@ class ShortTermMemoryStore(SQLiteStore):
                 ON memories0(session_id, status, expires_at);
             CREATE INDEX IF NOT EXISTS idx_memory_evidence_target
                 ON memory_evidence_links(memory_layer, memory_id);
+            CREATE INDEX IF NOT EXISTS idx_memory_evidence_source
+                ON memory_evidence_links(memory_layer, evidence_type, evidence_id, memory_id);
             """
         )
         columns = {
@@ -129,6 +132,8 @@ class ShortTermMemoryStore(SQLiteStore):
         if self._get_schema_version("short_subjects") < 1:
             subjects.ensure_subjects(conn, "memories0")
             self._set_schema_version("short_subjects", 1)
+        else:
+            subjects.ensure_roles(conn)
         messages_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
         ).fetchone()
@@ -180,6 +185,21 @@ class ShortTermMemoryStore(SQLiteStore):
 
     def remember(self, candidate: ShortTermMemoryCandidate, *, embedder: Any = None) -> int:
         """Add a candidate or reinforce an exact scoped memory."""
+        conn = self._get_conn()
+        with subjects.writing(conn):
+            memory_id, created = self._record_candidate(conn, candidate)
+            if candidate.revisions:
+                owner = MemoryScope(candidate.scope_type, candidate.scope_id)
+                revise_belief(conn, owner, f"m0:{memory_id}", candidate.revisions,
+                              {mid for kind, mid in candidate.evidence_refs if kind == "message"})
+        if created:
+            meaning = candidate.meaning
+            content = candidate.content.strip()
+            text = search_text(content, meaning.subject, meaning.aspect) if meaning else content
+            self._refresh_embedding(memory_id, text, embedder, source="memory.short_term.write")
+        return memory_id
+
+    def _record_candidate(self, conn, candidate: ShortTermMemoryCandidate) -> tuple[int, bool]:
         if candidate.scope_type != "session":  # Legacy session rows are never recalled.
             MemoryScope(candidate.scope_type, candidate.scope_id).checked()
         content = str(candidate.content or "").strip()
@@ -189,8 +209,10 @@ class ShortTermMemoryStore(SQLiteStore):
 
         now = time.time()
         expires_at = now + max(60.0, float(candidate.retention_seconds))
-        conn = self._get_conn()
         meaning = candidate.meaning
+        if meaning:
+            reject_replay(conn, MemoryScope(candidate.scope_type, candidate.scope_id),
+                          meaning, content, candidate.evidence_refs)
         matches = conn.execute(
             """SELECT id, memory_uid, confidence, importance, reinforcement_count,
                       event_time, event_time_end
@@ -211,24 +233,22 @@ class ShortTermMemoryStore(SQLiteStore):
         existing = matches.fetchone()
         owner = MemoryScope(candidate.scope_type, candidate.scope_id)
         if existing and meaning and meaning.nature == "belief":
-            ids = ([subjects.resolve(conn, owner, meaning.subject_id)] if meaning.subject_id
-                   else subjects.subject_ids(conn, owner, meaning.subject))
-            while existing and not self.has_evidence(existing["id"], candidate.evidence_refs):
-                if len(ids) == 1 and ids[0] and conn.execute(
-                    """SELECT 1 FROM memory_subjects WHERE memory_uid=? AND subject_id=?
-                       AND retired_at IS NULL""", (existing["memory_uid"], ids[0]),
-                ).fetchone():
+            while existing:
+                if meaning.matches_binding(conn, owner, existing["memory_uid"]):
+                    break
+                if (self.has_evidence(existing["id"], candidate.evidence_refs)
+                        and meaning.same_occurrence(conn, owner, existing["memory_uid"])):
                     break
                 existing = matches.fetchone()
         if meaning and meaning.nature == "event":
             # Replaying a batch can revisit an older episode with the same wording.
             while existing:
                 if self.has_evidence(existing["id"], candidate.evidence_refs):
-                    return int(existing["id"])
+                    return int(existing["id"]), False
                 existing = matches.fetchone()
         elif existing and meaning:
             if self.has_evidence(existing["id"], candidate.evidence_refs):
-                return int(existing["id"])
+                return int(existing["id"]), False
 
         if existing:
             memory_id = int(existing["id"])
@@ -305,14 +325,10 @@ class ShortTermMemoryStore(SQLiteStore):
                        WHERE id=?""",
                     (*columns, meaning.nature, memory_id),
                 )
-                subjects.bind(conn, owner, columns[0], meaning.subject, meaning.subject_id)
+                meaning.bind(conn, owner, columns[0])
 
         self._link_evidence(conn, memory_id, candidate.evidence_refs)
-        conn.commit()
-        if not existing:
-            text = search_text(content, meaning.subject, meaning.aspect) if meaning else content
-            self._refresh_embedding(memory_id, text, embedder, source="memory.short_term.write")
-        return memory_id
+        return memory_id, not existing
 
     def has_evidence(self, memory_id: int, refs: tuple[tuple[str, str], ...]) -> bool:
         if not refs:

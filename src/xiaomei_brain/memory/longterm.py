@@ -23,7 +23,7 @@ import time
 from typing import Any
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
-from .evolution import Meaning, ensure_evolution_schema, search_text
+from .evolution import Meaning, ensure_evolution_schema, reject_replay, search_text
 from . import subjects
 from .recall import reply_only
 from .scope import MemoryScope, WORLD, visible_sql
@@ -953,6 +953,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         if current_version < 8:
             subjects.ensure_subjects(conn, "memories")
             self._set_schema_version("longterm", 8)
+        else:
+            subjects.ensure_roles(conn)
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_strength ON memories(strength)")
@@ -1130,6 +1132,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         meaning: Meaning | None = None,
         memory_uid: str | None = None,
         valid_from: float | None = None,
+        evidence_refs: tuple[tuple[str, str], ...] = (),
     ) -> int:
         """Store a memory entry. Returns the ID.
 
@@ -1154,32 +1157,39 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         conn = self._get_conn()
         now = time.time()
 
-        cur = conn.execute(
-            """INSERT INTO memories (user_id, scope_type, scope_id, content, source, importance, created_at, strength, last_strengthen, scene_tags, event_time, event_time_end, valid_until, type, confidence, skill_domain)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (user_id, *owner, content, source, importance, now, 1.0, now, json.dumps(scene_tags or []), event_time, event_time_end, valid_until, mem_type, confidence, skill_domain),
-        )
-        memory_id = cur.lastrowid
-
-        if meaning:
-            columns = meaning.columns(memory_uid)
-            conn.execute(
-                """UPDATE memories SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?,
-                       valid_from=CASE WHEN ?='belief' THEN COALESCE(?, event_time_end, event_time, created_at) END
-                   WHERE id=?""",
-                (*columns, meaning.nature, valid_from, memory_id),
+        with subjects.writing(conn):
+            if meaning and evidence_refs:
+                reject_replay(conn, owner, meaning, content, evidence_refs)
+            cur = conn.execute(
+                """INSERT INTO memories (user_id, scope_type, scope_id, content, source, importance, created_at, strength, last_strengthen, scene_tags, event_time, event_time_end, valid_until, type, confidence, skill_domain)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (user_id, *owner, content, source, importance, now, 1.0, now, json.dumps(scene_tags or []), event_time, event_time_end, valid_until, mem_type, confidence, skill_domain),
             )
-            if not memory_uid:  # Dream0 carries the original binding, including unresolved mentions.
-                subjects.bind(conn, owner, columns[0], meaning.subject, meaning.subject_id)
+            memory_id = cur.lastrowid
 
-        if tags:
-            for tag in tags:
+            if meaning:
+                columns = meaning.columns(memory_uid)
                 conn.execute(
-                    "INSERT OR IGNORE INTO memory_tags (memory_id, tag) VALUES (?, ?)",
-                    (memory_id, tag),
+                    """UPDATE memories SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?,
+                           valid_from=CASE WHEN ?='belief' THEN COALESCE(?, event_time_end, event_time, created_at) END
+                       WHERE id=?""",
+                    (*columns, meaning.nature, valid_from, memory_id),
                 )
+                if not memory_uid:  # Dream0 carries the original binding, including unresolved mentions.
+                    meaning.bind(conn, owner, columns[0])
 
-        conn.commit()
+            if tags:
+                for tag in tags:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO memory_tags (memory_id, tag) VALUES (?, ?)",
+                        (memory_id, tag),
+                    )
+            for kind, ref in evidence_refs:
+                conn.execute(
+                    """INSERT OR IGNORE INTO memory_evidence_links
+                       (memory_layer, memory_id, evidence_type, evidence_id, created_at)
+                       VALUES ('long_term', ?, ?, ?, ?)""", (memory_id, kind, ref, now),
+                )
 
         # Add to LanceDB (async-friendly, don't block on failure)
         index_text = search_text(content, meaning.subject, meaning.aspect) if meaning else content

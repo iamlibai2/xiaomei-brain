@@ -7,8 +7,25 @@ import sqlite3
 import time
 import unicodedata
 from collections import defaultdict
+from contextlib import contextmanager
 
 from .scope import MemoryScope
+
+
+class InvalidBinding(ValueError):
+    """Reject just this dependent group of writes."""
+
+
+@contextmanager
+def writing(conn):
+    """Explicit commit/rollback also releases the store's coordinated write lock."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def name_key(name: str) -> str:
@@ -42,6 +59,7 @@ def ensure_subjects(conn: sqlite3.Connection, table: str) -> None:
                     ON memory_subjects(memory_uid,subject_id) WHERE retired_at IS NULL""")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_subject_memories
                     ON memory_subjects(subject_id,memory_uid) WHERE retired_at IS NULL""")
+    ensure_roles(conn)
     verified = "AND (scope_type='person' OR scope_verified=1)" if table == "memories0" else ""
     for uid, kind, owner, name in conn.execute(f"""
         SELECT memory_uid,scope_type,scope_id,subject FROM {table} m
@@ -50,6 +68,19 @@ def ensure_subjects(conn: sqlite3.Connection, table: str) -> None:
           AND NOT EXISTS (SELECT 1 FROM memory_subjects WHERE memory_uid=m.memory_uid)
         ORDER BY id"""):
         bind(conn, MemoryScope(kind, owner), uid, name)
+
+
+def ensure_roles(conn: sqlite3.Connection) -> None:
+    """Old bindings have no role: one primary for beliefs, mentions for events.
+
+    Keep those rows intact, including withdrawn, ambiguous and historical ones.
+    """
+    if not any(row[1] == "role" for row in conn.execute("PRAGMA table_info(memory_subjects)")):
+        conn.execute("""ALTER TABLE memory_subjects ADD COLUMN role TEXT
+                        CHECK(role IN ('primary','related','mention'))""")
+    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_active_role
+                    ON memory_subjects(memory_uid,role)
+                    WHERE retired_at IS NULL AND role IN ('primary','related')""")
 
 
 def subject_ids(conn, owner: MemoryScope, name: str) -> list[int]:
@@ -62,7 +93,8 @@ def subject_ids(conn, owner: MemoryScope, name: str) -> list[int]:
 
 
 def resolve(conn, owner: MemoryScope, ref: str) -> int | None:
-    if not isinstance(ref, str) or not ref.startswith("s:") or not ref[2:].isdecimal():
+    if (not isinstance(ref, str) or not ref.startswith("s:") or not ref[2:].isdecimal()
+            or len(ref) > 21 or int(ref[2:]) > 2**63 - 1):
         return None
     row = conn.execute("SELECT id FROM subjects WHERE id=? AND scope_type=? AND scope_id=?",
                        (ref[2:], *owner)).fetchone()
@@ -70,32 +102,74 @@ def resolve(conn, owner: MemoryScope, ref: str) -> int | None:
 
 
 def same_object(conn, owner: MemoryScope, left: str, right: str) -> bool:
-    return bool(conn.execute("""
-        SELECT 1 FROM memory_subjects a JOIN memory_subjects b ON a.subject_id=b.subject_id
-        JOIN subjects s ON s.id=a.subject_id
-        WHERE a.memory_uid=? AND b.memory_uid=? AND a.retired_at IS NULL AND b.retired_at IS NULL
-          AND s.scope_type=? AND s.scope_id=?
-    """, (left, right, *owner)).fetchone())
+    primary, _ = endpoints(conn, left)
+    return bool(primary and primary == endpoints(conn, right)[0]
+                and resolve(conn, owner, f"s:{primary}"))
 
 
-def bind(conn, owner: MemoryScope, uid: str, name: str, ref: str = "") -> None:
-    """Within the caller's write transaction. A mention does not teach an alias."""
+def identify(conn, owner: MemoryScope, name: str, ref: str = "", *, create=False) -> int | None:
+    """Only exact, unambiguous names or scoped IDs can identify an endpoint."""
     if not name or owner.kind == "session" or ref == "unresolved":
-        return
+        return None
     if ref and ref != "new":
         sid = resolve(conn, owner, ref)
-        if not sid:
-            return
-    else:
-        ids = subject_ids(conn, owner, name) if not ref else []
-        if len(ids) > 1:
-            return
-        sid = ids[0] if ids else conn.execute(
+        return sid if sid and sid in subject_ids(conn, owner, name) else None
+    ids = subject_ids(conn, owner, name) if not ref else []
+    if ids:
+        return ids[0] if len(ids) == 1 else None
+    if create:
+        return conn.execute(
             "INSERT INTO subjects(scope_type,scope_id,name,name_key,created_at) VALUES (?,?,?,?,?)",
             (*owner, name, name_key(name), time.time()),
         ).lastrowid
-    conn.execute("INSERT OR IGNORE INTO memory_subjects(memory_uid,subject_id,created_at) VALUES (?,?,?)",
-                 (uid, sid, time.time()))
+    return None
+
+
+def endpoints(conn, uid: str) -> tuple[int | None, int | None]:
+    """A belief has a direction. Never derive it from insertion or object ID order."""
+    rows = conn.execute("""SELECT COALESCE(role,'primary'), subject_id FROM memory_subjects
+                           WHERE memory_uid=? AND retired_at IS NULL""", (uid,))
+    by_role = {}
+    for role, sid in rows:
+        if role in ("primary", "related"):
+            by_role[role] = None if role in by_role else sid
+    return by_role.get("primary"), by_role.get("related")
+
+
+def stated_target(conn, owner, name: str, ref: str, text: str) -> bool:
+    """A new endpoint needs a name in the source. A known ID can resolve a pronoun."""
+    if ref == "unresolved":
+        return False
+    if ref and ref != "new":
+        return identify(conn, owner, name, ref) is not None
+    if name_key(name) in name_key(text):
+        return True
+    sid = identify(conn, owner, name, ref)
+    if not sid:
+        return False
+    variants = conn.execute("""
+        SELECT name_key FROM subjects WHERE id=?
+        UNION SELECT name_key FROM subject_aliases WHERE subject_id=? AND retired_at IS NULL
+    """, (sid, sid))
+    return any(row[0] in name_key(text) for row in variants)
+
+
+def bind(conn, owner: MemoryScope, uid: str, name: str, ref: str = "", *,
+         related: str = "", related_ref: str = "", evidence_id: int | None = None) -> None:
+    """Bind both ends in the caller's transaction; do not infer aliases."""
+    primary = identify(conn, owner, name, ref, create=True)
+    if not primary:
+        if related or (ref and ref != "unresolved"):
+            raise InvalidBinding("unknown or ambiguous primary subject")
+        return
+    target = identify(conn, owner, related, related_ref, create=True) if related else None
+    if related and (not target or target == primary):
+        raise InvalidBinding("relationship requires two distinct, unambiguous subjects")
+    for role, sid in (("primary", primary), ("related", target)):
+        if sid:
+            conn.execute("""INSERT INTO memory_subjects
+                            (memory_uid,subject_id,role,evidence_id,created_at)
+                            VALUES (?,?,?,?,?)""", (uid, sid, role, evidence_id, time.time()))
 
 
 def describe(conn, items: list[dict]) -> None:
@@ -110,18 +184,20 @@ def describe(conn, items: list[dict]) -> None:
             UNION SELECT uid, target_uid FROM wanted JOIN memory_links ON source_uid=uid
                   WHERE relation='supports'
         )
-        SELECT r.uid, s.id, s.name, s.scope_type, s.scope_id, a.alias
+        SELECT r.uid, s.id, s.name, s.scope_type, s.scope_id, a.alias, ms.role
         FROM related r JOIN memory_subjects ms ON ms.memory_uid=r.target AND ms.retired_at IS NULL
         JOIN subjects s ON s.id=ms.subject_id
         LEFT JOIN subject_aliases a ON a.subject_id=s.id AND a.retired_at IS NULL
-        ORDER BY s.id, a.created_at DESC
+        ORDER BY COALESCE(ms.role='related',0), s.id, a.created_at DESC
     """, (json.dumps(list(known)),))
     labels = defaultdict(dict)
-    for uid, sid, name, kind, owner, alias in rows:
+    for uid, sid, name, kind, owner, alias, role in rows:
         item = known[uid]
         if (kind, owner) != (item.get("scope_type"), item.get("scope_id")):
             continue
         info = labels[uid].setdefault(sid, {"id": f"s:{sid}", "name": name, "aliases": []})
+        if role == "related" and item.get("nature") == "belief":
+            info["role"] = "related"
         if alias and alias not in info["aliases"]:
             info["aliases"].append(alias)
     for uid, item in known.items():
@@ -132,20 +208,35 @@ def label(item: dict) -> str:
     parts = []
     for obj in item.get("subjects", ())[:4]:
         names = "、".join(obj["aliases"][:3])
-        parts.append(f'{obj["id"]} {obj["name"]}' + (f"（又称{names}）" if names else ""))
+        prefix = "关联对象 " if obj.get("role") == "related" else ""
+        parts.append(f'{prefix}{obj["id"]} {obj["name"]}' + (f"（又称{names}）" if names else ""))
     return "；".join(parts)
 
 
+def primary_ref(item: dict) -> str | None:
+    if item.get("nature") != "belief":
+        return None
+    refs = [obj["id"] for obj in item.get("subjects", ()) if obj.get("role") != "related"]
+    return refs[0] if len(refs) == 1 else None
+
+
 def review_link(conn, owner, change, candidates, messages) -> bool:
-    """Accept only an exposed object + an exact original statement in this review."""
-    if not isinstance(change, dict) or owner.kind != "person":
+    """A new identity can be stated directly; existing IDs must be in scope and exposed."""
+    if (not isinstance(change, dict) or owner.kind != "person"
+            or change.get("lifetime", "ongoing") != "ongoing"):
         return False
     ref, quote = change.get("subject_id"), change.get("quote")
     if not isinstance(quote, str) or not quote.strip():
         return False
     sources = [m["id"] for m in messages if m["role"] == "user" and quote in (m["content"] or "")]
+    if len(sources) != 1:
+        return False
+    if isinstance(ref, str) and ref in candidates:
+        ref = primary_ref(candidates[ref])
+        if not ref:
+            return False
     sid = resolve(conn, owner, ref)
-    if len(sources) != 1 or not sid or sid not in ids_for(list(candidates.values()), owner):
+    if ref is not None and (not sid or sid not in ids_for(list(candidates.values()), owner)):
         return False
     evidence = sources[0]
     if not conn.execute("""
@@ -162,42 +253,66 @@ def review_link(conn, owner, change, candidates, messages) -> bool:
         if not isinstance(alias, str) or not 2 <= len(alias.strip()) <= 80:
             return False
         key = name_key(alias)
-        if key not in name_key(quote):
+        if not key or key not in name_key(quote):
             return False
-        with conn:
+        with writing(conn):
+            if not sid:
+                # A person need not have an independent belief or an order yet.
+                name = change.get("subject")
+                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 120:
+                    return False
+                name = name.strip()
+                if name_key(name) == key or name_key(name) not in name_key(quote):
+                    return False
+                sid = identify(conn, owner, name, create=op == "alias")
+                if not sid:
+                    return False
+            canonical = conn.execute("SELECT name_key FROM subjects WHERE id=?", (sid,)).fetchone()[0]
+            if canonical == key or canonical not in name_key(quote):
+                return False
             if op == "remove_alias":
                 return conn.execute("""
                     UPDATE subject_aliases SET retired_at=?, retired_by=?
                     WHERE subject_id=? AND name_key=? AND retired_at IS NULL
                 """, (now, evidence, sid, key)).rowcount == 1
-            name = conn.execute("SELECT name_key FROM subjects WHERE id=?", (sid,)).fetchone()[0]
-            if name == key or name not in name_key(quote):
-                return False
+            if conn.execute("""SELECT 1 FROM subject_aliases WHERE subject_id=? AND name_key=?
+                               AND evidence_id=?""", (sid, key, evidence)).fetchone():
+                return False  # Replaying an old statement cannot revive a withdrawn alias.
             return conn.execute("""
                 INSERT OR IGNORE INTO subject_aliases(subject_id,alias,name_key,evidence_id,created_at)
                 VALUES (?,?,?,?,?)
             """, (sid, alias.strip(), key, evidence, now)).rowcount == 1
     memory = change.get("memory")
     item = candidates.get(memory) if isinstance(memory, str) else None
-    if (op not in ("bind", "unbind") or not item or not item.get("memory_uid")
+    if (not sid or op not in ("bind", "unbind") or not item or not item.get("memory_uid")
             or (item.get("scope_type"), item.get("scope_id")) != owner):
         return False
     uid = item["memory_uid"]
-    with conn:
+    with writing(conn):
+        primary, related = endpoints(conn, uid)
+        role = "mention"
+        if item["nature"] == "belief":
+            role = change.get("role", "primary")
+            if role not in ("primary", "related"):
+                return False
+            # Only a new, evidenced belief may add/change a relationship. Do
+            # not silently turn an existing scalar into an edge or detach half.
+            if role == "related" or sid == related or (related and op == "unbind"):
+                return False
         if op == "unbind":
             return conn.execute("""
                 UPDATE memory_subjects SET retired_at=?, retired_by=?
-                WHERE memory_uid=? AND subject_id=? AND retired_at IS NULL
-            """, (now, evidence, uid, sid)).rowcount == 1
-        if item["nature"] == "belief":
-            # A belief has one subject. Correct the binding, never the recorded label.
+                WHERE memory_uid=? AND subject_id=? AND retired_at IS NULL AND (role=? OR role IS NULL)
+            """, (now, evidence, uid, sid, role)).rowcount == 1
+        if role == "primary" and primary:
             conn.execute("""UPDATE memory_subjects SET retired_at=?,retired_by=?
-                            WHERE memory_uid=? AND subject_id<>? AND retired_at IS NULL""",
+                            WHERE memory_uid=? AND subject_id<>? AND retired_at IS NULL
+                              AND COALESCE(role,'primary')='primary'""",
                          (now, evidence, uid, sid))
         return conn.execute("""
-            INSERT OR IGNORE INTO memory_subjects(memory_uid,subject_id,evidence_id,created_at)
-            VALUES (?,?,?,?)
-        """, (uid, sid, evidence, now)).rowcount == 1
+            INSERT OR IGNORE INTO memory_subjects(memory_uid,subject_id,evidence_id,created_at,role)
+            VALUES (?,?,?,?,?)
+        """, (uid, sid, evidence, now, role)).rowcount == 1
 
 
 def named(conn, owner: MemoryScope, query: str) -> list[int]:

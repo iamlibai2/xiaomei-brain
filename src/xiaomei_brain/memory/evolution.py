@@ -22,6 +22,9 @@ class Meaning:
     state: str = "current"
     # A hint for binding a new memory, not part of the original assertion.
     subject_id: str = field(default="", compare=False)
+    related_subject: str = field(default="", compare=False)
+    related_subject_id: str = field(default="", compare=False)
+    evidence_id: int | None = field(default=None, compare=False)
 
     @classmethod
     def parse(cls, raw: dict[str, Any]) -> Meaning | None:
@@ -41,8 +44,46 @@ class Meaning:
         if state not in ("current", "pending"):
             raise ValueError("invalid belief state")
         ref = raw.get("subject_id") or ""
+        related = raw.get("related_subject", "")
+        target = raw.get("related_subject_id", "")
+        if (not isinstance(related, str) or not isinstance(target, str)
+                or (target and not related.strip())):
+            raise ValueError("invalid related subject")
         return cls(nature, basis, subject.strip(), aspect.strip(), state,
-                   ref if isinstance(ref, str) else "unresolved")
+                   ref if isinstance(ref, str) else "unresolved", related.strip(), target)
+
+    def bind(self, conn, owner: MemoryScope, uid: str) -> None:
+        if self.nature == "belief":
+            subjects.bind(conn, owner, uid, self.subject, self.subject_id,
+                          related=self.related_subject, related_ref=self.related_subject_id,
+                          evidence_id=self.evidence_id)
+
+    def matches_binding(self, conn, owner: MemoryScope, uid: str) -> bool:
+        primary, related = subjects.endpoints(conn, uid)
+        if not primary or primary != subjects.identify(conn, owner, self.subject, self.subject_id):
+            return False
+        if not self.related_subject:
+            return related is None
+        return bool(related and related == subjects.identify(
+            conn, owner, self.related_subject, self.related_subject_id))
+
+    def same_occurrence(self, conn, owner: MemoryScope, uid: str) -> bool:
+        """Same exact source and text: a repeated 'new' is not a new identity."""
+        if self.nature != "belief":
+            return True
+        primary, related = subjects.endpoints(conn, uid)
+        for name, ref, sid in ((self.subject, self.subject_id, primary),
+                               (self.related_subject, self.related_subject_id, related)):
+            if not name:
+                return sid is None
+            if ref in ("new", "", "unresolved"):
+                if sid and sid not in subjects.subject_ids(conn, owner, name):
+                    return False
+                if not sid and ref == "new":
+                    return False
+            elif not sid or sid != subjects.resolve(conn, owner, ref):
+                return False
+        return related is not None
 
     def columns(self, uid: str | None = None) -> tuple[str, ...]:
         return (uid or uuid4().hex, self.nature, self.basis, self.subject, self.aspect,
@@ -90,15 +131,45 @@ def _live_memories(conn: sqlite3.Connection) -> str:
     return rows
 
 
+def reject_replay(conn, owner: MemoryScope, meaning: Meaning, content: str,
+                  evidence: tuple[tuple[str, str], ...]) -> None:
+    """A replay of an archived claim or one already in memories must not re-insert it."""
+    if not evidence:
+        return
+    for layer, table in (("short_term", "memories0"), ("long_term", "memories")):
+        if table == "memories" and not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
+            continue
+        status = "AND m.status<>'active'" if table == "memories0" else ""
+        rows = conn.execute(f"""
+            SELECT m.id, m.memory_uid FROM memory_evidence_links e JOIN {table} m ON m.id=e.memory_id
+            WHERE e.memory_layer=? AND e.evidence_type=? AND e.evidence_id=?
+              AND m.scope_type=? AND m.scope_id=? AND m.nature=? AND m.content=?
+              AND m.subject IS ? AND m.aspect IS ? AND m.basis IS ? {status}
+        """, (layer, *evidence[0], *owner, meaning.nature, content, meaning.subject,
+              meaning.aspect, meaning.basis))
+        for mid, uid in rows:
+            if not meaning.same_occurrence(conn, owner, uid):
+                continue
+            previous = conn.execute("""
+                SELECT evidence_type,evidence_id FROM memory_evidence_links
+                WHERE memory_layer=? AND memory_id=?""", (layer, mid))
+            if set(evidence).issubset(map(tuple, previous)):
+                raise subjects.InvalidBinding("evidence already recorded in a previous version")
+
+
 def _belief(conn: sqlite3.Connection, owner: MemoryScope, ref: str, now: float) -> sqlite3.Row | None:
     layer, _, number = ref.partition(":")
-    if layer not in ("m0", "m1") or not number.isdecimal():
+    if layer not in ("m0", "m1") or not number.isdecimal() or len(number) > 19:
         return None
     table = "memories0" if layer == "m0" else "memories"
+    if layer == "m1" and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
+        return None
     live = ("AND expires_at>:now AND (scope_type='person' OR scope_verified=1)"
             if layer == "m0" else "")
     return conn.execute(f"""
-        SELECT id, memory_uid, basis, content, event_time_end, event_time, created_at,
+        SELECT id, memory_uid, basis, aspect, state, content, event_time_end, event_time, created_at,
                COALESCE(valid_from, event_time_end, event_time, created_at) AS since
         FROM {table}
         WHERE id=:id AND scope_type=:scope AND scope_id=:owner
@@ -107,32 +178,43 @@ def _belief(conn: sqlite3.Connection, owner: MemoryScope, ref: str, now: float) 
     """, dict(id=number, scope=owner.kind, owner=owner.id, now=now)).fetchone()
 
 
-def revise_belief(
-    conn: sqlite3.Connection, owner: MemoryScope, old: str, new: str,
-    relation: str, person_messages: set[str],
-) -> bool:
-    """Record a reviewed change of understanding, not a rewrite of the original."""
-    if owner.kind != "person" or old == new or relation not in ("supersedes", "corrects", "conflicts"):
-        return False
+@dataclass(frozen=True)
+class Revision:
+    old: str
+    relation: str
+    same_aspect_reason: str = ""
+
+
+def revise_belief(conn: sqlite3.Connection, owner: MemoryScope, new: str,
+                  revisions: tuple[Revision, ...], person_messages: set[str]) -> None:
+    """Apply one judgment in the caller's transaction, or reject all its changes."""
     now = time.time()
-    conn.execute("BEGIN IMMEDIATE")
-    try:
+    after = _belief(conn, owner, new, now)
+    if owner.kind != "person" or not after or after["basis"] == "inferred":
+        raise subjects.InvalidBinding("new belief unavailable")
+    stamp = person_evidence_time(conn, owner.id, new, person_messages)
+    if not stamp:
+        raise subjects.InvalidBinding("no authorized person evidence for revision")
+    for revision in revisions:
+        old, relation = revision.old, revision.relation
+        if relation not in ("supersedes", "corrects", "conflicts"):
+            raise subjects.InvalidBinding("invalid change type")
         before = _belief(conn, owner, old, now)
-        after = _belief(conn, owner, new, now)
-        if (not before or not after or before["content"] == after["content"]
-                or before["memory_uid"] == after["memory_uid"] or after["basis"] == "inferred"):
-            conn.rollback()
-            return False
-        # A scope may contain many customers. Correct the binding before
-        # allowing one object's new evidence to retire another object's fact.
+        if (not before or before["content"] == after["content"]
+                or before["memory_uid"] == after["memory_uid"]):
+            raise subjects.InvalidBinding("old belief unavailable or unchanged")
         if not subjects.same_object(conn, owner, before["memory_uid"], after["memory_uid"]):
-            conn.rollback()
-            return False
-        stamp = person_evidence_time(conn, owner.id, new, person_messages)
+            raise subjects.InvalidBinding("different primary subjects")
+        if (subjects.name_key(before["aspect"]) != subjects.name_key(after["aspect"])
+                and not (isinstance(revision.same_aspect_reason, str)
+                         and revision.same_aspect_reason.strip())):
+            raise subjects.InvalidBinding("different aspects without equivalence explanation")
+        if bool(subjects.endpoints(conn, before["memory_uid"])[1]) != bool(
+                subjects.endpoints(conn, after["memory_uid"])[1]):
+            raise subjects.InvalidBinding("relationship and scalar are not interchangeable")
         previous = before["event_time_end"] or before["event_time"] or before["created_at"]
-        if not stamp or stamp <= previous:
-            conn.rollback()
-            return False
+        if stamp <= previous:
+            raise subjects.InvalidBinding("revision needs newer evidence")
         # A joint source can include the later reply. Only the person's statement
         # establishes ordering, but the version starts once both sources exist.
         effective_at = max(stamp, after["since"])
@@ -141,8 +223,7 @@ def revise_belief(
                VALUES (?,?,?,?)""", (after["memory_uid"], before["memory_uid"], relation, now),
         )
         if linked.rowcount != 1:
-            conn.rollback()
-            return False
+            raise subjects.InvalidBinding("change already applied")
         if relation != "conflicts":
             table = "memories0" if old.startswith("m0:") else "memories"
             state = "superseded" if relation == "supersedes" else "corrected"
@@ -152,11 +233,6 @@ def revise_belief(
                 WHERE id=? AND memory_uid=?""",
                 (state, effective_at, before["since"], before["id"], before["memory_uid"]),
             )
-        conn.commit()
-        return True
-    except Exception:
-        conn.rollback()
-        raise
 
 
 def link_support(conn: sqlite3.Connection, owner: MemoryScope, event: str, belief: str) -> bool:
