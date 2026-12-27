@@ -10,6 +10,7 @@ from .models import FormationResult, MemoryCandidate
 from .policies import retention_seconds
 from ..evidence import memory_ref
 from ..evolution import Meaning, link_support
+from ..recall import reply_only
 from ..short_term import ShortTermMemoryCandidate, ShortTermMemoryStore
 from ..scope import MemoryScope, conversation_owner
 
@@ -165,9 +166,22 @@ class MemoryFormationService:
     ) -> None:
         # Resolve local IDs only after the batch; never interpret them as database IDs.
         local = self.local_refs([result for _, result in accepted])
+        events = [raw for raw, _ in accepted if raw.get("nature") == "event"
+                  and isinstance(raw.get("quote"), str) and raw["quote"].strip()]
         for raw, result in accepted:
             refs = raw.get("supported_by")
-            if not isinstance(refs, list) or raw.get("nature") != "belief":
+            if raw.get("nature") != "belief":
+                continue
+            # Only infer support for one verified, enclosing person quote.
+            # Sharing a Turn alone says nothing about the relationship.
+            quote = raw.get("quote")
+            if (refs is None and allowed_refs is None and raw.get("evidence") == ["person"]
+                    and isinstance(quote, str) and quote.strip()):
+                matches = [e for e in events if e.get("evidence") == ["person"]
+                           and quote.strip() in e["quote"]]
+                if len(matches) == 1:
+                    refs = [matches[0].get("id")]
+            if not isinstance(refs, list):
                 continue
             belief = memory_ref(result.memory_id, short=result.layer == "short_term")
             for key in refs:
@@ -279,8 +293,12 @@ class MemoryFormationService:
         reused = 0
         retained = 0
         material: list[str] = []
+        self_citations = reply_only(self.short_term._get_conn(), [dict(r) for r in rows], short=True)
         for raw in rows:
             item = dict(raw)
+            if item["id"] in self_citations:
+                retained += 1
+                continue
             owner = MemoryScope(item["scope_type"], item["scope_id"])
             try:
                 owner.checked()
@@ -413,8 +431,16 @@ class MemoryFormationService:
             return None
         if meaning and (not raw.get("evidence") or not evidence_refs):
             return None
-        if meaning and meaning.basis == "inferred" and source != "turn_batch_review":
-            return None
+        if meaning and meaning.nature == "belief":
+            # A reply can document our own words, but cannot independently
+            # establish an external fact, calculation or observation.
+            selectors = raw["evidence"]
+            if all(ref == "agent" for ref in selectors):
+                return None
+            if meaning.basis == "stated" and "person" not in selectors:
+                return None
+            if meaning.basis == "inferred" and source != "turn_batch_review":
+                return None
         event_time, event_time_end = self._evidence_time_range(evidence_refs, session_id)
         return MemoryCandidate(
             content=content,

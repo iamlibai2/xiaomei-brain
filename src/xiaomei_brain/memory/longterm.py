@@ -23,7 +23,8 @@ import time
 from typing import Any
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
-from .evolution import Meaning, ensure_evolution_schema
+from .evolution import Meaning, ensure_evolution_schema, search_text
+from .recall import reply_only
 from .scope import MemoryScope, WORLD, visible_sql
 
 logger = logging.getLogger(__name__)
@@ -713,7 +714,7 @@ class LongTermMemory(SQLiteStore):
 
         conn = self._get_conn()
         rows = conn.execute(
-            "SELECT id, content, user_id FROM memories WHERE status = 'active'"
+            "SELECT id, content, user_id, subject, aspect FROM memories WHERE status = 'active'"
         ).fetchall()
 
         if not rows:
@@ -733,7 +734,7 @@ class LongTermMemory(SQLiteStore):
             user_ids = []
             for r in batch:
                 ids.append(r["id"])
-                contents.append(r["content"])
+                contents.append(search_text(r["content"], r["subject"], r["aspect"]))
                 user_ids.append(r["user_id"])
 
             try:
@@ -1174,7 +1175,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         conn.commit()
 
         # Add to LanceDB (async-friendly, don't block on failure)
-        self._add_to_lance(memory_id, content, user_id)
+        index_text = search_text(content, meaning.subject, meaning.aspect) if meaning else content
+        self._add_to_lance(memory_id, index_text, user_id)
 
         logger.info(
             "Stored memory #%d [user=%s] [%s] type=%s imp=%.2f len=%d",
@@ -1525,7 +1527,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                 query_vector=_query_vector,
             )
             from xiaomei_brain.base.vector_trace import record_vector_trace
-            recalled = result if result is not None else []
+            recalled = self._grounded(result or [])
             record_vector_trace(
                 source="memory.recall",
                 phase="retrieval",
@@ -1547,10 +1549,14 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             )
             try:
                 result = self._keyword_recall(query, user_id, top_k, sources, scene, time_range, context, type_weights, mem_type)
-                return result if result is not None else []
+                return self._grounded(result or [])
             except Exception as e2:
                 logger.error("[Memory RECALL] Keyword recall also failed: %s", e2)
                 return []
+
+    def _grounded(self, items: list[dict]) -> list[dict]:
+        excluded = reply_only(self._get_conn(), items, short=False)
+        return [m for m in items if m["id"] not in excluded]
 
     def recall_names(self, user_id: str) -> list[str]:
         """召回用户称呼（别名、绰号、昵称等）。
@@ -1616,7 +1622,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         for m in memories:
             m.pop("_rank_score", None)
 
-        return memories[:top_k]
+        return self._grounded(memories)[:top_k]
 
     def _vector_recall(
         self, query: str, user_id: str, top_k: int,
@@ -2434,7 +2440,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         conn.commit()
 
         # 重新 embed 向量到 LanceDB
-        self._add_to_lance(memory_id, content, user_id)
+        self._add_to_lance(memory_id, search_text(content, row["subject"], row["aspect"]), user_id)
 
         logger.info(
             "[Memory] Awakened #%d: strength=0.3, status=active (was extinct, content='%.50s')",
@@ -2704,8 +2710,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                     if mem_type:
                         sql += " AND m.type = ?"
                         params.append(mem_type)
-                    sql += " AND m.content LIKE ? ORDER BY m.importance DESC, m.created_at DESC LIMIT ?"
-                    params.extend([f"%{keyword}%", top_k * 2])
+                    sql += """ AND (m.content LIKE ? OR m.subject LIKE ? OR m.aspect LIKE ?)
+                               ORDER BY m.importance DESC, m.created_at DESC LIMIT ?"""
+                    params.extend([f"%{keyword}%"] * 3 + [top_k * 2])
                     rows = conn.execute(sql, params).fetchall()
                     all_rows.extend(rows)
                 except Exception as e:

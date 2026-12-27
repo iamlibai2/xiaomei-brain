@@ -376,7 +376,11 @@ def test_unresolved_conflict_is_not_a_replacement_and_invalid_changes_do_not_mut
         dict(old="m0:1", new="m0:3", relation="conflicts"),
     ])
     assert (r.updated, r.rejected) == (1, 4)
-    assert len(service.short_term.list_active()) == 4
+    # The assistant's unsupported guess is rejected at formation, not merely
+    # prevented from overriding an existing belief during the next review.
+    assert {m["id"] for m in service.short_term.list_active()} == {1, 2, 3}
+    results = service.short_term.recall("是否已经签收？", person_id="alice")
+    assert {m["id"] for m in results if m.get("disputed")} == {1, 3}
     out = read_evidence(db._get_conn(), "alice", "a", ["m0:1"])["memories"][0]
     assert out["changes"] == [{"relation": "conflicts", "new": "m0:3"}]
 
@@ -459,3 +463,132 @@ def test_review_closes_earlier_claims_without_rewriting_experiences(case):
     assert "25日收到" in current["sources"][0]["text"]
     other = read_evidence(conn, "bob", "b", ["m0:2"])["memories"][0]
     assert not other["sources"] and "changes" not in other
+
+
+def test_event_follows_revisions_even_if_current_words_are_unrelated(case):
+    db, service, _ = case
+    args = dict(source="immediate", user_id="alice", session_id="a")
+    turn(db, "1", "船票改签，出发前还欠2000元，附加费另计。")
+    service.form_actions([
+        dict(EVENT, content="船票改签，出发前还欠2000元。", quote="船票改签，出发前还欠2000元"),
+        dict(BELIEF, content="出发前还欠2000元。", quote="还欠2000元"),
+        dict(BELIEF, content="船票附加费单独计算。", quote="附加费另计"),
+    ], turn_id="1", **args)
+    assert supporting_events(db._get_conn(), ALICE, "m0:2") == ["m0:1"]
+    assert not supporting_events(db._get_conn(), ALICE, "m0:3")
+    turn(db, "2", "刚刚收到一半。")
+    service.form_actions([dict(BELIEF, content="已经收到一半款项。")], turn_id="2", **args)
+    turn(db, "3", "现已全部付清。")
+    service.form_actions([dict(BELIEF, content="现已全部付清。", importance=0.9)], turn_id="3", **args)
+    result = review_changes(case, [
+        dict(old="m0:2", new="m0:4", relation="supersedes"),
+        dict(old="m0:4", new="m0:5", relation="supersedes"),
+    ], turns=3)
+    assert result.updated == 2
+    store = service.short_term
+    assert store.recall("船票改签", person_id="alice", limit=1)[0]["id"] == 5
+    assert service.consolidate_for_dream()["created"] == 1
+    recent, long = store.complete_window([store.get_active(1)], [], "船票改签")
+    assert recent[0]["nature"] == "event"
+    assert [(m["id"], m["content"]) for m in long] == [(1, "现已全部付清。")]
+
+
+def test_pending_belief_survives_promotion_until_confirmation(case):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import (
+        _render_short_term_memories, _render_longterm_memories,
+    )
+    db, service, _ = case
+    args = dict(source="immediate", user_id="alice", session_id="a")
+    turn(db, "1", "两边分别说76米和80米，数量未定。")
+    service.form_actions([
+        EVENT, dict(BELIEF, aspect="数量", content="双方报数不一致，尚未确认。", state="pending",
+                    importance=0.9, supported_by=["e1"]),
+    ], turn_id="1", **args)
+    assert service.consolidate_for_dream()["created"] == 1
+    store = service.short_term
+    recent, long = store.complete_window([store.get_active(1)], [], "数量")
+    si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=recent, recalled_memories=long))
+    rendered = "\n".join(_render_longterm_memories(si))
+    assert "尚待核实" in rendered and "m1:1" in rendered and "对方告知" in rendered
+    assert "相关经历" in "\n".join(_render_short_term_memories(si))
+    turn(db, "2", "签字单确认78米。")
+    service.form_actions([dict(BELIEF, aspect="数量", content="签字单确认78米。")], turn_id="2", **args)
+    r = review_changes(case, [dict(old="m1:1", new="m0:3", relation="supersedes")])
+    assert r.updated == 1
+    recent, long = store.complete_window([store.get_active(1)], [], "数量")
+    assert [m["id"] for m in recent] == [3, 1] and not long
+    si.memory.short_term_memories = recent
+    text = "\n".join(_render_short_term_memories(si))
+    assert text.index("当前认知") < text.index("相关经历")
+    assert "尚待核实" not in text and "78米" in text and "客户甲项目A本批" in text
+
+
+@pytest.mark.parametrize("sid,person", [("b", "bob"), ("g", "alice")])
+def test_corrupt_links_do_not_pull_other_owners_into_the_window(case, sid, person):
+    db, service, _ = case
+    turn(db, "1", "没有报价的历史经历")
+    turn(db, "2", "不公开的其他项目价格", sid, person)
+    service.form_actions([EVENT], source="immediate", user_id="alice", session_id="a", turn_id="1")
+    service.form_actions([BELIEF], source="immediate", user_id=person, session_id=sid, turn_id="2")
+    store = service.short_term
+    conn = db._get_conn()
+    conn.execute("INSERT INTO memory_links VALUES (?,?,'supports',1)",
+                 (store.get_active(1)["memory_uid"], store.get_active(2)["memory_uid"]))
+    conn.commit()
+    assert [m["id"] for m in store.recall("项目", person_id="alice")] == [1]
+
+
+def test_object_and_aspect_rank_a_concise_conclusion_and_reject_self_citations(case):
+    db, service, _ = case
+    args = dict(source="immediate", user_id="alice", session_id="a")
+    turn(db, "1", "北库第一车墙板起初还欠2000元。")
+    service.form_actions([dict(EVENT, content="客户丙北库第一车墙板还欠2000元，另有不同规格的附件和运输费用。")],
+                         turn_id="1", **args)
+    turn(db, "2", "第一车的货款结清了。")
+    service.form_actions([
+        dict(BELIEF, subject="客户丙北库第一车墙板", aspect="未收金额", content="已结清，差额为零。"),
+        dict(BELIEF, basis="observed", content="另一项目的价格恐怕也有错。", evidence=["agent"]),
+        dict(EVENT, content="我提出了一个疑问。", evidence=["agent"]),
+    ], turn_id="2", **args)
+    store = service.short_term
+    assert len(store.list_active()) == 3
+    assert store.recall("客户丙北库第一车墙板还欠多少钱？", person_id="alice")[0]["id"] == 2
+    before = service.long_term._embed_batch.call_count
+    store.recall("换一个问法", person_id="alice", query_vector=[0.8, 0.2])
+    assert service.long_term._embed_batch.call_count == before
+
+
+def test_focused_recall_handles_distinct_subjects_and_comparisons(case):
+    db, service, _ = case
+    turn(db, "1", "甲乙各自的邀请函内容不同。")
+    service.form_actions([
+        dict(BELIEF, subject=who + "展馆邀请函", aspect="日期", content="开幕日为五月八日。")
+        for who in ("东园甲", "西园乙")
+    ], source="immediate", user_id="alice", session_id="a", turn_id="1")
+    store = service.short_term
+    def hits(query):
+        return {m["id"] for m in store.recall(query, person_id="alice")}
+    assert hits("西园乙的邀请函日期？") == {2}
+    assert hits("比较东园甲和西园乙的展馆邀请函") == {1, 2}
+    assert hits("展馆邀请函") == {1, 2}
+    assert hits("五月八日") == {1, 2}
+
+
+def test_old_agent_only_observation_is_auditable_but_not_recalled_reviewed_or_promoted(case):
+    db, service, _ = case
+    turn(db, "1", "帮我看看是不是已经完成了。")
+    service.form_actions([dict(BELIEF, basis="observed", importance=0.9)],
+                         source="immediate", user_id="alice", session_id="a", turn_id="1")
+    conn = db._get_conn()
+    conn.execute("UPDATE memory_evidence_links SET evidence_id='2' WHERE memory_id=1")
+    conn.commit()
+    assert read_evidence(conn, "alice", "a", ["m0:1"])["memories"][0]["sources"][0]["source"] == "agent"
+    assert service.short_term.recall("主体货款", person_id="alice") == []
+    llm = Mock()
+    llm.chat.return_value = SimpleNamespace(content='{"actions":[]}')
+    reviewer = TurnBatchMemoryReviewer(llm_client=llm, conversation_db=db,
+                                       formation_service=service, longterm_memory=service.long_term)
+    reviewer.review_next(person_id="alice", session_id="a", batch_turns=1)
+    assert "m0:1 nature=belief" not in llm.chat.call_args.kwargs["messages"][0]["content"]
+    assert service.consolidate_for_dream()["created"] == 0
+    assert service.short_term.get_active(1)["content"] == BELIEF["content"]

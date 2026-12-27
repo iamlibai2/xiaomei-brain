@@ -19,6 +19,7 @@ from typing import Any
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
 from .evidence import memory_ref, person_evidence_time
 from .evolution import revise_belief
+from .recall import reply_only
 from .scope import WORLD, MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
@@ -134,6 +135,10 @@ class TurnBatchMemoryReviewer:
                     continue
                 if ref := memory_ref(item.get("id"), short=short):
                     candidates.setdefault(ref, item)
+        for layer in ("m0:", "m1:"):
+            selected = [item for ref, item in candidates.items() if ref.startswith(layer)]
+            for mid in reply_only(self.short_term._get_conn(), selected, short=layer == "m0:"):
+                candidates.pop(f"{layer}{mid}", None)
         prompt = TURN_BATCH_MEMORY_REVIEW_PROMPT.format(
             user_name=user_name or "对方",
             messages=messages_text,
@@ -343,7 +348,7 @@ class TurnBatchMemoryReviewer:
         if nature != "belief":
             return f"nature={nature}"
         return (f'nature=belief subject={item["subject"]} aspect={item["aspect"]} '
-                f'basis={item["basis"]}')
+                f'basis={item["basis"]} state={item.get("state") or "current"}')
 
     def _batch_memories(
         self, batch: dict[str, Any], session_id: str, owner: MemoryScope,
@@ -374,14 +379,14 @@ class TurnBatchMemoryReviewer:
                 WHERE e.memory_layer='short_term' AND s.scope_type=:scope AND s.scope_id=:owner
                   AND (s.scope_type='person' OR s.scope_verified=1)
             )
-            SELECT 'm0:' || id AS ref, id, nature, subject, aspect, basis,
+            SELECT 'm0:' || id AS ref, id, nature, subject, aspect, basis, state,
                    content, event_time, event_time_end, created_at
             FROM short WHERE status='active' AND expires_at>:now
         """
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
             sql += """
                 UNION ALL
-                SELECT 'm1:' || id, id, nature, subject, aspect, basis,
+                SELECT 'm1:' || id, id, nature, subject, aspect, basis, state,
                        content, event_time, event_time_end, created_at
                 FROM memories WHERE scope_type=:scope AND scope_id=:owner AND status='active'
                   AND (valid_until IS NULL OR valid_until>:now)

@@ -18,6 +18,7 @@ class Meaning:
     basis: str = ""
     subject: str = ""
     aspect: str = ""
+    state: str = "current"
 
     @classmethod
     def parse(cls, raw: dict[str, Any]) -> Meaning | None:
@@ -33,11 +34,14 @@ class Meaning:
         subject, aspect = raw.get("subject"), raw.get("aspect")
         if not all(isinstance(v, str) and v.strip() for v in (subject, aspect)):
             raise ValueError("a belief needs a subject and aspect")
-        return cls(nature, basis, subject.strip(), aspect.strip())
+        state = raw.get("state") or "current"
+        if state not in ("current", "pending"):
+            raise ValueError("invalid belief state")
+        return cls(nature, basis, subject.strip(), aspect.strip(), state)
 
     def columns(self, uid: str | None = None) -> tuple[str, ...]:
         return (uid or uuid4().hex, self.nature, self.basis, self.subject, self.aspect,
-                "current" if self.nature == "belief" else "")
+                self.state if self.nature == "belief" else "")
 
 
 def ensure_evolution_schema(conn: sqlite3.Connection, table: str) -> None:
@@ -93,7 +97,7 @@ def _belief(conn: sqlite3.Connection, owner: MemoryScope, ref: str, now: float) 
                COALESCE(valid_from, event_time_end, event_time, created_at) AS since
         FROM {table}
         WHERE id=:id AND scope_type=:scope AND scope_id=:owner
-          AND nature='belief' AND state='current' AND memory_uid IS NOT NULL
+          AND nature='belief' AND state IN ('current','pending') AND memory_uid IS NOT NULL
           AND status='active' AND (valid_until IS NULL OR valid_until>:now) {live}
     """, dict(id=number, scope=owner.kind, owner=owner.id, now=now)).fetchone()
 
@@ -176,3 +180,8 @@ def supporting_events(conn: sqlite3.Connection, owner: MemoryScope, belief: str)
         dict(scope=owner.kind, owner=owner.id, belief=belief, now=time.time()),
     )
     return [r[0] for r in rows]
+
+
+def search_text(content: str, subject: str | None, aspect: str | None) -> str:
+    """Include the object of terse conclusions without rewriting their evidence."""
+    return " ".join([part for part in (subject, aspect) if part and part not in content] + [content])

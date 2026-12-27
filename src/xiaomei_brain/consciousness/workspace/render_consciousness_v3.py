@@ -752,6 +752,36 @@ def _memory_ref(mid, *, short: bool = False) -> str:
     return f"[{ref}] " if ref else ""
 
 
+def _memory_groups(items):
+    """Keep the existing context sections, but distinguish meaning from legacy tags."""
+    groups = {"当前认知": [], "尚待核实": [], "相关说法（对照来源）": [], "相关经历": [], "其他记忆": []}
+    for item in items:
+        if item.get("nature") == "belief":
+            pending = (item.get("disputed") or item.get("state") == "pending"
+                       or item.get("basis") == "inferred")
+            group = "相关说法（对照来源）" if item.get("compare") else "当前认知"
+            groups["尚待核实" if pending else group].append(item)
+        elif item.get("nature") == "event":
+            groups["相关经历"].append(item)
+        else:
+            groups["其他记忆"].append(item)
+    if len(groups["其他记忆"]) == len(items):
+        return [("", items)]
+    return [(heading, entries) for heading, entries in groups.items() if entries]
+
+
+def _meaning_label(item):
+    if item.get("nature") == "event":
+        return "当时的经历"
+    if item.get("nature") != "belief":
+        return item.get("kind") or ""
+    basis = {"stated": "对方告知", "observed": "观察", "calculated": "计算",
+             "inferred": "推测，未经证实"}.get(item.get("basis"), "")
+    if item.get("disputed"):
+        basis += "，说法冲突，不可单方定论"
+    return " · ".join(part for part in (item.get("subject"), item.get("aspect"), basis) if part)
+
+
 def _render_short_term_memories(si) -> list[str]:
     """渲染仍在短期保持、尚未巩固为长期认知的近期经历。"""
     items = getattr(si.memory, "short_term_memories", None) or []
@@ -759,15 +789,18 @@ def _render_short_term_memories(si) -> list[str]:
         return []
     lines = [
         "\n<短期记忆>",
-        "这些是近期记忆摘要，可能过期，不等于原话。需要核实时可用行首编号调用 memory_evidence。",
+        "这些是近期记忆摘要，不等于原话。经历不代表现状；报告值不等于核实值，未决事项不可擅自定论。可用行首编号调用 memory_evidence 核实。",
     ]
-    for item in items[:8]:
-        content = str(item.get("content", ""))[:240]
-        confidence = float(item.get("confidence", 0.0) or 0.0)
-        kind = str(item.get("kind", "event"))
-        time_label = _format_memory_time(item)
-        ref = _memory_ref(item.get("id"), short=True)
-        lines.append(f"- {ref}[{kind} 置信度{confidence:.0%}；{time_label}] {content}")
+    for heading, group in _memory_groups(items[:8]):
+        if heading:
+            lines.append(f"【{heading}】")
+        for item in group:
+            content = str(item.get("content", ""))[:240]
+            confidence = float(item.get("confidence", 0.0) or 0.0)
+            label = _meaning_label(item)
+            time_label = _format_memory_time(item)
+            ref = _memory_ref(item.get("id"), short=True)
+            lines.append(f"- {ref}[{label} 置信度{confidence:.0%}；{time_label}] {content}")
     lines.append("</短期记忆>")
     return lines
 
@@ -801,17 +834,19 @@ def _render_longterm_memories(si) -> list[str]:
         "以下是长期记忆摘要，不等于对方的原话或确认。需要核实时可用行首编号调用 memory_evidence。"
         "“发生于”来自原始消息证据，可用于时间推理；“形成于”只表示何时记住，不能当作事情发生时间。",
     ]
-    for m in items:
-        content = m.get("content", "")
-        if len(content) > MAX_MEM_CONTENT:
-            content = content[:MAX_MEM_CONTENT] + "..."
-        eff = m.get("effective_strength", 0)
-        level = _strength_level(eff)
-        tags = m.get("tags") or []
-        tag_str = ",".join(tags) if tags else ""
-        time_part = _format_memory_time(m)
-        ref = _memory_ref(m.get("id"))
-        lines.append(f"- {ref}[{level} {eff:.2f}；{time_part}] {content}  [{tag_str}]")
+    for heading, group in _memory_groups(items):
+        if heading:
+            lines.append(f"【{heading}】")
+        for m in group:
+            content = m.get("content", "")
+            if len(content) > MAX_MEM_CONTENT:
+                content = content[:MAX_MEM_CONTENT] + "..."
+            eff = m.get("effective_strength", 0)
+            level = _strength_level(eff)
+            label = _meaning_label(m) or ",".join(m.get("tags") or [])
+            time_part = _format_memory_time(m)
+            ref = _memory_ref(m.get("id"))
+            lines.append(f"- {ref}[{level} {eff:.2f}；{time_part}] {content}  [{label}]")
     lines.append("</长期记忆>")
     return lines
 

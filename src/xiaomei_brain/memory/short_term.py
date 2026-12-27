@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
-from .evolution import Meaning, ensure_evolution_schema
+from .evolution import Meaning, ensure_evolution_schema, search_text
+from .recall import complete_window, focus_subjects, follow_beliefs, prioritize, relevance, reply_only
 from .scope import MemoryScope, visible_sql
 
 
@@ -193,11 +194,13 @@ class ShortTermMemoryStore(SQLiteStore):
                  AND (scope_type = 'person' OR scope_verified = 1)
                  AND normalized_content = ? AND status = 'active'
                  AND nature IS ? AND subject IS ? AND aspect IS ? AND basis IS ?
+                 AND (nature IS NOT 'belief' OR state = ?)
                  AND expires_at > ?
                ORDER BY last_seen_at DESC""",
             (candidate.scope_type, candidate.scope_id, normalized,
              meaning.nature if meaning else None, meaning.subject if meaning else None,
-             meaning.aspect if meaning else None, meaning.basis if meaning else None, now),
+             meaning.aspect if meaning else None, meaning.basis if meaning else None,
+             meaning.state if meaning else None, now),
         )
 
         existing = matches.fetchone()
@@ -289,7 +292,8 @@ class ShortTermMemoryStore(SQLiteStore):
         self._link_evidence(conn, memory_id, candidate.evidence_refs)
         conn.commit()
         if not existing:
-            self._refresh_embedding(memory_id, content, embedder, source="memory.short_term.write")
+            text = search_text(content, meaning.subject, meaning.aspect) if meaning else content
+            self._refresh_embedding(memory_id, text, embedder, source="memory.short_term.write")
         return memory_id
 
     def has_evidence(self, memory_id: int, refs: tuple[tuple[str, str], ...]) -> bool:
@@ -451,7 +455,7 @@ class ShortTermMemoryStore(SQLiteStore):
         query_chars = set(normalized_query)
         lexical_scores = []
         for item in items:
-            chars = set(str(item.get("normalized_content") or ""))
+            chars = set(self.normalize_content(search_text(item["content"], item["subject"], item["aspect"])))
             overlap = len(query_chars & chars)
             lexical_scores.append(overlap / max(1, len(query_chars | chars)))
 
@@ -461,15 +465,12 @@ class ShortTermMemoryStore(SQLiteStore):
                 cached = self._cached_vectors(items)
                 missing = [item for item in items if int(item["id"]) not in cached]
                 if missing and callable(embedder):
-                    vectors = self._call_embedder(
-                        embedder,
-                        [str(item.get("content") or "") for item in missing],
-                        source="memory.short_term.index",
-                    )
+                    texts = [search_text(m["content"], m["subject"], m["aspect"]) for m in missing]
+                    vectors = self._call_embedder(embedder, texts, source="memory.short_term.index")
                     if len(vectors) == len(missing):
-                        for item, vector in zip(missing, vectors):
+                        for item, text, vector in zip(missing, texts, vectors):
                             memory_id = int(item["id"])
-                            self._store_embedding(memory_id, str(item.get("content") or ""), vector)
+                            self._store_embedding(memory_id, text, vector)
                             cached[memory_id] = vector
                 active_query_vector = query_vector
                 if active_query_vector is None and callable(embedder):
@@ -558,11 +559,15 @@ class ShortTermMemoryStore(SQLiteStore):
             f"WHERE memory_id IN ({placeholders})",
             ids,
         ).fetchall()
-        contents = {int(item["id"]): str(item.get("content") or "") for item in items}
+        contents = {int(item["id"]): item for item in items}
         cached: dict[int, list[float]] = {}
         for row in rows:
             memory_id = int(row["memory_id"])
-            if str(row["content_hash"]) != self._content_hash(contents.get(memory_id, "")):
+            item = contents[memory_id]
+            text = search_text(item["content"], item["subject"], item["aspect"])
+            # Previous versions embedded the body alone. It is still usable
+            # while the content matches; recall never re-encodes stored rows.
+            if row["content_hash"] not in {self._content_hash(text), self._content_hash(item["content"])}:
                 continue
             try:
                 vector = json.loads(str(row["vector_json"]))
@@ -575,6 +580,8 @@ class ShortTermMemoryStore(SQLiteStore):
     @staticmethod
     def _cosine_similarity(left: Any, right: Any) -> float:
         try:
+            if len(left) != len(right):
+                return 0.0
             dot = sum(float(a) * float(b) for a, b in zip(left, right))
             left_norm = math.sqrt(sum(float(value) ** 2 for value in left))
             right_norm = math.sqrt(sum(float(value) ** 2 for value in right))
@@ -621,6 +628,7 @@ class ShortTermMemoryStore(SQLiteStore):
         agent_scope_id: str = "global",
         limit: int = 8,
         now: float | None = None,
+        query_vector: list[float] | None = None,
     ) -> list[dict[str, Any]]:
         """Recall active memories after deterministic scope filtering."""
         cutoff = time.time() if now is None else float(now)
@@ -639,28 +647,35 @@ class ShortTermMemoryStore(SQLiteStore):
             params,
         ).fetchall()
 
-        query_chars = set(self.normalize_content(query))
-        ranked: list[tuple[float, dict[str, Any]]] = []
-        for row in rows:
-            item = dict(row)
-            content_chars = set(item.get("normalized_content", ""))
-            lexical = (
-                len(query_chars & content_chars) / max(1, len(query_chars))
-                if query_chars else 0.0
-            )
+        conn = self._get_conn()
+        items = [dict(row) for row in rows]
+        excluded = reply_only(conn, items, short=True)
+        items = focus_subjects([m for m in items if m["id"] not in excluded], query)
+        extra, _ = follow_beliefs(conn, items, now=cutoff)
+        items.extend(extra)
+        cached = self._cached_vectors(items) if query_vector is not None else {}
+        for item in items:
+            match = relevance(query, item)
+            vector = cached.get(item["id"])
+            if vector and query_vector is not None and len(vector) == len(query_vector):
+                similarity = self._cosine_similarity(query_vector, vector)
+                if math.isfinite(similarity):
+                    match += (1 - match) * max(0.0, similarity) * 0.5
             age_hours = max(0.0, cutoff - float(item["last_seen_at"])) / 3600.0
             recency = 1.0 / (1.0 + age_hours / 24.0)
             score = (
-                lexical * 0.55
+                match * 0.55
                 + float(item["importance"]) * 0.2
                 + float(item["confidence"]) * 0.15
                 + recency * 0.1
             )
             item["score"] = score
             item["structured_value"] = json.loads(item.get("structured_value") or "{}")
-            ranked.append((score, item))
-        ranked.sort(key=lambda pair: pair[0], reverse=True)
-        return [item for _, item in ranked[: max(1, min(int(limit), 20))]]
+        items.sort(key=lambda m: m["score"], reverse=True)
+        return prioritize(items)[: max(1, min(int(limit), 20))]
+
+    def complete_window(self, recent, permanent, query):
+        return complete_window(self._get_conn(), recent, permanent, query)
 
     def mark_consolidated(self, short_term_id: int, long_term_id: int) -> None:
         conn = self._get_conn()

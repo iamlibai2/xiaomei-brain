@@ -73,6 +73,7 @@ def _semantic_memory_channels(
         try:
             embedded = embed_batch(texts, source="memory.window.recall")
             vectors = dict(zip(texts, embedded))
+            result["query_vector"] = vectors.get(user_input)
             # Lazy table opening is not designed to race. Open each table once
             # before the independent read queries fan out.
             longterm._get_lance_table()
@@ -233,19 +234,6 @@ def refresh_memory_window(
             attention_query=attention_query,
         )
 
-    # 第 0 层记忆先按确定性范围过滤，再按相关性和时效排序。
-    if short_term:
-        try:
-            short_term_memories = short_term.recall(
-                user_input or attention_query,
-                person_id=user_id,
-                session_id=session_id or "",
-                agent_scope_id="global",
-                limit=8,
-            ) or []
-        except Exception as e:
-            logger.warning("[MemoryWindow] 短期记忆召回失败: %s", e)
-
     # ── 2. DAG 摘要 ────────────────────────────────────
     if dag and session_id:
         try:
@@ -343,6 +331,29 @@ def refresh_memory_window(
             }
         except Exception as e:
             logger.warning("[MemoryWindow] 召回记忆获取失败: %s", e)
+
+    # 短期记忆复用本轮输入向量；没有向量时仍可独立按文本召回。
+    if short_term:
+        try:
+            vector = semantic.get("query_vector")
+            short_term_memories = short_term.recall(
+                user_input or attention_query,
+                person_id=user_id,
+                session_id=session_id or "",
+                agent_scope_id="global",
+                limit=8,
+                **({"query_vector": vector} if vector is not None else {}),
+            ) or []
+        except Exception as e:
+            logger.warning("[MemoryWindow] 短期记忆召回失败: %s", e)
+
+        if callable(getattr(type(short_term), "complete_window", None)):
+            try:
+                short_term_memories, recalled_memories = short_term.complete_window(
+                    short_term_memories, recalled_memories, user_input or attention_query,
+                )
+            except Exception:
+                logger.warning("[MemoryWindow] 认知关联回查失败", exc_info=True)
 
     # ── 5. 关系记忆链 ────────────────────────────────────
     if longterm and recalled_memories:
