@@ -16,6 +16,12 @@ from __future__ import annotations
 # Memory prompts
 # ═══════════════════════════════════════════════════════════════════════
 
+_MEMORY_UNITS = """\
+- nature=event 记值得保留的完整经历。nature=belief 记一个能独立理解、核实、变化的认识，写明 subject（具体对象及范围）、aspect（哪一方面）、basis（stated 明确告知、observed 实际观察、calculated 计算、inferred 推断）。
+- 能分别改变、依据不同的结论分开写，保留适用条件；不要按数字或句子机械拆分。经历和认知可以单独产生，不必成对，不重复改写同一条。
+- 每条独立选择 evidence。经历可标本批唯一 id（如 e1），相应认知可用 supported_by:["e1"] 关联；关联不能代替原始证据。
+"""
+
 # ── [USER] 三轮短期记忆复盘 ───────────────────────────────────
 # 调用: memory/review.py — 自动按 Person + Session 每三轮触发；CLI 可手动触发
 # 作用: 补全主回复遗漏的短期记忆，并更新、合并或强化已有 memories0
@@ -34,19 +40,15 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """复盘下面一组完整对话轮次，整�
 {messages}
 
 规则：
-- 只使用本批对话明确出现的事实，不推测，不补写。
+""" + _MEMORY_UNITS + """\
+- 补上遗漏的经历和明确认知。综合多轮线索确有依据时可形成 inferred 认知，写明不确定性和适用范围，不能当作已证实事实；证据不足输出 NOOP。
+- supported_by 也可引用以上候选中 nature=event 的完整编号，如 m0:3、m1:5。不要凭相似度合并不同对象或不同批次。
 - 方括号中的时间是原始消息的可信发生时间；不要在记忆正文中另行猜测或编造时间。
 - 忽略寒暄、无信息量应答、工具执行细节、临时错误和模型身份试探。
-- 同一件事的连续补充应形成一条完整记忆，不按每句话拆开。
 - 本轮只处理短期记忆；禁止决定或写入长期记忆。
-- ADD：没有对应候选时新增。
-- UPDATE：新信息纠正或替换某条候选，content 必须给出更新后的完整表述。
-- MERGE：新信息补全某条候选，content 必须给出合并后的完整表述。
-- REINFORCE：再次确认某条候选，保持原意并增强可信度。
-- NOOP：没有值得处理的内容。
-- UPDATE、MERGE、REINFORCE 必须填写候选中的 target_memory_id。
+- ADD 新增；同一证据已记过则 NOOP；有独立新证据再次确认同一短期认知时 REINFORCE，填写 target_memory_id（如 m0:3）。不要用推断覆盖已有结论。
 - 每个动作必须填写 evidence_turn_ids，且只能引用本批对话标出的 turn_id。
-- 可选 evidence 指明各自的原话来源：["person"] 是对方，["agent"] 是你自己，双方都有依据才填两项。来源不决定归属。
+- 每条必须用 evidence 指明各自的原话来源：["person"] 是对方，["agent"] 是你自己，双方都有依据才填两项。来源不决定归属。
 - 只记录关于当前人物或 Agent 自身、脱离本次会话后仍然完整且有用的认识。
 - self 仅描述你是否参与了这段经历。记忆归属由当前会话决定，不要填写 scope_type 或 scope_id。
 - 当前文件、当前任务步骤、临时操作要求以及依赖“这个、第二个、上一段”等现场指代的内容属于会话上下文，输出 NOOP，不写入记忆。
@@ -55,7 +57,11 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """复盘下面一组完整对话轮次，整�
 {{
   "actions": [
     {{
-      "operation": "ADD|UPDATE|MERGE|REINFORCE|NOOP",
+      "operation": "ADD|REINFORCE|NOOP",
+      "nature": "belief",
+      "subject": "具体对象",
+      "aspect": "具体事项",
+      "basis": "stated",
       "target_memory_id": null,
       "kind": "event|temporary_plan|unfinished_item|preference_signal|relationship_signal|context",
       "content": "完整、独立、可理解的记忆表述",
@@ -139,23 +145,24 @@ TASK_COMPLETION_PROMPT = """这是你自己的知识提取。一个任务刚刚�
 # ── [USER-注入] 记忆决策指令 ──────────────────────────────────
 # 调用: agent/core.py:234 — 追加到 ReAct 循环中最后一条 user message 末尾
 # 作用: 指示 LLM 在正常回复后附带 <MEMORY> 块，实现"边聊边记"
-# 后处理: agent/core.py 提取 <MEMORY> 块 → execute_block() JSON 解析 → longterm.store()
+# 后处理: agent/core.py 提取 <MEMORY> 块 → execute_block() → MemoryFormationService
 #         同时提取 <think> 块 → longterm.store_thought()
 MEMORY_DECISION_PROMPT = """\
 ## 记忆决策
 
 **重要：请先正常回复{user_name}，回复完成后，再在末尾输出 MEMORY 块。**
 
-判断本轮是否形成了仍值得暂时记住的经历，以及它应进入短期记忆还是长期记忆。
+只记本轮值得保留的经历和有直接依据的新认知。明确告知、纠正、观察或计算结果当轮就记；需要综合判断的推断留给复盘，当轮不写 inferred。
 
 **规则**：
+""" + _MEMORY_UNITS + """\
 - 从最近一次{user_name}的输入中提取，也从最近一次你的回复中提取，只提取最近一次的，否则会造成重复记忆
 - 关于{user_name}的事实、偏好、经历用"{user_name}..."
 - 关于你学到的经验、教训、决策、新认知用"我..."
 - 如果新记忆与已有记忆有语义关联，在 relations 字段建立关联
 - 关系类型: causal(因果), temporal(时序), contrast(对比), contains(包含)
-- 判断处理方式：ADD（全新）、UPDATE（更新旧记忆）、MERGE（合并同类）、NOOP（无意义/重复/推测）
-- 每条记忆可用 evidence 数组指明本轮依据：person 对方原话，agent 你自己的回复，tool_result 工具返回，artifact 产物。来源不决定记忆归属。
+- ADD 记录新内容；同一证据已记过或没有值得记忆的内容可留空。
+- 每条记忆必须用 evidence 数组指明本轮依据：person 对方原话，agent 你自己的回复，tool_result 工具返回，artifact 产物。来源不决定记忆归属。
 - 对方的要求与你实际做成的事分开记。多份结果时用 tool_result:调用ID 或 artifact:产物ID 指定，不猜编号。仅有要求、回复或文件不能证明已交付。
 - 每条记忆必须有 retention：默认使用 short_term。只有对方明确说“请记住”、稳定身份信息、长期安全事实，或明确纠正已有长期记忆时，才使用 long_term
 - 普通聊天细节、临时计划、偏好线索、关系线索和近期事件都先进入 short_term，等待重复强化或梦境整理
@@ -174,32 +181,17 @@ MEMORY_DECISION_PROMPT = """\
 - 优先记"{user_name}说了什么"和"我们之间发生了什么"，不是"我学会了什么"
 - 写之前先问：这条是"关于我"的还是"关于我们"的？后者优先
 - **涉及你和对方的，写成"我和{user_name}..."或"{user_name}邀请我..."，不要写成"{user_name}要去..."。这样才能体现关系，而不是像在记别人的日程**
-- 如果是处理工作任务，则尽可能详细的对工作过程的步骤细节/工作内容/工作成果进行记忆。
+- 工作只记关键决定、结果和仍需处理的事项。临时操作约束、工具流水、表格明细不写成长期偏好。
 - 不要把一次性的运行故障写成长期记忆，例如工具暂时不可用、命令报错、依赖或配置缺失、权限问题、网络超时、API 限流或余额不足。只有对方明确要求记住，或已验证为长期稳定约束时才记录。
 - 不要自行编造日期、时刻、次数或“此前发生过”的经历；时间由系统根据原始消息证据单独保存。只有对方明确说出的时间表达才可写进 content。
-- 如果这轮确实没有值记得的，写NOOP并说明原因
-
-### {user_name}画像（隐式维护）
-
-每条回复完成后，如有新的发现，记录1条{user_name}特征：
-- 不是记"{user_name}喜欢吃什么"这种浅层偏好
-- 记的是{user_name}处理事情的方式、{user_name}对你回应的反应、{user_name}给你的缝隙和限制
-- 格式：{user_name}[行为/判断/特征] —— 例如"{user_name}不需要我包装过的答案，他要裸的"、"{user_name}接受我顶嘴"
-- 这条不需要每轮都写，有发现才写。单独标注 tag: "{user_name}洞察"
+- 对方明确表达的偏好可以记录，不根据单次行为另写一条人物画像；跨轮次的洞察交给复盘。
 
 **输出格式**（先回复{user_name}，再在末尾输出 MEMORY 块）：
 
 你的正常回复内容...
 
 <MEMORY>
-{{"relations": [], "actions": [{{"type": "ADD", "tag": "preference_signal", "content": "{user_name}这次表示喜欢川菜", "retention": "short_term", "confidence": 0.7, "importance": 0.5, "scenes": ["美食"], "self": false, "evidence": ["person"]}}]}}
-</MEMORY>
-
-示例：
-好的，我记住了你喜欢川菜！
-
-<MEMORY>
-{{"relations": [], "actions": [{{"type": "ADD", "tag": "preference_signal", "content": "{user_name}这次表示喜欢川菜", "retention": "short_term", "confidence": 0.7, "importance": 0.5, "scenes": ["美食"], "self": false, "evidence": ["person"]}}]}}
+{{"relations": [], "actions": [{{"type":"ADD","nature":"belief","subject":"{user_name}","aspect":"饮食偏好","basis":"stated","tag":"preference_signal","content":"{user_name}喜欢川菜","retention":"short_term","confidence":0.9,"importance":0.5,"scenes":["美食"],"self":false,"evidence":["person"]}}]}}
 </MEMORY>
 """
 

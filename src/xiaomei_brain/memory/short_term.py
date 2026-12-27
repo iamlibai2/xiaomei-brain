@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
+from .evolution import Meaning, ensure_evolution_schema
 from .scope import MemoryScope, visible_sql
 
 
@@ -35,6 +36,7 @@ class ShortTermMemoryCandidate:
     formation_source: str = "immediate"
     event_time: float | None = None
     event_time_end: float | None = None
+    meaning: Meaning | None = None
 
 
 class ShortTermMemoryStore(SQLiteStore):
@@ -120,6 +122,7 @@ class ShortTermMemoryStore(SQLiteStore):
             conn.execute("ALTER TABLE memories0 ADD COLUMN event_time REAL DEFAULT NULL")
         if "event_time_end" not in columns:
             conn.execute("ALTER TABLE memories0 ADD COLUMN event_time_end REAL DEFAULT NULL")
+        ensure_evolution_schema(conn, "memories0")
         messages_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
         ).fetchone()
@@ -181,17 +184,32 @@ class ShortTermMemoryStore(SQLiteStore):
         now = time.time()
         expires_at = now + max(60.0, float(candidate.retention_seconds))
         conn = self._get_conn()
-        existing = conn.execute(
+        meaning = candidate.meaning
+        matches = conn.execute(
             """SELECT id, confidence, importance, reinforcement_count,
                       event_time, event_time_end
                FROM memories0
                WHERE scope_type = ? AND scope_id = ?
                  AND (scope_type = 'person' OR scope_verified = 1)
                  AND normalized_content = ? AND status = 'active'
+                 AND nature IS ? AND subject IS ? AND aspect IS ? AND basis IS ?
                  AND expires_at > ?
-               ORDER BY last_seen_at DESC LIMIT 1""",
-            (candidate.scope_type, candidate.scope_id, normalized, now),
-        ).fetchone()
+               ORDER BY last_seen_at DESC""",
+            (candidate.scope_type, candidate.scope_id, normalized,
+             meaning.nature if meaning else None, meaning.subject if meaning else None,
+             meaning.aspect if meaning else None, meaning.basis if meaning else None, now),
+        )
+
+        existing = matches.fetchone()
+        if meaning and meaning.nature == "event":
+            # Replaying a batch can revisit an older episode with the same wording.
+            while existing:
+                if self.has_evidence(existing["id"], candidate.evidence_refs):
+                    return int(existing["id"])
+                existing = matches.fetchone()
+        elif existing and meaning:
+            if self.has_evidence(existing["id"], candidate.evidence_refs):
+                return int(existing["id"])
 
         if existing:
             memory_id = int(existing["id"])
@@ -260,12 +278,27 @@ class ShortTermMemoryStore(SQLiteStore):
                 ),
             )
             memory_id = int(cur.lastrowid)
+            if meaning:
+                conn.execute(
+                    """UPDATE memories0 SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?
+                       WHERE id=?""",
+                    (*meaning.columns(), memory_id),
+                )
 
         self._link_evidence(conn, memory_id, candidate.evidence_refs)
         conn.commit()
         if not existing:
             self._refresh_embedding(memory_id, content, embedder, source="memory.short_term.write")
         return memory_id
+
+    def has_evidence(self, memory_id: int, refs: tuple[tuple[str, str], ...]) -> bool:
+        if not refs:
+            return False
+        rows = self._get_conn().execute(
+            """SELECT evidence_type, evidence_id FROM memory_evidence_links
+               WHERE memory_layer='short_term' AND memory_id=?""", (memory_id,),
+        )
+        return set(refs).issubset(tuple(row) for row in rows)
 
     def get_active(self, memory_id: int) -> dict[str, Any] | None:
         """Return one active memory, including expired-state enforcement."""

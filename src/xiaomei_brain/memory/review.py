@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
+from .evidence import memory_ref
 from .scope import MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
@@ -156,6 +157,7 @@ class TurnBatchMemoryReviewer:
             "REINFORCE": "reinforced",
             "DELETE": "deleted",
         }
+        pending = []
         for raw in actions:
             if not isinstance(raw, dict):
                 counts["rejected"] += 1
@@ -168,27 +170,23 @@ class TurnBatchMemoryReviewer:
             if operation not in labels:
                 counts["rejected"] += 1
                 continue
-            if operation == "ADD":
-                duplicate = self._high_similarity_add_target(short_candidates)
-                if duplicate is not None:
-                    operation = "MERGE"
-                    raw["operation"] = "MERGE"
-                    raw["target_memory_id"] = int(duplicate["id"])
-            results = self.formation.form_actions(
-                [raw],
-                source="turn_batch_review",
-                user_id=owner,
-                session_id=session_id,
-                default_importance=0.5,
-                evidence_by_turn=evidence_by_turn,
-                allowed_target_ids=allowed_target_ids,
-                embedder=embedder,
-            )
-            if not results:
-                counts["rejected"] += 1
-                continue
-            counts[labels[operation]] += len(results)
-            memory_ids.extend(result.memory_id for result in results)
+            pending.append(raw)
+        # Similarity ranks candidates for the whole conversation, not individual
+        # decisions. Keep ADD separate and resolve local links across this batch.
+        results = self.formation.form_actions(
+            pending, source="turn_batch_review", user_id=owner, session_id=session_id,
+            evidence_by_turn=evidence_by_turn, allowed_target_ids=allowed_target_ids,
+            allowed_support_refs={
+                memory_ref(item["id"], short=short)
+                for short, candidates in ((True, short_candidates), (False, long_candidates))
+                for item in candidates if item.get("nature") == "event"
+            },
+            embedder=embedder,
+        )
+        counts["rejected"] += len(pending) - len(results)
+        for result in results:
+            counts[labels[result.operation]] += 1
+            memory_ids.append(result.memory_id)
 
         self.db.advance_memory_review_checkpoint(
             person_id,
@@ -218,16 +216,6 @@ class TurnBatchMemoryReviewer:
             result.rejected,
         )
         return result
-
-    @staticmethod
-    def _high_similarity_add_target(
-        candidates: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        """Turn an obviously duplicate ADD into a merge of its nearest match."""
-        for candidate in candidates:
-            if float(candidate.get("similarity") or 0.0) >= 0.82:
-                return candidate
-        return None
 
     @staticmethod
     def _format_batch(
@@ -296,11 +284,19 @@ class TurnBatchMemoryReviewer:
             return method(texts)
 
     @staticmethod
+    def _format_meaning(item: dict[str, Any]) -> str:
+        nature = item.get("nature") or "legacy"
+        if nature != "belief":
+            return f"nature={nature}"
+        return (f'nature=belief subject={item["subject"]} aspect={item["aspect"]} '
+                f'basis={item["basis"]}')
+
+    @staticmethod
     def _format_short_candidates(items: list[dict[str, Any]]) -> str:
         if not items:
             return "（无相关短期记忆）"
         return "\n".join(
-            f'- [memory_id={item["id"]} scope={item.get("scope_type")}:{item.get("scope_id")} '
+            f'- [{memory_ref(item["id"], short=True)} {TurnBatchMemoryReviewer._format_meaning(item)} '
             f'time={TurnBatchMemoryReviewer._format_time_range(item)}] '
             f'{item.get("content", "")}'
             for item in items
@@ -311,7 +307,7 @@ class TurnBatchMemoryReviewer:
         if not items:
             return "（无相关长期记忆）"
         return "\n".join(
-            f'- [long_term_id={item.get("id")} '
+            f'- [{memory_ref(item.get("id"))} {TurnBatchMemoryReviewer._format_meaning(item)} '
             f'time={TurnBatchMemoryReviewer._format_time_range(item)}] {item.get("content", "")}'
             for item in items
         )

@@ -23,6 +23,7 @@ import time
 from typing import Any
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
+from .evolution import Meaning, ensure_evolution_schema
 from .scope import MemoryScope, WORLD, visible_sql
 
 logger = logging.getLogger(__name__)
@@ -944,6 +945,10 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         if current_version < 6:
             self._migrate_v6(conn)
 
+        if current_version < 7:
+            ensure_evolution_schema(conn, "memories")
+            self._set_schema_version("longterm", 7)
+
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_strength ON memories(strength)")
 
@@ -1117,6 +1122,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         event_time_end: float | None = None,
         *,
         scope: MemoryScope | None = None,
+        meaning: Meaning | None = None,
+        memory_uid: str | None = None,
     ) -> int:
         """Store a memory entry. Returns the ID.
 
@@ -1147,6 +1154,13 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             (user_id, *owner, content, source, importance, now, 1.0, now, json.dumps(scene_tags or []), event_time, event_time_end, valid_until, mem_type, confidence, skill_domain),
         )
         memory_id = cur.lastrowid
+
+        if meaning:
+            conn.execute(
+                """UPDATE memories SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?
+                   WHERE id=?""",
+                (*meaning.columns(memory_uid), memory_id),
+            )
 
         if tags:
             for tag in tags:

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..evolution import Meaning
+
 
 @dataclass(frozen=True)
 class MemoryCandidate:
@@ -22,6 +24,7 @@ class MemoryCandidate:
     evidence_refs: tuple[tuple[str, str], ...] = ()
     event_time: float | None = None
     event_time_end: float | None = None
+    meaning: Meaning | None = None
 
 
 @dataclass(frozen=True)

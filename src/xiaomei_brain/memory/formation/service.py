@@ -7,6 +7,8 @@ from typing import Any
 
 from .models import FormationResult, MemoryCandidate
 from .policies import retention_seconds
+from ..evidence import memory_ref
+from ..evolution import Meaning, link_support
 from ..short_term import ShortTermMemoryCandidate, ShortTermMemoryStore
 from ..scope import MemoryScope, conversation_owner
 
@@ -36,6 +38,7 @@ class MemoryFormationService:
         default_importance: float = 0.5,
         evidence_by_turn: dict[str, tuple[tuple[str, str], ...]] | None = None,
         allowed_target_ids: set[int] | None = None,
+        allowed_support_refs: set[str] | None = None,
         embedder: Any = None,
     ) -> list[FormationResult]:
         if not actions:
@@ -45,6 +48,7 @@ class MemoryFormationService:
         if not user_id:
             return []
         results: list[FormationResult] = []
+        accepted: list[tuple[dict[str, Any], FormationResult]] = []
         sources = {}
         if evidence_by_turn is None and self.conversation_db and session_id and turn_id:
             include_outputs = any(
@@ -120,7 +124,34 @@ class MemoryFormationService:
             )
             if result is not None:
                 results.append(result)
+                accepted.append((raw, result))
+        self._link_supports(accepted, MemoryScope.from_key(user_id), allowed_support_refs)
         return results
+
+    def _link_supports(
+        self,
+        accepted: list[tuple[dict[str, Any], FormationResult]],
+        owner: MemoryScope,
+        allowed_refs: set[str] | None,
+    ) -> None:
+        # Resolve local IDs only after the batch; never interpret them as database IDs.
+        local: dict[str, str | None] = {}
+        for raw, result in accepted:
+            key = raw.get("id")
+            if isinstance(key, str) and key and ":" not in key:
+                local[key] = (memory_ref(result.memory_id, short=result.layer == "short_term")
+                              if key not in local else None)
+        for raw, result in accepted:
+            refs = raw.get("supported_by")
+            if not isinstance(refs, list) or raw.get("nature") != "belief":
+                continue
+            belief = memory_ref(result.memory_id, short=result.layer == "short_term")
+            for key in refs:
+                if not isinstance(key, str):
+                    continue
+                event = key if allowed_refs and key in allowed_refs else local.get(key)
+                if event:
+                    link_support(self.short_term._get_conn(), owner, event, belief)
 
     def form(
         self,
@@ -148,6 +179,7 @@ class MemoryFormationService:
                 confidence=candidate.confidence,
                 event_time=candidate.event_time,
                 event_time_end=candidate.event_time_end,
+                meaning=candidate.meaning,
             )
             self._link_long_term_evidence(memory_id, candidate.evidence_refs)
             return FormationResult(
@@ -169,6 +201,7 @@ class MemoryFormationService:
                 candidate.tag, candidate.importance, candidate.emotion_intensity,
             ),
             structured_value=candidate.structured_value,
+            meaning=candidate.meaning,
             evidence_refs=candidate.evidence_refs,
             formation_source=source,
             event_time=candidate.event_time,
@@ -244,12 +277,16 @@ class MemoryFormationService:
                     material.append(str(item.get("content") or ""))
                 continue
             user_id = owner.key
+            meaning = Meaning.parse(item)
+            # A typed memory keeps its own identity across tiers. Same text at a
+            # different point in time is not evidence of the same occurrence.
             existing = self.long_term._get_conn().execute(
                 """SELECT id FROM memories
                    WHERE scope_type = ? AND scope_id = ? AND status = 'active'
-                     AND TRIM(content) = TRIM(?)
+                     AND (memory_uid = ?
+                       OR (? IS NULL AND nature IS NULL AND TRIM(content) = TRIM(?)))
                    ORDER BY created_at ASC LIMIT 1""",
-                (*owner, item["content"]),
+                (*owner, item["memory_uid"], item["memory_uid"], item["content"]),
             ).fetchone()
             if existing:
                 memory_id = int(existing["id"])
@@ -280,6 +317,8 @@ class MemoryFormationService:
                     confidence=float(item.get("confidence", 0.7)),
                     event_time=item.get("event_time"),
                     event_time_end=item.get("event_time_end"),
+                    meaning=meaning,
+                    memory_uid=item["memory_uid"],
                 )
                 created += 1
             self.short_term.mark_consolidated(int(item["id"]), memory_id)
@@ -307,9 +346,9 @@ class MemoryFormationService:
     ) -> MemoryCandidate | None:
         if not isinstance(raw, dict):
             return None
-        operation = str(raw.get("type") or raw.get("operation") or "ADD").upper()
+        operation = str(raw.get("operation") or raw.get("type") or "ADD").upper()
         if operation not in self.VALID_OPERATIONS:
-            operation = "ADD"
+            return None
         content = str(raw.get("content") or "").strip()
         if operation == "NOOP" or not content:
             return None
@@ -331,7 +370,9 @@ class MemoryFormationService:
         scope_type, scope_id = MemoryScope.from_key(user_id)
 
         retention = str(raw.get("retention") or "").strip().lower()
-        if retention not in self.VALID_RETENTION:
+        if source == "turn_batch_review":
+            retention = "short_term"
+        elif retention not in self.VALID_RETENTION:
             retention = "long_term" if source in self.LONG_TERM_SOURCES else "short_term"
         confidence = self._clamp(raw.get("confidence"), 0.7)
         importance = self._clamp(raw.get("importance"), default_importance)
@@ -340,6 +381,15 @@ class MemoryFormationService:
         structured = raw.get("structured_value")
         if not isinstance(structured, dict):
             structured = {}
+        try:
+            meaning = Meaning.parse(raw)
+        except ValueError as exc:
+            logger.warning("[MemoryFormation] rejected invalid meaning: %s", exc)
+            return None
+        if meaning and (not raw.get("evidence") or not evidence_refs):
+            return None
+        if meaning and meaning.basis == "inferred" and source != "turn_batch_review":
+            return None
         event_time, event_time_end = self._evidence_time_range(evidence_refs, session_id)
         return MemoryCandidate(
             content=content,
@@ -353,6 +403,7 @@ class MemoryFormationService:
             emotion_intensity=emotion,
             scenes=tuple(str(item).strip() for item in scenes if str(item).strip())[:3],
             structured_value=structured,
+            meaning=meaning,
             evidence_refs=evidence_refs,
             event_time=event_time,
             event_time_end=event_time_end,
@@ -361,6 +412,8 @@ class MemoryFormationService:
     @staticmethod
     def _target_memory_id(raw: dict[str, Any]) -> int | None:
         value = raw.get("target_memory_id") if isinstance(raw, dict) else None
+        if isinstance(value, str):
+            value = value.removeprefix("m0:")
         try:
             return int(value) if value is not None else None
         except (TypeError, ValueError):
@@ -418,6 +471,17 @@ class MemoryFormationService:
             or existing.get("scope_id") != candidate.scope_id
         ):
             return False
+        # The legacy UPDATE/MERGE path rewrites the full text in place. Never
+        # repurpose an existing evidence or support link for a different claim.
+        previous = Meaning.parse(existing)
+        if previous or candidate.meaning:
+            if (candidate.operation != "REINFORCE" or not previous
+                    or previous.nature != "belief" or candidate.meaning != previous):
+                return False
+            if not candidate.evidence_refs or self.short_term.has_evidence(
+                target_memory_id, candidate.evidence_refs,
+            ):
+                return False
         if candidate.operation == "DELETE":
             return True
         old_content = str(existing.get("content") or "")

@@ -341,12 +341,13 @@ def test_merge_updates_existing_memory_instead_of_inserting_duplicate(tmp_path):
     assert [row[0] for row in evidence] == ["33"]
 
 
-def test_high_similarity_add_is_converted_to_merge(tmp_path):
+def test_high_similarity_does_not_merge_separate_projects(tmp_path):
     response = """{
       "actions": [{
         "operation": "ADD",
-        "kind": "preference_signal",
-        "content": "博士最近想去成都，因为喜欢这个城市的节奏",
+        "nature": "belief", "basis": "stated", "subject": "客户甲项目B",
+        "aspect": "结算状态", "content": "客户甲项目B的货款已经结清",
+        "evidence": ["person"],
         "scope_type": "person",
         "evidence_turn_ids": ["turn-1", "turn-2", "turn-3"]
       }]
@@ -354,8 +355,7 @@ def test_high_similarity_add_is_converted_to_merge(tmp_path):
     reviewer, db, short_term, _llm = _reviewer(tmp_path, response)
     original = short_term.remember(
         ShortTermMemoryCandidate(
-            content="博士最近想去成都",
-            kind="preference_signal",
+            content="客户甲项目A的货款已经结清",
             scope_type="person",
             scope_id="person-a",
             person_id="person-a",
@@ -373,16 +373,17 @@ def test_high_similarity_add_is_converted_to_merge(tmp_path):
             person_id="person-a",
             session_id="session-a",
             turn_id=f"turn-{index}",
-            user=f"成都补充 {index}",
+            user=f"客户甲项目B结算单补充 {index}",
             assistant=f"收到 {index}",
         )
 
     result = reviewer.review_next(person_id="person-a", session_id="session-a")
 
-    assert result.added == 0
-    assert result.merged == 1
-    assert len(short_term.list_active()) == 1
-    assert short_term.list_active()[0]["id"] == original
+    assert result.added == 1
+    assert result.merged == 0
+    assert len(short_term.list_active()) == 2
+    assert short_term.get_active(original)["content"] == "客户甲项目A的货款已经结清"
+    assert short_term.get_active(result.memory_ids[0])["subject"] == "客户甲项目B"
 
 
 def test_invalid_json_does_not_advance_checkpoint(tmp_path):
