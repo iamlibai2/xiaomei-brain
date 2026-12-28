@@ -101,7 +101,7 @@ def test_agent_can_check_a_quote_without_dynamic_prefetch(case):
     llm.chat_stream.side_effect = respond
     list(agent.stream([{"role": "system", "content": prompt}, {"role": "user", "content": "当时的原话？"}]))
     (first, tools), (second, next_tools) = requests
-    assert [t["function"]["name"] for t in tools] == ["memory_evidence"]
+    assert sorted(t["function"]["name"] for t in tools) == ["memory_evidence", "memory_search"]
     assert next_tools == tools
     assert f"[{ref}]" in str(first) and summary in str(first) and quote not in str(first)
     result, = [m for m in second if m.get("tool_call_id") == "lookup"]

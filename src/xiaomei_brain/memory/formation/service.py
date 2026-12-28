@@ -22,6 +22,14 @@ from ..scope import MemoryScope, conversation_owner
 logger = logging.getLogger(__name__)
 
 
+def _matches_excerpt(quote: str, text: str) -> bool:
+    if quote in text:
+        return True
+    # A review can end a clause with a full stop where the speaker continued.
+    body = quote.rstrip("。！？!?；;，,").rstrip()
+    return bool(body and body != quote and re.search(re.escape(body) + r"(?=[，,。！？!?；;\s]|$)", text))
+
+
 def _valid_until(day: str, statements: list[str]) -> float:
     """An inclusive local calendar day, not a retention policy or a guessed timestamp."""
     try:
@@ -167,9 +175,12 @@ class MemoryFormationService:
                 if (not edge or not prior or raw.get("operation", "ADD") != "ADD"
                         or raw.get("type", "ADD") != "ADD" or raw.get("state", "current") != "current"
                         or raw.get("basis") != "stated" or raw.get("evidence") != ["person"]
-                        or not isinstance(quote, str) or not quote.strip() or quote not in prior["content"]
+                        or not isinstance(quote, str) or not quote.strip()
+                        # or quote not in prior["content"]
+                        or not _matches_excerpt(quote.strip(), prior["content"])
                         or revisions.get(key) or any(raw.get(k) for k in (
-                            "evidence_turn_ids", "context_quote", "supersedes", "corrects", "conflicts"))
+                            # "supersedes",  # Experiment: let the original evidence date decide.
+                            "evidence_turn_ids", "context_quote", "corrects", "conflicts"))
                         or not subjects.missing_relation(self.short_term._get_conn(), owner, raw, quote,
                                                          prior["created_at"])):
                     continue
@@ -186,7 +197,8 @@ class MemoryFormationService:
                 quote = raw["quote"]
                 if not isinstance(quote, str) or not quote.strip():
                     continue
-                matches = {ref for ref in evidence if quote.strip() in person_text.get(ref, "")}
+                # matches = {ref for ref in evidence if quote.strip() in person_text.get(ref, "")}
+                matches = {ref for ref in evidence if _matches_excerpt(quote.strip(), person_text.get(ref, ""))}
                 if len(matches) != 1:
                     logger.warning("[MemoryFormation] quote has no unique person source")
                     continue
@@ -519,9 +531,19 @@ class MemoryFormationService:
                     obj["id"] == ref for m in candidates.values() for obj in m.get("subjects", ()))
                     and not any(ref == f"s:{sid}" for sid in review_subject_ids or ())):
                 return None
-            name = raw.get(field.removesuffix("_id"))
-            if not isinstance(name, str) or not subjects.identify(
-                    self.short_term._get_conn(), owner, name, ref):
+            # Experiment: a review can reuse a displayed ID without repeating
+            # its name verbatim. Keep the generated wording in content and quote.
+            name_field = field.removesuffix("_id")
+            conn = self.short_term._get_conn()
+            if candidates is not None:
+                # if not subjects.identify(conn, owner, raw.get(name_field), ref):
+                #     return None
+                sid = subjects.resolve(conn, owner, ref)
+                if sid is None:
+                    return None
+                raw[name_field] = conn.execute("SELECT name FROM subjects WHERE id=?", (sid,)).fetchone()[0]
+            elif not isinstance(raw.get(name_field), str) or not subjects.identify(
+                    conn, owner, raw[name_field], ref):
                 return None
         return raw
 

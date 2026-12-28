@@ -432,10 +432,19 @@ def test_artifact_delivery_is_available_without_prefetch_or_skill():
     assert not loader.select_tools("继续")
 
 
-def test_memory_search_is_deferred_instead_of_permanent_core():
-    from xiaomei_brain.tools.dynamic import _CORE_TOOL_NAMES
+def test_memory_search_is_available_once_without_prefetch():
+    from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
 
-    assert "memory_search" not in _CORE_TOOL_NAMES
+    reg = ToolRegistry()
+    for tool in create_memory_search_tools():
+        reg.register(tool)
+    loader = DynamicToolLoader(reg, top_k=0)
+    for step in (0, 6):
+        schemas, selection = loader.select_openai_tools_with_selection("继续", step=step)
+        assert "memory_search" in selection["core"]
+        search, = [s["function"] for s in schemas if s["function"]["name"] == "memory_search"]
+        assert "subject_ref" in search["parameters"]["properties"]
+        loader.activate_discovered_tools(["memory_search"])
 
 
 def test_core_tools_first():

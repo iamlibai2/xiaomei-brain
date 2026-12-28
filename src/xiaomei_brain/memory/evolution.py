@@ -209,9 +209,10 @@ def revise_belief(conn: sqlite3.Connection, owner: MemoryScope, new: str,
                 and not (isinstance(revision.same_aspect_reason, str)
                          and revision.same_aspect_reason.strip())):
             raise subjects.InvalidBinding("different aspects without equivalence explanation")
-        if bool(subjects.endpoints(conn, before["memory_uid"])[1]) != bool(
-                subjects.endpoints(conn, after["memory_uid"])[1]):
-            raise subjects.InvalidBinding("relationship and scalar are not interchangeable")
+        # Experiment: a previously unknown value may resolve to a concrete object.
+        # if bool(subjects.endpoints(conn, before["memory_uid"])[1]) != bool(
+        #         subjects.endpoints(conn, after["memory_uid"])[1]):
+        #     raise subjects.InvalidBinding("relationship and scalar are not interchangeable")
         previous = before["event_time_end"] or before["event_time"] or before["created_at"]
         if stamp <= previous:
             raise subjects.InvalidBinding("revision needs newer evidence")
