@@ -428,7 +428,7 @@ def test_replay_new_relation_wrong_name_and_rebinding_keep_direction(case):
     assert conn.execute("SELECT count(*) FROM subjects").fetchone()[0] == 2
     assert not service.form_actions([
         dict(relation, related_subject="罗兰", related_subject_id="s:2"),
-        dict(relation, related_subject="罗兰"),
+        dict(relation, related_subject="罗兰", quote="罗兰策划春展"),
         dict(relation, subject="秋展", subject_id="s:1"),
     ], **args)
     assert service.form_actions([dict(BELIEF, subject="秋展", aspect="进度", content="秋展尚未布置。")],
@@ -705,13 +705,16 @@ def test_review_binds_multiple_participants_to_one_object_from_same_statement(ca
     with closing(PeopleStore(db.db_path)) as people:
         people.create_person("林岚", person_id="alice")
         people.create_person("刘澄", person_id="bob")
+    private_id = subjects.identify(conn, MemoryScope.from_key("bob"), "刘澄", create=True)
     statement = "春季展览由许宁和我共同策划，许宁也叫小许。"
     turn(db, "1", statement)
     relation = dict(BELIEF, subject="春季展览", aspect="策划人", evidence_turn_ids=["T1"],
                     quote="春季展览由许宁和我共同策划")
     result, prompt = run_review(case, actions=[
-        dict(relation, related_subject=name, content=f"{name}参与策划春季展览。")
-        for name in ("许宁", "林岚", "刘澄")
+        dict(relation, related_subject="许宁", content="许宁参与策划春季展览。"),
+        dict(relation, related_subject="林岚", content="林岚参与策划春季展览。"),
+        dict(relation, related_subject="刘澄", related_subject_id=f"s:{private_id}",
+             content="刘澄参与策划春季展览。"),
     ],
         subject_links=[dict(operation="alias", subject="许宁", alias="小许", quote="许宁也叫小许")])
     assert "林岚" in prompt and "刘澄" not in prompt
@@ -729,13 +732,15 @@ def test_review_cannot_use_private_speaker_name_or_someone_elses_antecedent_in_g
     db, service, _ = case
     with closing(PeopleStore(db.db_path)) as people:
         people.create_person("林岚", person_id="alice")
+    private_id = subjects.identify(db._get_conn(), ALICE, "林岚", create=True)
     turn(db, "1", "负责人叫许宁。", "g", "bob")
     turn(db, "2", "她和我共同策划春展。", "g", "alice")
     item = dict(BELIEF, subject="春展", aspect="策划人", quote="她和我共同策划春展",
                 evidence_turn_ids=["T1"])
     llm = Mock()
     llm.chat.return_value = SimpleNamespace(content=json.dumps({"actions": [
-        dict(item, related_subject="林岚", content="林岚参与策划春展。"),
+        dict(item, related_subject="林岚", related_subject_id=f"s:{private_id}",
+             content="林岚参与策划春展。"),
         dict(item, related_subject="许宁", content="许宁参与策划春展。", context_quote="负责人叫许宁"),
     ]}))
     reviewer = TurnBatchMemoryReviewer(llm_client=llm, conversation_db=db,
@@ -758,7 +763,7 @@ def test_review_keeps_context_evidence_for_beliefs_and_relation_lookup(case):
                 quote="开幕日期是五月三日", context_quote="她负责春季展览", evidence_turn_ids=["T3"])
     result, _ = run_review(case, 3, actions=[
         relation, date,
-        dict(relation, related_subject="李明", content="春季展览由李明负责。"),
+        dict(relation, related_subject="李明", content="春季展览由李明负责。", context_quote="李明也叫小许"),
         dict(relation, context_quote="开幕日期是五月三日"),
         dict(date, context_quote="并无此人"),
     ], subject_links=[dict(operation="alias", subject="许宁", alias="小许", quote="许宁也叫小许")])
@@ -772,6 +777,27 @@ def test_review_keeps_context_evidence_for_beliefs_and_relation_lookup(case):
     assert len(evidence) == 2 and any(s.get("purpose") and "许宁" in s["text"] for s in evidence)
     recalled, _ = service.short_term.complete_window([], [], "小许的活动", person_id="alice")
     assert {m["id"] for m in recalled} == {1, 2}
+
+
+@pytest.mark.parametrize("target_ref", ["", "new"])
+def test_review_accepts_normalized_relation_names_without_literal_mentions(case, target_ref):
+    db, service, _ = case
+    text = "栖沄泵房第一车厂里暂报120块墙板。随车的折弯件40米，每米25元，另结。"
+    turn(db, "1", text)
+    relation = dict(BELIEF, subject="栖沄泵房第一车折弯件", aspect="随车所属车次",
+                    related_subject="栖沄泵房第一车墙板", content="折弯件随泵房第一车墙板同行。",
+                    quote="第一车厂里暂报120块墙板。随车的折弯件40米", evidence_turn_ids=["T1"])
+    if target_ref:
+        relation["related_subject_id"] = target_ref
+    result, _ = run_review(case, actions=[relation])
+    assert (result.added, result.rejected_relations) == (1, 0)
+    mid, = result.memory_ids
+    conn = db._get_conn()
+    parts, = subjects.subject_ids(conn, ALICE, relation["subject"])
+    panels, = subjects.subject_ids(conn, ALICE, relation["related_subject"])
+    assert subjects.endpoints(conn, service.short_term.get_active(mid)["memory_uid"]) == (parts, panels)
+    sources = read_evidence(conn, "alice", "a", [f"m0:{mid}"])["memories"][0]["sources"]
+    assert [s["text"] for s in sources] == [text]
 
 
 def test_normalized_relation_cannot_borrow_an_episode_from_another_message(case):

@@ -10,7 +10,7 @@ from typing import Any
 
 from .models import FormationResult, MemoryCandidate
 from .policies import ready_for_consolidation
-from ..evidence import artifact_snapshot_name, memory_ref, person_evidence_time, speaker_name
+from ..evidence import artifact_snapshot_name, memory_ref, person_evidence_time
 from .. import subjects
 from ..evolution import Meaning, Revision, link_support
 from ..recall import reply_only
@@ -259,8 +259,7 @@ class MemoryFormationService:
                 if meaning.related_subject:
                     if (meaning.basis != "stated" or len(original) != 1 or owner.kind != "person"
                             or not self._has_relation_evidence(
-                                raw, owner, meaning, original[0][1], person_text[original[0]],
-                                action_session, allowed_support_refs)):
+                                raw, owner, original[0][1], allowed_support_refs)):
                         logger.warning("[MemoryFormation] relation needs direct person evidence")
                         continue
                 if len(original) == 1:
@@ -362,26 +361,18 @@ class MemoryFormationService:
             LIMIT 2""", (session_id, message_id, quote.strip())).fetchall()
         return str(rows[0][0]) if len(rows) == 1 else None
 
-    def _has_relation_evidence(self, raw, owner, meaning, message_id, text, session_id, events):
-        """Verify provenance of the citation and endpoint, never the predicate or pronoun."""
-        if "quote" not in raw:
-            refs = raw.get("supported_by")
-            if not (events and isinstance(refs, list) and any(
-                isinstance(ref, str) and ref in events
-                and person_evidence_time(self.short_term._get_conn(), owner.id, ref, {message_id}) is not None
-                for ref in refs
-            )):
-                return False
-        if meaning.related_subject_id not in ("", "new"):
-            # Only scoped, exposed IDs reach bind(); unresolved references fail there.
+    def _has_relation_evidence(self, raw, owner, message_id, events):
+        """Quotes are already verified. Otherwise require an episode from the same message."""
+        if "quote" in raw:
             return True
-        name = subjects.name_key(meaning.related_subject)
-        if name in subjects.name_key(text) or name in subjects.name_key(raw.get("context_quote", "")):
-            return True
-        if self.conversation_db:
-            speaker = speaker_name(self.conversation_db._get_conn(), owner, session_id, message_id)
-            return name == subjects.name_key(speaker)
-        return False
+        refs = raw.get("supported_by")
+        if not events or not isinstance(refs, list):
+            return False
+        return any(
+            isinstance(ref, str) and ref in events
+            and person_evidence_time(self.short_term._get_conn(), owner.id, ref, {message_id}) is not None
+            for ref in refs
+        )
 
     @staticmethod
     def _inline_revisions(raw, candidates, evidence):
