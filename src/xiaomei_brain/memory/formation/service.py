@@ -99,10 +99,10 @@ class MemoryFormationService:
         owner = MemoryScope.from_key(user_id)
         messages = list(review_messages or ())
         links = subject_links if isinstance(subject_links, list) else []
-        if evidence_by_turn is None and any(
+        if evidence_by_turn is None and (source == "immediate" or any(
             isinstance(a, dict) and ("quote" in a or "valid_through" in a or "related_subject" in a)
             for a in actions
-        ):
+        )):
             for ref in sources.get("person", ()):
                 message = self.conversation_db.get_user_message(int(ref[1]), session_id)
                 if message:
@@ -135,6 +135,9 @@ class MemoryFormationService:
         for raw in actions:
             if not isinstance(raw, dict) or raw.get("lifetime", "ongoing") != "ongoing":
                 continue
+            # Legacy calculations stay readable, but are never a new review decision.
+            if source == "turn_batch_review" and raw.get("basis") == "calculated":
+                continue
             key = raw.get("id") if isinstance(raw.get("id"), str) else ""
             raw = self._resolve_subjects(raw, local, review_candidates, owner)
             if raw is None:
@@ -154,6 +157,30 @@ class MemoryFormationService:
                     logger.warning("[MemoryFormation] quote has no unique person source")
                     continue
                 evidence = tuple(r for r in evidence if r not in person_text or r in matches)
+            if raw.get("nature") == "event":
+                selectors = raw.get("evidence")
+                if isinstance(selectors, list) and "person" in selectors and selectors != ["person"]:
+                    continue  # Do not attribute our own interpretation to the speaker.
+                if source == "immediate" and selectors == ["person"]:
+                    if len(evidence) != 1:
+                        continue
+                    original = person_text.get(evidence[0], "").strip()
+                    if not original or ("quote" not in raw and len(original) > 300):
+                        continue
+                    # Keep a grounded summary. Older quote-only replies are still readable.
+                    summary = raw.get("content")
+                    if not isinstance(summary, str) or not summary.strip() or "quote" not in raw:
+                        summary = f"对方原话：「{raw.get('quote', original).strip()}」"
+                    raw = dict(raw, content=summary, structured_value={})
+                elif source == "immediate" and selectors == ["agent"] and raw.get("content"):
+                    raw = dict(raw, content=f"我当时的回复：{raw['content']}")
+                if "context_quote" in raw:
+                    if selectors != ["person"] or "quote" not in raw or len(evidence) != 1:
+                        continue
+                    context = self._episode_context(session_id, evidence[0][1], raw["context_quote"])
+                    if not context:
+                        continue
+                    evidence += (("context_message", context),)
             if evidence_by_turn is not None and not evidence:
                 logger.warning(
                     "[MemoryFormation] rejected review action without valid evidence turns",
@@ -231,12 +258,14 @@ class MemoryFormationService:
             try:
                 linked = revisions.get(key, [])
                 updates = self._revisions(linked, local, review_candidates)
+                episode = candidate.meaning and candidate.meaning.nature == "event"
                 if source == "turn_batch_review":
-                    updates += self._inline_revisions(raw, review_candidates)
+                    updates += self._inline_revisions(raw, review_candidates, evidence)
                     if not updates:
                         updates = self._scalar_conflicts(candidate, owner, review_candidates)
+                if episode and updates and (linked or source != "turn_batch_review"):
+                    raise subjects.InvalidBinding("episode corrections must cite the original inline")
                 if updates and ((linked and ids[key] != 1) or not candidate.meaning
-                                or candidate.meaning.nature != "belief"
                                 or candidate.operation != "ADD" or candidate.retention != "short_term"):
                     raise subjects.InvalidBinding("revision requires a unique evidenced ADD")
                 if len({r.old for r in updates}) != len(updates):
@@ -260,7 +289,7 @@ class MemoryFormationService:
                         if added:
                             local[key] = dict(added, ref=memory_ref(result.memory_id, short=table == "memories0"))
                             subjects.describe(conn, [local[key]])
-                if review_counts is not None:
+                if review_counts is not None and not episode:
                     review_counts["updated"] += len(updates)
                 results.append(result)
                 accepted.append((raw, result))
@@ -272,6 +301,18 @@ class MemoryFormationService:
                 if review_counts is not None:
                     review_counts["updated" if ok else "rejected"] += 1
         return results
+
+    def _episode_context(self, session_id, message_id, quote):
+        """Resolve a separate antecedent without expanding direct Turn evidence."""
+        if not isinstance(quote, str) or not quote.strip() or not self.conversation_db:
+            return None
+        rows = self.conversation_db._get_conn().execute("""
+            SELECT prior.id FROM messages current
+            JOIN messages prior ON prior.session_id=current.session_id AND prior.user_id=current.user_id
+            WHERE current.session_id=? AND current.id=? AND current.role='user'
+              AND prior.role='user' AND prior.id<current.id AND instr(prior.content, ?) > 0
+            LIMIT 2""", (session_id, message_id, quote.strip())).fetchall()
+        return str(rows[0][0]) if len(rows) == 1 else None
 
     def _grounded_relation(self, raw, meaning, owner, message_id, text, *, review, events):
         conn = self.short_term._get_conn()
@@ -292,8 +333,20 @@ class MemoryFormationService:
                                       meaning.related_subject_id, text)
 
     @staticmethod
-    def _inline_revisions(raw, candidates):
+    def _inline_revisions(raw, candidates, evidence):
         """An ADD can cite existing claims directly, without a generated local id."""
+        if raw.get("nature") == "event" and (raw.get("supersedes") or raw.get("conflicts")):
+            raise subjects.InvalidBinding("later facts cannot replace an episode")
+        if raw.get("nature") == "event" and raw.get("corrects", []) != []:
+            refs = raw["corrects"]
+            if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], str):
+                raise subjects.InvalidBinding("expected one corrected episode")
+            old = (candidates or {}).get(refs[0], {})
+            if (old.get("nature") != "event" or not old.get("review_source")
+                    or [mid for kind, mid in evidence if kind == "message"] != [old["review_source"]]
+                    or (raw.get("evidence") == ["person"] and "quote" not in raw)):
+                raise subjects.InvalidBinding("episode correction must cite the same reviewed message")
+            return (Revision(refs[0], "corrects"),)
         result = []
         for relation in ("corrects", "supersedes", "conflicts"):
             refs = raw.get(relation, [])
@@ -359,6 +412,8 @@ class MemoryFormationService:
                 continue
             if str(action.get("operation") or action.get("type") or "ADD").upper() != "ADD":
                 continue
+            if any(action.get(k, []) != [] for k in ("corrects", "supersedes", "conflicts")):
+                continue
             if sources or "evidence" in action:
                 # A real turn needs explicit evidence. WORK also uses execute_block
                 # but its legacy untyped ADD has no conversation to cite.
@@ -422,6 +477,9 @@ class MemoryFormationService:
     ) -> None:
         # Resolve local IDs only after the batch; never interpret them as database IDs.
         local = self.local_refs([result for _, result in accepted])
+        corrected = {raw["corrects"][0]: memory_ref(result.memory_id, short=True)
+                     for raw, result in accepted if raw.get("nature") == "event"
+                     and result.operation == "UPDATE" and raw.get("corrects")}
         events = [raw for raw, _ in accepted if raw.get("nature") == "event"
                   and isinstance(raw.get("quote"), str) and raw["quote"].strip()]
         for raw, result in accepted:
@@ -445,7 +503,7 @@ class MemoryFormationService:
                     continue
                 event = key if allowed_refs and key in allowed_refs else local.get(key)
                 if event:
-                    link_support(self.short_term._get_conn(), owner, event, belief)
+                    link_support(self.short_term._get_conn(), owner, corrected.get(event, event), belief)
 
     def form(
         self,
@@ -508,8 +566,9 @@ class MemoryFormationService:
             target_memory_id=target_memory_id,
             embedder=embedder or self._short_term_embedder,
         )
+        corrected = revisions and candidate.meaning and candidate.meaning.nature == "event"
         return FormationResult(
-            "short_term", short_id, candidate.operation, candidate.content,
+            "short_term", short_id, "UPDATE" if corrected else candidate.operation, candidate.content,
             candidate.scope_type, candidate.scope_id,
         )
 

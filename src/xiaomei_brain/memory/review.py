@@ -19,7 +19,7 @@ from typing import Any
 
 from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
-from .evidence import artifact_snapshot_name, memory_ref, person_evidence_time
+from .evidence import artifact_snapshot_name, episode_sources, memory_ref, person_evidence_time
 from .evolution import Revision, revise_belief
 from . import subjects
 from .recall import expand, reply_only
@@ -130,6 +130,7 @@ class TurnBatchMemoryReviewer:
         long_candidates = self._long_term_candidates(query, person_id=owner)
         scope = MemoryScope.from_key(owner)
         direct = self._batch_memories(batch, outputs, scope)
+        self._mark_episode_sources(direct, scope, batch, evidence_by_turn)
         candidates = dict(direct)
         for short, items in ((True, short_candidates), (False, long_candidates)):
             for item in items:
@@ -137,6 +138,7 @@ class TurnBatchMemoryReviewer:
                     continue
                 if ref := memory_ref(item.get("id"), short=short):
                     candidates.setdefault(ref, item)
+        candidates = {ref: m for ref, m in candidates.items() if m.get("basis") != "calculated"}
         for layer in ("m0:", "m1:"):
             selected = [item for ref, item in candidates.items() if ref.startswith(layer)]
             for mid in reply_only(self.short_term._get_conn(), selected, short=layer == "m0:"):
@@ -390,6 +392,33 @@ class TurnBatchMemoryReviewer:
         return (f'nature=belief subject={item["subject"]} aspect={item["aspect"]} '
                 f'basis={item["basis"]} state={item.get("state") or "current"}')
 
+    def _mark_episode_sources(self, direct, owner, batch, evidence_by_turn):
+        """Expose the exact turn, never infer the source from rank or wording."""
+        conn = self.short_term._get_conn()
+        labels = {mid: (label, speaker) for label, refs in evidence_by_turn.items()
+                  if label not in batch["turn_ids"] for speaker, mid in refs
+                  if speaker in ("person", "agent")}
+        messages = {str(m["id"]): m for m in batch["messages"]}
+        for ref, item in direct.items():
+            if item.get("nature") != "event":
+                continue
+            sources = episode_sources(conn, owner, ref)
+            primary = [mid for kind, mid in sources if kind == "message"]
+            if len(primary) != 1 or primary[0] not in labels:
+                continue
+            mid = primary[0]
+            label, speaker = labels[mid]
+            item["source_turn"] = f"{label}/{speaker}"
+            if len(messages[mid]["content"]) <= 2000:
+                item["review_source"] = mid
+            for kind, previous in sources:
+                if kind != "context_message":
+                    continue
+                prior = self.db.get_user_message(int(previous), batch["session_id"])
+                if (prior and prior["user_id"] == messages[mid]["user_id"]
+                        and prior["id"] < int(mid)):
+                    item["source_context"] = prior["content"][:500]
+
     def _batch_memories(
         self, batch: dict[str, Any], outputs: dict, owner: MemoryScope,
     ) -> dict[str, dict[str, Any]]:
@@ -486,6 +515,10 @@ class TurnBatchMemoryReviewer:
     def _candidate_line(cls, ref, item):
         obj = subjects.label(item)
         identity = f" 对象={obj}" if obj else ""
+        if item.get("source_turn"):
+            identity += f' 直接来源={item["source_turn"]}'
+        if item.get("source_context"):
+            identity += f' 指代依据={json.dumps(item["source_context"], ensure_ascii=False)}'
         return (f'- [{ref} {cls._format_meaning(item)} time={cls._format_time_range(item)}{identity}] '
                 f'{item.get("content", "")}')
 

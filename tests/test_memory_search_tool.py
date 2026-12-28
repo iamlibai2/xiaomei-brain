@@ -9,7 +9,7 @@ class _Memory:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
-    def recall(self, query: str, *, user_id: str, top_k: int):
+    def recall(self, query: str, *, user_id: str, top_k: int, include_calculated: bool = False):
         self.calls.append({"query": query, "user_id": user_id, "top_k": top_k})
         return []
 
@@ -61,7 +61,7 @@ def test_memory_search_falls_back_to_runtime_memory_scope():
 
 def test_memory_search_displays_extended_memory_types():
     memory = _Memory()
-    memory.recall = lambda query, *, user_id, top_k: [
+    memory.recall = lambda query, *, user_id, top_k, **kwargs: [
         {"id": 1, "type": "common", "content": "world.docx 是之前使用的 world 文件", "score": 0.9},
         {"id": 2, "type": "preference_signal", "content": "博士喜欢简洁表达", "score": 0.8},
     ]
@@ -78,7 +78,7 @@ def test_memory_search_displays_extended_memory_types():
 
 def test_memory_search_does_not_report_empty_content_as_results():
     memory = _Memory()
-    memory.recall = lambda query, *, user_id, top_k: [
+    memory.recall = lambda query, *, user_id, top_k, **kwargs: [
         {"id": 1, "type": "common", "content": "", "score": 0.9},
         {"id": 2, "type": "future_type", "content": "   ", "score": 0.8},
     ]
@@ -92,7 +92,7 @@ def test_memory_search_does_not_report_empty_content_as_results():
 
 def test_memory_search_distinguishes_event_time_from_formation_time():
     memory = _Memory()
-    memory.recall = lambda query, *, user_id, top_k: [
+    memory.recall = lambda query, *, user_id, top_k, **kwargs: [
         {
             "id": 1,
             "type": "common",

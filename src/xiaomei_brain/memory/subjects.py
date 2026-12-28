@@ -421,7 +421,8 @@ def ids_for(items: list[dict], owner: MemoryScope) -> list[int]:
 
 
 def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float,
-            events: bool = False, facets_only: bool = False, bounded: bool = True) -> list[dict]:
+            events: bool = False, facets_only: bool = False, bounded: bool = True,
+            include_calculated: bool = False) -> list[dict]:
     """Fetch bounded live candidates by object, not by vector rank or current tier."""
     if not ids:
         return []
@@ -452,6 +453,7 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
                 PARTITION BY l.sid,m.nature ORDER BY m.created_at DESC,m.id DESC
             ) AS pos FROM linked l JOIN {table} m ON m.memory_uid=l.uid
             WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.status='active'
+              AND (:include_calculated OR m.basis IS NOT 'calculated')
               AND (m.valid_until IS NULL OR m.valid_until>:now) {verified}
               AND (m.nature='belief' OR (:events AND m.nature='event'))
         )
@@ -460,11 +462,12 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
             FROM ranked WHERE NOT :bounded OR pos<=32 GROUP BY id
         ) r ON r.id=m.id
     """, dict(scope=owner.kind, owner=owner.id, ids=json.dumps(ids),
-              now=now, events=events, bounded=bounded))
+              now=now, events=events, bounded=bounded, include_calculated=include_calculated))
     return [dict(r) for r in rows]
 
 
-def previous_versions(conn, owner: MemoryScope, current: list[str], anchors: list[int], now: float):
+def previous_versions(conn, owner: MemoryScope, current: list[str], anchors: list[int], now: float,
+                      *, include_calculated: bool = False):
     """One revision back, including the former end of a reassigned relationship.
 
     The old row is context for its replacement, never a new traversal seed.
@@ -481,6 +484,7 @@ def previous_versions(conn, owner: MemoryScope, current: list[str], anchors: lis
         FROM {table} m JOIN memory_subjects ms ON ms.memory_uid=m.memory_uid
         JOIN subjects s ON s.id=ms.subject_id AND s.scope_type=m.scope_type AND s.scope_id=m.scope_id
         WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.nature='belief' {verified}
+          AND (:include_calculated OR m.basis IS NOT 'calculated')
           AND ms.retired_at IS NULL AND COALESCE(ms.role,'primary')='primary'
           AND ((m.status='active' AND (m.valid_until IS NULL OR m.valid_until>:now))
                OR (m.status='historical' AND m.state IN ('corrected','superseded')))
@@ -500,4 +504,4 @@ def previous_versions(conn, owner: MemoryScope, current: list[str], anchors: lis
         JOIN versions new ON new.uid=e.source_uid AND new.status='active' AND new.sid=old.sid
         ORDER BY old.created_at DESC LIMIT 32
     """, dict(scope=owner.kind, owner=owner.id, current=json.dumps(current),
-              anchors=json.dumps(anchors), now=now)).fetchall()
+              anchors=json.dumps(anchors), now=now, include_calculated=include_calculated)).fetchall()

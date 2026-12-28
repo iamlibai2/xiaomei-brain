@@ -1515,6 +1515,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         type_weights: dict[str, float] | None = None,
         mem_type: str | None = None,
         *,
+        include_calculated: bool = False,
         _query_vector: list[float] | None = None,
     ) -> list[dict[str, Any]]:
         """Recall memories by semantic similarity.
@@ -1533,6 +1534,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                         Only returns memories whose event_time falls within this range.
             mem_type: Optional memory type to filter by (e.g. 'common').
                       If None, no type filter is applied.
+            include_calculated: Include historical calculations for explicit lookup only.
         """
         # Clean surrogate characters from query
         try:
@@ -1557,7 +1559,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             if not ids:
                 return grounded
             now = time.time()
-            rows = expand(conn, owner, ids, query, grounded, short=False, now=now)
+            rows = expand(conn, owner, ids, query, grounded, short=False, now=now,
+                          include_calculated=include_calculated)
             subjects.describe(conn, rows)
             selected = object_order(rows, ids, query)[:top_k]
             original = {m["id"] for m in grounded}
@@ -1582,7 +1585,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                 context,
                 type_weights,
                 mem_type,
-                query_vector=_query_vector,
+                query_vector=_query_vector, include_calculated=include_calculated,
             )
             from xiaomei_brain.base.vector_trace import record_vector_trace
             recalled = project(result)
@@ -1606,7 +1609,10 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                 "[Memory RECALL] Vector search failed, falling back to keywords: %s", e,
             )
             try:
-                result = self._keyword_recall(query, user_id, top_k, sources, scene, time_range, context, type_weights, mem_type)
+                result = self._keyword_recall(
+                    query, user_id, top_k, sources, scene, time_range, context, type_weights, mem_type,
+                    include_calculated=include_calculated,
+                )
                 return project(result)
             except Exception as e2:
                 logger.error("[Memory RECALL] Keyword recall also failed: %s", e2)
@@ -1656,7 +1662,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             SELECT * FROM memories
             WHERE {visible_sql()}
               AND status = 'active'
-              AND type = 'common'
+              AND type = 'common' AND basis IS NOT 'calculated'
               AND (valid_until IS NULL OR valid_until > ?)
             ORDER BY strength * importance DESC
             LIMIT ?
@@ -1693,6 +1699,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         type_weights: dict[str, float] | None = None,
         mem_type: str | None = None,
         *,
+        include_calculated: bool = False,
         query_vector: list[float] | None = None,
     ) -> list[dict[str, Any]]:
         """Semantic recall using LanceDB vector search."""
@@ -1728,6 +1735,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         sql = f"""SELECT * FROM memories WHERE id IN ({placeholders})
                   AND status = '{STATUS_ACTIVE}' AND {visible_sql()}"""
         params = [*mem_ids, *MemoryScope.from_key(user_id)]
+        if not include_calculated:
+            sql += " AND basis IS NOT 'calculated'"
         if mem_type:
             sql += " AND type = ?"
             params.append(mem_type)
@@ -1835,11 +1844,13 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         context: str = "auto",
         type_weights: dict[str, float] | None = None,
         mem_type: str | None = None,
+        *, include_calculated: bool = False,
     ) -> list[dict[str, Any]]:
         """Fallback keyword recall using LIKE."""
         conn = self._get_conn()
         keywords = self._extract_keywords(query)
-        rows = self._search_by_keywords(conn, keywords, user_id, top_k, sources, mem_type)
+        rows = self._search_by_keywords(conn, keywords, user_id, top_k, sources, mem_type,
+                                        include_calculated=include_calculated)
 
         result = []
         seen_ids = set()
@@ -2404,6 +2415,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                         f"""SELECT id, content, created_at, event_time, event_time_end, type FROM memories
                             WHERE id IN ({mem_placeholders})
                               AND status = '{STATUS_ACTIVE}' AND {visible_sql()}
+                              AND basis IS NOT 'calculated'
                               AND (valid_until IS NULL OR valid_until > ?)""",
                         [*next_ids, *owner, time.time()],
                     ).fetchall()
@@ -2763,6 +2775,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         self, conn: sqlite3.Connection, keywords: list[str],
         user_id: str, top_k: int, sources: list[str] | None = None,
         mem_type: str | None = None,
+        *, include_calculated: bool = False,
     ) -> list[sqlite3.Row]:
         """Keyword-based search (fallback when LanceDB unavailable)."""
         all_rows = []
@@ -2774,6 +2787,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                            WHERE {visible_sql("m")}
                              AND m.status = '{STATUS_ACTIVE}'"""
                     params: list = list(MemoryScope.from_key(user_id))
+                    if not include_calculated:
+                        sql += " AND m.basis IS NOT 'calculated'"
                     if sources:
                         src_placeholders = ",".join("?" * len(sources))
                         sql += f" AND m.source IN ({src_placeholders})"

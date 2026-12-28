@@ -303,7 +303,8 @@ def test_search_tool_uses_bound_group_not_speakers_private_history(stores):
     long.add_relation(seed, group, "causal")
     calls = []
 
-    def recall(query, *, user_id, top_k):
+    def recall(query, *, user_id, top_k, include_calculated=False):
+        assert include_calculated
         calls.append(user_id)
         return [{"id": seed, "content": "共享规则"}]
 

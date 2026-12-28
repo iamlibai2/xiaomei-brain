@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
-from .evidence import person_evidence_time
+from .evidence import episode_sources, person_evidence_time
 from .scope import MemoryScope
 from . import subjects
 
@@ -233,6 +233,33 @@ def revise_belief(conn: sqlite3.Connection, owner: MemoryScope, new: str,
                 WHERE id=? AND memory_uid=?""",
                 (state, effective_at, before["since"], before["id"], before["memory_uid"]),
             )
+
+
+def correct_episode(conn, owner: MemoryScope, new_id: int, revision: Revision) -> None:
+    """A better reading of the original statement, never a later change of fact."""
+    old = revision.old
+    if revision.relation != "corrects" or owner.kind != "person":
+        raise subjects.InvalidBinding("invalid episode correction")
+    now = time.time()
+    new = f"m0:{new_id}"
+    rows = conn.execute(f"""WITH live AS ({_live_memories(conn)})
+        SELECT ref, uid FROM live WHERE nature='event' AND ref IN (:old,:new)""",
+        dict(scope=owner.kind, owner=owner.id, now=now, old=old, new=new))
+    uids = dict(rows)
+    if len(uids) != 2 or uids[new] == uids[old]:
+        raise subjects.InvalidBinding("episode changed during review")
+
+    def primary(ref):
+        return [tuple(r) for r in episode_sources(conn, owner, ref) if r[0] != "context_message"]
+
+    before = primary(old)
+    if len(before) != 1 or before[0][0] != "message" or primary(new) != before:
+        raise subjects.InvalidBinding("correction must keep the same original statement")
+    table = "memories0" if old.startswith("m0:") else "memories"
+    conn.execute("""INSERT INTO memory_links(source_uid,target_uid,relation,created_at)
+                    VALUES (?,?,'corrects',?)""", (uids[new], uids[old], now))
+    conn.execute(f"""UPDATE {table} SET status='historical', state='corrected', valid_until=?
+                     WHERE memory_uid=?""", (now, uids[old]))
 
 
 def link_support(conn: sqlite3.Connection, owner: MemoryScope, event: str, belief: str) -> bool:

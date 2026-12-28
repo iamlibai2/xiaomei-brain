@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
-from .evolution import Meaning, Revision, ensure_evolution_schema, reject_replay, revise_belief, search_text
+from .evolution import (Meaning, Revision, correct_episode, ensure_evolution_schema, reject_replay,
+                        revise_belief, search_text)
 from .recall import (complete_window, expand, focus_subjects, follow_beliefs, object_order,
                      prioritize, relevance, reply_only)
 from .scope import MemoryScope, visible_sql
@@ -191,8 +192,13 @@ class ShortTermMemoryStore(SQLiteStore):
             memory_id, created = self._record_candidate(conn, candidate)
             if candidate.revisions:
                 owner = MemoryScope(candidate.scope_type, candidate.scope_id)
-                revise_belief(conn, owner, f"m0:{memory_id}", candidate.revisions,
-                              {mid for kind, mid in candidate.evidence_refs if kind == "message"})
+                if candidate.meaning and candidate.meaning.nature == "event":
+                    if not created or len(candidate.revisions) != 1 or candidate.formation_source != "turn_batch_review":
+                        raise subjects.InvalidBinding("episode correction requires one new reviewed version")
+                    correct_episode(conn, owner, memory_id, candidate.revisions[0])
+                else:
+                    revise_belief(conn, owner, f"m0:{memory_id}", candidate.revisions,
+                                  {mid for kind, mid in candidate.evidence_refs if kind == "message"})
         if created:
             meaning = candidate.meaning
             content = candidate.content.strip()
@@ -478,6 +484,7 @@ class ShortTermMemoryStore(SQLiteStore):
                WHERE scope_type = ? AND scope_id = ?
                  AND (scope_type = 'person' OR scope_verified = 1)
                  AND status = 'active' AND (valid_until IS NULL OR valid_until > ?)
+                 AND basis IS NOT 'calculated'
                ORDER BY last_seen_at DESC LIMIT 80""",
             (scope_type, scope_id, time.time()),
         ).fetchall()
@@ -651,6 +658,7 @@ class ShortTermMemoryStore(SQLiteStore):
         limit: int = 8,
         now: float | None = None,
         query_vector: list[float] | None = None,
+        include_calculated: bool = False,
     ) -> list[dict[str, Any]]:
         """Recall active memories after deterministic scope filtering."""
         cutoff = time.time() if now is None else float(now)
@@ -663,8 +671,9 @@ class ShortTermMemoryStore(SQLiteStore):
             f"""SELECT * FROM memories0
                 WHERE ({clauses}) AND status = 'active' AND (valid_until IS NULL OR valid_until > ?)
                   AND (scope_type = 'person' OR scope_verified = 1)
+                  AND (? OR basis IS NOT 'calculated')
                 ORDER BY last_seen_at DESC, id DESC""",
-            (*owner, cutoff),
+            (*owner, cutoff, include_calculated),
         ).fetchall()
 
         conn = self._get_conn()
@@ -672,7 +681,8 @@ class ShortTermMemoryStore(SQLiteStore):
         excluded = reply_only(conn, items, short=True)
         items = focus_subjects([m for m in items if m["id"] not in excluded], query)
         ids = subjects.named(conn, owner, query)
-        items = expand(conn, owner, ids, query, items, short=True, now=cutoff)
+        items = expand(conn, owner, ids, query, items, short=True, now=cutoff,
+                       include_calculated=include_calculated)
         extra, _ = follow_beliefs(conn, items, now=cutoff)
         items.extend(extra)
         cached = self._cached_vectors(items) if query_vector is not None else {}
@@ -700,7 +710,8 @@ class ShortTermMemoryStore(SQLiteStore):
         ranked = object_order(items, ids, query)
         return prioritize(ranked)[: max(1, min(int(limit), 20))]
 
-    def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None, subject_ref=""):
+    def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None, subject_ref="",
+                        include_calculated=False):
         def score_facets(items):
             vectors = self._cached_vectors(items)
             for item in items:
@@ -708,7 +719,7 @@ class ShortTermMemoryStore(SQLiteStore):
                     item["semantic_match"] = self._cosine_similarity(vectors[item["id"]], query_vector)
 
         return complete_window(self._get_conn(), recent, permanent, query, person_id=person_id,
-                               subject_ref=subject_ref,
+                               subject_ref=subject_ref, include_calculated=include_calculated,
                                rank_extra=score_facets if query_vector is not None else None)
 
     @staticmethod

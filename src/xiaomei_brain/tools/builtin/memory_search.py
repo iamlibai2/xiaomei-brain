@@ -35,20 +35,23 @@ def _search_window(longterm, short, query, user_id, top_k, subject_ref):
     if subject_ref:
         # No vector fallback: an invalid or foreign object must not open a
         # similarly named branch. resolve() checks the runtime owner in SQLite.
-        return short.complete_window([], [], query, person_id=user_id, subject_ref=subject_ref)
+        return short.complete_window([], [], query, person_id=user_id, subject_ref=subject_ref,
+                                     include_calculated=True)
     vector = None
     if short and callable(getattr(type(longterm), "_vector_recall", None)):
         try:
             vector = longterm._embed_batch([query], source="memory.search")[0]
         except Exception:
             logger.debug("Search embedding unavailable", exc_info=True)
-    seeds = longterm.recall(query, user_id=user_id, top_k=top_k,
+    seeds = longterm.recall(query, user_id=user_id, top_k=top_k, include_calculated=True,
                             **({"_query_vector": vector} if vector is not None else {})) if longterm else []
     if not short:
         return [], seeds
-    recent = short.recall(query, person_id=user_id, query_vector=vector, limit=top_k)
+    recent = short.recall(query, person_id=user_id, query_vector=vector, limit=top_k,
+                          include_calculated=True)
     recent = [m for m in recent if m.get("semantic_match", 0) > 0 or m.get("text_match", 0) > 0]
-    return short.complete_window(recent, seeds, query, person_id=user_id, query_vector=vector)
+    return short.complete_window(recent, seeds, query, person_id=user_id, query_vector=vector,
+                                 include_calculated=True)
 
 
 def create_memory_search_tools(agent: Any = None) -> list[Tool]:
@@ -108,7 +111,7 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
             logger.info("[MemorySearch] No seed memories found")
             return f"没有找到与「{query}」相关的记忆。"
 
-        rows = ordered_memories(recent, seeds)
+        rows = ordered_memories(recent, seeds, include_calculated=True)
         if not subject_ref and longterm:
             # Only long-term IDs belong in the legacy relation graph.
             seen = {m["id"] for m in seeds}
@@ -153,7 +156,9 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
         for m in page:
             ref = memory_ref(m["id"], short=m["memory_layer"] == "short_term")
             kind = m.get("type") or m.get("kind") or "未分类"
-            if m.get("nature") == "belief":
+            if m.get("basis") == "calculated":
+                kind = "历史计算，非当前事实，需按有效依据重算"
+            elif m.get("nature") == "belief":
                 kind = "尚待核实" if (m.get("disputed") or m.get("state") == "pending"
                                      or m.get("basis") == "inferred") else "当前认知"
             elif m.get("nature") == "event":
@@ -162,7 +167,10 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
             lines.append(f"- [{ref}] [{kind}] [{time_label(m)}] {topic} {m['content']}")
             for old in m.get("previous", ()):
                 old_ref = memory_ref(old["id"], short=old["layer"] == "m0")
-                lines.append(f"  [{old_ref}] 历史认知（已失效 → {ref}）：{old['content']}")
+                if old.get("basis") == "calculated":
+                    lines.append(f"  [{old_ref}] 历史计算（已失效 → {ref}）[{time_label(old)}]：{old['content']}")
+                else:
+                    lines.append(f"  [{old_ref}] 历史认知（已失效 → {ref}）：{old['content']}")
         if offset + len(page) < len(rows):
             lines.append(f"仅展示部分结果。保持查询条件，下一页传 offset={offset + len(page)}。")
         return "\n".join(lines)

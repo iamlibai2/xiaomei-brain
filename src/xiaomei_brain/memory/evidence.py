@@ -57,9 +57,9 @@ def _owner(conn: sqlite3.Connection, person_id: str, session_id: str) -> str:
 
 # Both the summary and every intermediate row must belong to the caller.
 # Shared knowledge grants no access to the private turns it was learned from.
-# Only an explicit evidence lookup may visit a retired belief. This never makes
-# an expired, discarded or consolidated short reference directly accessible.
-_HISTORY = "status='historical' AND nature='belief' AND state IN ('superseded','corrected')"
+# Historical versions remain available only for explicit evidence lookup.
+_HISTORY = ("status='historical' AND ((nature='belief' AND state IN ('superseded','corrected'))"
+            " OR (nature='event' AND state='corrected'))")
 _LONG = f"((status='active' AND (valid_until IS NULL OR valid_until>:now)) OR ({_HISTORY}))"
 _SHORT = _LONG
 _LINKS = f"""
@@ -85,13 +85,13 @@ _LINKS = f"""
           AND CAST(s.id AS TEXT) = p.evidence_id
           AND s.scope_type = m.scope_type AND s.scope_id = m.scope_id
     ) r JOIN memory_evidence_links e ON e.memory_layer = r.layer AND e.memory_id = r.id
-    WHERE e.evidence_type IN ('message', 'tool_result', 'artifact')
+    WHERE e.evidence_type IN ('message', 'context_message', 'tool_result', 'artifact')
 """
 
 # Artifacts can be overwritten. Match the precise row, turn and revision.
 _SOURCES = f"""
     FROM ({_LINKS}) l
-    LEFT JOIN messages m ON l.evidence_type IN ('message','tool_result')
+    LEFT JOIN messages m ON l.evidence_type IN ('message','context_message','tool_result')
         AND m.id = l.evidence_id AND CAST(m.id AS TEXT) = l.evidence_id
     LEFT JOIN artifacts a ON l.evidence_type = 'artifact'
         AND json_array_length(l.revision) = 3
@@ -106,6 +106,7 @@ _SOURCES = f"""
     ) AND (
         a.id IS NOT NULL OR (
             trim(m.content, char(9,10,13,32)) <> '' AND (
+                (l.evidence_type='context_message' AND m.role='user') OR
                 (l.evidence_type = 'message' AND (
                     m.role = 'user' OR (m.role = 'assistant' AND CASE WHEN json_valid(m.metadata)
                         THEN COALESCE(json_array_length(m.metadata, '$.tool_calls'), 0) = 0 END)
@@ -115,6 +116,25 @@ _SOURCES = f"""
         )
     )
 """
+
+
+def episode_sources(conn, owner: MemoryScope, ref: str) -> list[sqlite3.Row]:
+    """Direct and contextual citations of an already scoped episode, including promotion."""
+    layer, mid = ("short_term" if ref.startswith("m0:") else "long_term"), int(ref[3:])
+    return conn.execute("""
+        WITH sources(layer,mid) AS (
+            SELECT ?, ?
+            UNION ALL
+            SELECT 'short_term', s.id FROM memory_evidence_links p
+            JOIN memories0 s ON s.id=p.evidence_id AND s.consolidated_memory_id=p.memory_id
+            WHERE p.memory_layer=? AND p.memory_layer='long_term' AND p.memory_id=?
+              AND p.evidence_type='short_term_memory' AND s.status='consolidated'
+              AND s.scope_type=? AND s.scope_id=?
+        )
+        SELECT DISTINCT e.evidence_type, e.evidence_id
+        FROM sources s JOIN memory_evidence_links e ON e.memory_layer=s.layer AND e.memory_id=s.mid
+        WHERE e.evidence_type!='short_term_memory'
+    """, (layer, mid, layer, mid, *owner)).fetchall()
 
 
 def person_evidence_time(conn: sqlite3.Connection, owner: str, ref: str,
@@ -163,6 +183,8 @@ def _project(row: sqlite3.Row, *, group: bool, person_id: str, limit: int) -> di
     if not text.strip():
         return None
     item = {"source": source, "time": stamp, "text": text}
+    if row["evidence_type"] == "context_message":
+        item["purpose"] = "指代依据，非本次告知"
     if clipped:
         item["truncated"] = True
     if source == "tool_result":
@@ -202,28 +224,34 @@ def _collect_changes(conn: sqlite3.Connection, params: dict, results: dict) -> N
     """One hop, by stable identity. Return references, never copy a related message."""
     rows = conn.execute(f"""
         WITH versions AS NOT MATERIALIZED (
-            SELECT id, 'm0:' || id AS ref, memory_uid AS uid, state
+            SELECT id, 'm0:' || id AS ref, memory_uid AS uid, state, basis, nature
             FROM memories0 WHERE scope_type='person' AND scope_id=:owner
-              AND nature='belief' AND {_SHORT}
+              AND nature IN ('belief','event') AND {_SHORT}
             UNION ALL
-            SELECT id, 'm1:' || id, memory_uid, state
+            SELECT id, 'm1:' || id, memory_uid, state, basis, nature
             FROM memories WHERE scope_type='person' AND scope_id=:owner
-              AND nature='belief' AND {_LONG}
+              AND nature IN ('belief','event') AND {_LONG}
         )
-        SELECT v.ref, v.state, l.relation, n.ref AS other, v.uid=l.source_uid AS is_new
+        SELECT v.ref, v.nature, v.state, v.basis, l.relation, n.ref AS other, v.uid=l.source_uid AS is_new
         FROM json_each(:refs) q JOIN versions v ON v.id=substr(q.value,4) AND v.ref=q.value
         LEFT JOIN memory_links l ON (l.source_uid=v.uid OR l.target_uid=v.uid)
              AND l.relation IN ('supersedes','corrects','conflicts')
         LEFT JOIN versions n ON n.uid=CASE WHEN v.uid=l.source_uid THEN l.target_uid ELSE l.source_uid END
+        WHERE v.nature='belief' OR (l.relation='corrects' AND n.nature='event')
         ORDER BY l.created_at DESC
     """, params)
     for row in rows:
         item = results[row["ref"]]
         if not item["sources"]:
             continue
-        item["state"] = row["state"]
-        if row["state"] in ("superseded", "corrected"):
+        item["state"] = row["state"] or "active"
+        if row["nature"] == "event" and row["state"] == "corrected":
+            item["note"] = "历史经历，原概括有误，已按当时证据校正。"
+        elif row["state"] in ("superseded", "corrected"):
             item["note"] = "历史认知，已被替代或纠正，不能当作当前事实。"
+        elif row["basis"] == "calculated":
+            item["state"] = "historical"
+            item["note"] = "历史计算，仅供回查；回答现状时需按有效依据重算。"
         if row["other"] and len(item.get("changes", [])) < MAX_REFS:
             side = "old" if row["is_new"] else "new"
             item.setdefault("changes", []).append({"relation": row["relation"], side: row["other"]})

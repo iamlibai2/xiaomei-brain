@@ -73,7 +73,7 @@ def _related_claims(items):
     """Co-present nearby facets without deciding they contradict each other."""
     groups = {}
     for m in items:
-        if m.get("nature") == "belief":
+        if m.get("nature") == "belief" and m.get("basis") != "calculated":
             key = (m["scope_type"], m["scope_id"], subjects.primary_ref(m) or _compact(m["subject"]))
             groups.setdefault(key, []).append(m)
     for values in groups.values():
@@ -125,7 +125,7 @@ def _connections(conn: sqlite3.Connection, seeds: list[dict], now: float):
         records.append(("memories", "m1", ""))
     versions = " UNION ALL ".join(f"""
         SELECT memory_uid AS uid, '{prefix}' AS layer, id, scope_type, scope_id, nature,
-               (status='active' AND (valid_until IS NULL OR valid_until>:now)) AS live
+               (status='active' AND basis IS NOT 'calculated' AND (valid_until IS NULL OR valid_until>:now)) AS live
         FROM {table} WHERE memory_uid IS NOT NULL AND status IN ('active','historical') {scope}
     """ for table, prefix, scope in records)
     return conn.execute(f"""
@@ -222,13 +222,14 @@ def prioritize(ranked: list[dict]) -> list[dict]:
     return list(ordered.values())
 
 
-def expand(conn, owner, ids, query, items, *, short, now, events=True, facets_only=False, bounded=True):
+def expand(conn, owner, ids, query, items, *, short, now, events=True, facets_only=False,
+           bounded=True, include_calculated=False):
     """Collect other aspects while retaining the original hit metadata and ranks."""
     if not ids:
         return items
     known = {m["memory_uid"] for m in items if m.get("memory_uid")}
     rows = subjects.members(conn, owner, ids, short=short, now=now, events=events,
-                            facets_only=facets_only, bounded=bounded)
+                            facets_only=facets_only, bounded=bounded, include_calculated=include_calculated)
     extra = [m for m in rows if m["memory_uid"] not in known]
     incomplete = {m["memory_uid"] for m in rows if m.get("more_facets")}
     if incomplete:
@@ -282,11 +283,12 @@ def _neighbours(items, roots, query):
     return sorted(ranked, key=ranked.get, reverse=True)
 
 
-def _history(conn, owner, anchors, recent, permanent, now):
+def _history(conn, owner, anchors, recent, permanent, now, *, include_calculated):
     current = {m["memory_uid"]: m for m in recent + permanent
                if m.get("nature") == "belief" and m.get("memory_uid")
                and (m["scope_type"], m["scope_id"]) == owner}
-    rows = subjects.previous_versions(conn, owner, list(current), anchors, now)
+    rows = subjects.previous_versions(conn, owner, list(current), anchors, now,
+                                      include_calculated=include_calculated)
     for layer, items in (("m0", recent), ("m1", permanent)):
         previous = [dict(r, nature="belief", memory_uid=r["uid"]) for r in rows if r["layer"] == layer]
         excluded = reply_only(conn, previous, short=layer == "m0")
@@ -360,8 +362,11 @@ def _window_candidates(items, *, roots, neighbours, query, prior, ambiguous, dir
 
 
 def complete_window(conn, recent: list[dict], permanent: list[dict], query: str, *,
-                    person_id=None, rank_extra=None, subject_ref=""):
+                    person_id=None, rank_extra=None, subject_ref="", include_calculated=False):
     """A hit and its conclusion may now be in different stores. Keep IDs separate."""
+    if not include_calculated:
+        recent = [m for m in recent if m.get("basis") != "calculated"]
+        permanent = [m for m in permanent if m.get("basis") != "calculated"]
     if person_id is not None and not person_id:
         return [], []
     now = time.time()
@@ -399,8 +404,9 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         if not target:
             continue
         ids.extend(target)
-        recent = expand(conn, owner, target, query, recent, short=True, now=now, bounded=not subject_ref)
-        permanent = expand(conn, owner, target, query, permanent, short=False, now=now, bounded=not subject_ref)
+        opts = dict(now=now, bounded=not subject_ref, include_calculated=include_calculated)
+        recent = expand(conn, owner, target, query, recent, short=True, **opts)
+        permanent = expand(conn, owner, target, query, permanent, short=False, **opts)
     roots = {f"s:{sid}" for sid in ids}
     neighbours, history = [], []
     if person_id and ids:
@@ -413,9 +419,11 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
                 follow_beliefs(conn, relations, now=now)
                 neighbours = _neighbours(relations, roots, query)
             linked = [int(ref[2:]) for ref in neighbours[:4]]
-            recent = expand(conn, owner, linked, query, recent, short=True, now=now, facets_only=True)
-            permanent = expand(conn, owner, linked, query, permanent, short=False, now=now, facets_only=True)
-            history = list(_history(conn, owner, ids, recent, permanent, now))
+            opts = dict(now=now, facets_only=True, include_calculated=include_calculated)
+            recent = expand(conn, owner, linked, query, recent, short=True, **opts)
+            permanent = expand(conn, owner, linked, query, permanent, short=False, **opts)
+            history = list(_history(conn, owner, ids, recent, permanent, now,
+                                    include_calculated=include_calculated))
             subjects.describe(conn, history)
         if rank_extra:
             rank_extra([m for m in recent if "semantic_match" not in m])
@@ -449,14 +457,16 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
     return recent, permanent
 
 
-def ordered_memories(recent, permanent):
+def ordered_memories(recent, permanent, *, include_calculated=False):
     """Combine eligible candidates without conflating equal IDs from different tables."""
     now = time.time()
     rows = [dict(m, memory_layer=layer) for layer, group in (
         ("short_term", recent), ("long_term", permanent)
     ) for m in group if m.get("status", "active") == "active" and m.get("content")
+            and (include_calculated or m.get("basis") != "calculated")
             and (m.get("valid_until") is None or m["valid_until"] > now)]
-    rows.sort(key=lambda m: (m.get("nature") != "belief", m.get("window_rank", float("inf"))))
+    rows.sort(key=lambda m: (m.get("basis") == "calculated", m.get("nature") != "belief",
+                             m.get("window_rank", float("inf"))))
     seen = set()
     ordered = []
     for row in rows:
