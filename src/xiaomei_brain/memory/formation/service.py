@@ -12,7 +12,7 @@ from typing import Any
 
 from .models import FormationResult, MemoryCandidate
 from .policies import ready_for_consolidation
-from ..evidence import artifact_snapshot_name, memory_ref, person_evidence_time
+from ..evidence import artifact_snapshot_name, memory_ref, person_evidence_time, speaker_name
 from .. import subjects
 from ..evolution import Meaning, Revision, link_support
 from ..recall import reply_only
@@ -174,13 +174,15 @@ class MemoryFormationService:
                     raw = dict(raw, content=summary, structured_value={})
                 elif source == "immediate" and selectors == ["agent"] and raw.get("content"):
                     raw = dict(raw, content=f"我当时的回复：{raw['content']}")
-                if "context_quote" in raw:
-                    if selectors != ["person"] or "quote" not in raw or len(evidence) != 1:
-                        continue
-                    context = self._episode_context(session_id, evidence[0][1], raw["context_quote"])
-                    if not context:
-                        continue
-                    evidence += (("context_message", context),)
+            if "context_quote" in raw:
+                if (raw.get("nature") not in ("event", "belief")
+                        or raw.get("evidence") != ["person"] or "quote" not in raw
+                        or len(evidence) != 1 or evidence[0] not in person_text):
+                    continue
+                context = self._antecedent(session_id, evidence[0][1], raw["context_quote"])
+                if not context:
+                    continue
+                evidence += (("context_message", context),)
             if evidence_by_turn is not None and not evidence:
                 logger.warning(
                     "[MemoryFormation] rejected review action without valid evidence turns",
@@ -220,7 +222,8 @@ class MemoryFormationService:
                     if (meaning.basis != "stated" or len(original) != 1 or owner.kind != "person"
                             or not self._grounded_relation(
                                 raw, meaning, owner, original[0][1], person_text[original[0]],
-                                review=source == "turn_batch_review", events=allowed_support_refs,
+                                session_id=session_id, review=source == "turn_batch_review",
+                                events=allowed_support_refs,
                             )):
                         logger.warning("[MemoryFormation] relation needs direct person evidence")
                         continue
@@ -302,7 +305,7 @@ class MemoryFormationService:
                     review_counts["updated" if ok else "rejected"] += 1
         return results
 
-    def _episode_context(self, session_id, message_id, quote):
+    def _antecedent(self, session_id, message_id, quote):
         """Resolve a separate antecedent without expanding direct Turn evidence."""
         if not isinstance(quote, str) or not quote.strip() or not self.conversation_db:
             return None
@@ -314,7 +317,7 @@ class MemoryFormationService:
             LIMIT 2""", (session_id, message_id, quote.strip())).fetchall()
         return str(rows[0][0]) if len(rows) == 1 else None
 
-    def _grounded_relation(self, raw, meaning, owner, message_id, text, *, review, events):
+    def _grounded_relation(self, raw, meaning, owner, message_id, text, *, session_id, review, events):
         conn = self.short_term._get_conn()
         if "quote" not in raw:
             if not review or raw.get("evidence") != ["person"]:
@@ -328,9 +331,21 @@ class MemoryFormationService:
                 for ref in refs
             )):
                 return subjects.relation_in_statement(conn, owner, meaning, text, str(raw["content"]))
-        # For either verified source the primary label may be a normalized description.
-        return subjects.stated_target(conn, owner, meaning.related_subject,
-                                      meaning.related_subject_id, text)
+        # A verified antecedent can identify the target, never establish the action.
+        target, ref = meaning.related_subject, meaning.related_subject_id
+        if subjects.stated_target(conn, owner, target, ref, text):
+            return True
+        if not review or raw.get("evidence") != ["person"] or "quote" not in raw:
+            return False
+        if "context_quote" in raw and subjects.stated_target(
+                conn, owner, target, ref, raw["context_quote"]):
+            return True
+        # A direct self-reference need not spell out the author's name. Never
+        # treat the group owner, an arbitrary ID, or a UI label as the speaker.
+        if ref or not self.conversation_db:
+            return False
+        name = speaker_name(self.conversation_db._get_conn(), owner, session_id, message_id)
+        return bool(name and subjects.name_key(target) == subjects.name_key(name))
 
     @staticmethod
     def _inline_revisions(raw, candidates, evidence):

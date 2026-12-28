@@ -19,7 +19,7 @@ from typing import Any
 
 from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
-from .evidence import artifact_snapshot_name, episode_sources, memory_ref, person_evidence_time
+from .evidence import artifact_snapshot_name, episode_sources, memory_ref, person_evidence_time, speaker_name
 from .evolution import Revision, revise_belief
 from . import subjects
 from .recall import expand, reply_only
@@ -144,8 +144,11 @@ class TurnBatchMemoryReviewer:
             for mid in reply_only(self.short_term._get_conn(), selected, short=layer == "m0:"):
                 candidates.pop(f"{layer}{mid}", None)
         self._include_objects(candidates, set(direct), scope, statements)
+        # Batches already contain one speaker in one session, including in group chats.
+        first = next(m for m in batch["messages"] if m["role"] == "user")
+        speaker = speaker_name(self.db._get_conn(), scope, session_id, first["id"])
         prompt = TURN_BATCH_MEMORY_REVIEW_PROMPT.format(
-            user_name=user_name or "对方",
+            user_name=speaker or (user_name if owner == person_id else "") or "对方",
             messages=messages_text,
             **self._format_candidates(candidates, set(direct)),
         )

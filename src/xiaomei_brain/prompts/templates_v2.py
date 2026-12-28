@@ -19,10 +19,11 @@ from __future__ import annotations
 # 仅用于复盘。实时对话保留原话依据，不决定对象边界或认知版本。
 _REVIEW_UNITS = """\
 - 经历（nature=event）：发生过什么。保留有意义的完整事件、决定或变化，不记一份回复摘要。可标本批唯一 id，如 e1。
-- 按原话区分发言人和行动者。自述保留发言人，转述保留实际行动者，不从关联对象或旧摘要猜身份。
+- 按原话区分发言人和行动者。发言人明确说自己参与时，可用本批发言人姓名作为关系对象，quote 保留原话。转述或引述他人时不要套用发言人身份，不把代词注册为别名。
 - 认知（nature=belief）：现在知道什么。写明 subject（具体对象及范围，可是人、项目、物品等）、aspect（单一事项）、basis（stated 明确告知、observed 观察、inferred 推断）。正文须能脱离对话独立理解。
 - 已识别的同一对象可另填 subject_id（复制材料中 s: 开头的对象编号，不是记忆编号），subject 仍写具体称谓。无编号时保留完整名称和限定范围。明确是同名新对象填 new；仅有临时指代或不能确定是哪一个填 unresolved，不猜编号。称谓相似不是同一对象的证据。
-- 人和独立变化的事物分别建对象，用一条 belief 表达关系，不把人名拼进事项名称，不另记反向关系。关系必须由对方直接陈述（stated、evidence=["person"]），同时填 evidence_turn_ids 和 quote。quote 照抄能说明关系的连续原话，不要把整理后的对象名称写回引文。仅同时提到、否定或猜测不建肯定关系。引用本批前一条认知的主对象用 @加该条唯一 id。
+- 一次经历可支持多条独立关系，每条用一个 belief 表达：subject 是事情本身，aspect 是角色或关系，related_subject 是对应的具体对象。多人共同参与一件事时，分别把参与人连到这件事，与其他认知共用同一主对象。不要只连两个人而把事情藏进 aspect，也不要把所有对象两两连接或重复保存反向关系。
+- 关系必须由对方直接陈述（stated、evidence=["person"]），填 evidence_turn_ids 和 quote。quote 摘能说明关系的连续原话，不改写成整理后的对象名。只在同一句出现、否定或猜测不建肯定关系。引用本批前一条认知的主对象用 @加该条唯一 id。
 - 只有明确的稳定同名才在顶层加 subject_links，如 [{{"operation":"alias","subject":"许宁","alias":"小宁","quote":"许宁也叫小宁"}}]，原话须同时含全称和别名。可以只有别名、actions 为空。临时指代不算别名。
 - 一次指令、这次回复的格式或验收要求不写入记忆（lifetime=task 丢弃）；持续有效的约定或有后续意义的事实才记。不要把不同事项的原话合成一条证据。
 - 新认知修订旧认知，直接在这条 ADD 内填 corrects、supersedes 或 conflicts 数组，逐一引用【已有认知】里的真实编号。不需要给新认知编临时编号。沿用原 subject_id 和 aspect；若事项名称不同，须填 same_aspect_reason 解释为何同一事项。不同范围、独立有效的事项不要替代。
@@ -64,7 +65,7 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """回顾和{user_name}的对话，从原话�
    区分“当时记错”与“后来变了”：后来改口或现实变化时，保留当初的经历，另记后来的告知并按需修订认知。临时要求不能扩写成长期决定。
 3. 只有多轮线索支持且有后续价值的推断才单独记为 basis=inferred，注明不确定性，不能混入已知事实。你自己提出的可能性不算证据。若已有经历能支持这条认知，引用其完整编号（m0:… 或 m1:…）；新经历用本批 id。不要为凑关联编造经历。
 4. 每项都填 evidence_turn_ids，复制上方原话对应的 turn id，如 ["T2"] 或 ["T1","T2"]；evidence 填 ["person"]（对方原话）或 ["agent"]（你的回复）。只选直接来源；对方已明确告知时不加你的重复转述。保留明确说出的时间，不猜日期。
-   经历中若靠前文确定“他”“那件事”等指代，quote 仍摘这次告知，另用 context_quote 摘同一发言人此前能确定所指的连续原话；无法确认时保留不确定性。
+   经历和认知若靠前文确认指代，quote 摘这次告知，另用 context_quote 摘同一会话中这位发言人此前能确定所指的连续原话。前文只辨认对象，不能替代这次告知或证明新行动。无法确认就不绑定。
    如有本轮产物快照，可用单个编号如 ["artifact:1"] 记录一条生成经历（event），不可据此认定已送达或已签收。
 5. ADD 只新增短期记忆。相同认知有独立新证据才 REINFORCE，沿用原 subject、aspect、basis、content，另填 target_memory_id（仅 m0: 编号），只引用新证据。
 6. 检查已有认知之间、已有与新增认知之间的变化。即使无需 ADD，也要核对本批前后是否有结论不再成立。只比较同一对象、同一范围中互相取代的结论，按实际含义判断，不能仅凭措辞相似。历史事件、不同批次、独立事项或部分变化仍有有效内容的复合认知不能整条替换。
@@ -82,7 +83,8 @@ TURN_BATCH_MEMORY_REVIEW_PROMPT = """回顾和{user_name}的对话，从原话�
   {{"operation":"ADD","nature":"event","id":"e1","content":"春季展览改至5月8日，在北馆举办。","evidence_turn_ids":["T1"],"evidence":["person"]}},
   {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"开幕日期","basis":"stated","content":"春季展览改为5月8日开幕。","supersedes":["m0:7"],"supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"],"quote":"春展改到5月8日开幕"}},
   {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"场馆","basis":"stated","content":"此前记错，春季展览在北馆举办。","corrects":["m1:3"],"supported_by":["e1"],"evidence_turn_ids":["T1"],"evidence":["person"]}},
-  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"策划人","related_subject":"许宁","basis":"stated","content":"春季展览由许宁策划。","evidence_turn_ids":["T2"],"evidence":["person"],"quote":"这次春展请许宁来策划。"}}
+  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"策划人","related_subject":"许宁","basis":"stated","content":"许宁参与策划春季展览。","evidence_turn_ids":["T2"],"evidence":["person"],"quote":"这次春展由许宁和我共同策划。"}},
+  {{"operation":"ADD","nature":"belief","subject":"春季展览","aspect":"策划人","related_subject":"{user_name}","basis":"stated","content":"{user_name}参与策划春季展览。","evidence_turn_ids":["T2"],"evidence":["person"],"quote":"这次春展由许宁和我共同策划。"}}
 ]}}"""
 
 # ── [USER] 梦境记忆提取 ───────────────────────────────────────

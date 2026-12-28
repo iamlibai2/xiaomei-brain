@@ -38,6 +38,25 @@ def memory_ref(memory_id: int | str | None, *, short: bool = False) -> str:
     return prefix + match[2]
 
 
+def speaker_name(conn: sqlite3.Connection, owner: MemoryScope, session_id: str,
+                 message_id: int | str) -> str:
+    """A private speaker's name comes from the author of the cited message, not the model."""
+    if owner.kind != "person" or owner.id.startswith("conversation:"):
+        return ""
+    # Older stand-alone memory databases have no identity directory.
+    if conn.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+                       AND name IN ('persons','conversation_sessions')""").fetchone()[0] != 2:
+        return ""
+    row = conn.execute("""
+        SELECT p.display_name FROM messages m
+        JOIN conversation_sessions s ON s.session_id=m.session_id
+        JOIN persons p ON p.person_id=m.user_id
+        WHERE m.id=? AND m.session_id=? AND m.role='user' AND m.user_id=?
+          AND s.scope_type='person' AND s.scope_id=m.user_id AND s.deleted_at IS NULL
+    """, (message_id, session_id, owner.id)).fetchone()
+    return row[0].strip() if row and row[0] != owner.id else ""
+
+
 def _owner(conn: sqlite3.Connection, person_id: str, session_id: str) -> str:
     """Only an active, bound conversation can access original records."""
     if not person_id or not session_id or MemoryScope.from_key(person_id).kind != "person":
