@@ -25,6 +25,7 @@ from ...memory.scope import conversation_owner
 from ...memory.subjects import label
 from ..base import Tool, tool
 from ..execution_context import current_tool_execution
+from .history_search import create_history_search_tool
 from .memory_evidence import create_memory_evidence_tool
 
 logger = logging.getLogger(__name__)
@@ -55,7 +56,7 @@ def _search_window(longterm, short, query, user_id, top_k, subject_ref):
 
 
 def create_memory_search_tools(agent: Any = None) -> list[Tool]:
-    """Create semantic memory search and directed evidence lookup tools.
+    """Create semantic recall, directed evidence and original history lookup tools.
 
     Args:
         agent: AgentInstance reference for lazy dependency resolution.
@@ -72,7 +73,7 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
             "不是简单关键词搜索——会从当前线索扩散激活，找到关联记忆。"
             "跨短期和长期查询。要了解未展开的关联，保留问题 query，用提示的 subject_ref（如 s:3）"
             "查询该对象和它的直接关联；可沿新线索继续，不必重复查询同一对象。"
-            "更多结果按提示传 offset。用 memory_evidence 查证据原文。"
+            "更多结果按提示传 offset。用 memory_evidence 查关联证据；没有记忆编号时可用 history_search 回查对话。"
         ),
     )
     def memory_search(query: str, top_k: int = 5, subject_ref: str = "", offset: int = 0) -> str:
@@ -176,4 +177,4 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
             lines.append(f"仅展示部分结果。保持查询条件，下一页传 offset={offset + len(page)}。")
         return "\n".join(lines)
 
-    return [memory_search, create_memory_evidence_tool(agent)]
+    return [memory_search, create_memory_evidence_tool(agent), create_history_search_tool(agent)]

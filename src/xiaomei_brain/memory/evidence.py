@@ -57,7 +57,7 @@ def speaker_name(conn: sqlite3.Connection, owner: MemoryScope, session_id: str,
     return row[0].strip() if row and row[0] != owner.id else ""
 
 
-def _owner(conn: sqlite3.Connection, person_id: str, session_id: str) -> str:
+def history_owner(conn: sqlite3.Connection, person_id: str, session_id: str) -> str:
     """Only an active, bound conversation can access original records."""
     if not person_id or not session_id or MemoryScope.from_key(person_id).kind != "person":
         return ""
@@ -187,12 +187,20 @@ def person_evidence_time(conn: sqlite3.Connection, owner: str, ref: str,
 _INTERNAL = re.compile(r"<(think|memory)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.I | re.S)
 
 
+def visible_message_text(content: str, role: str) -> str:
+    """Shared projection for conversation history and linked message evidence."""
+    from ..llm.trace_store import sanitize_model_payload
+
+    if role == "assistant":
+        content = _INTERNAL.sub("", content)
+    value = sanitize_model_payload(content)
+    return value if isinstance(value, str) else "[二进制内容已省略]"
+
+
 def _excerpt(content: str, role: str, tool_name: str, limit: int) -> tuple[str, bool]:
     from ..llm.trace_store import sanitize_model_payload
 
     text = content
-    if role == "assistant":
-        text = _INTERNAL.sub("", text)
     if role == "tool" and text.lstrip().startswith(("{", "[")):
         try:
             data = json.loads(text)
@@ -203,8 +211,7 @@ def _excerpt(content: str, role: str, tool_name: str, limit: int) -> tuple[str, 
             # Don't replay a partial structured payload containing credentials.
             return "工具结果非完整 JSON，未展开。", True
     else:
-        value = sanitize_model_payload(text)
-        text = value if isinstance(value, str) else "[二进制内容已省略]"
+        text = visible_message_text(text, role)
     return text[:limit], len(text) > limit
 
 
@@ -244,7 +251,7 @@ def read_evidence(conn: sqlite3.Connection, person_id: str, session_id: str, ref
         if not ref:
             return {"error": 'refs 请原样使用记忆编号，例如 ["m0:10","m1:5"]。'}
         results[ref] = {"ref": ref, "sources": []}
-    owner = _owner(conn, person_id, session_id)
+    owner = history_owner(conn, person_id, session_id)
     if owner:
         params = dict(owner=owner, group=owner.startswith("conversation:"), now=time.time(),
                       refs=json.dumps(list(results)))

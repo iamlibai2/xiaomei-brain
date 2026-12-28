@@ -53,6 +53,7 @@ _CORE_TOOL_NAMES = frozenset({
     "discover",
     "memory_search",
     "memory_evidence",
+    "history_search",
     "present_artifacts",
 })
 
