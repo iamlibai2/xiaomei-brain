@@ -152,12 +152,12 @@ def test_short_term_projection_marks_agent_self_memory() -> None:
     assert memory["updated_at"] == 25.0
 
 
-def test_person_memory_projection_hides_incomplete_fragments() -> None:
+def test_person_memory_projection_shows_short_memories() -> None:
     class FakeMemory:
         def list_person_memories(self, person_id, *, limit, offset):
             return [{
                 "id": 1,
-                "content": "博士让我",
+                "content": "已到账",
                 "source": "immediate",
                 "created_at": 10,
                 "last_accessed": 20,
@@ -169,5 +169,5 @@ def test_person_memory_projection_hides_incomplete_fragments() -> None:
         limit=10,
     )
 
-    assert memories == []
+    assert [m["summary"] for m in memories] == ["已到账"]
     assert has_more is False

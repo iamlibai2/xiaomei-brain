@@ -27,6 +27,7 @@ from .recall import active_relations, expand, reply_only
 from .scope import WORLD, MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
+REVIEW_MESSAGE_CHARS = 2000
 
 
 class MemoryReviewProtocolError(RuntimeError):
@@ -115,6 +116,13 @@ class TurnBatchMemoryReviewer:
             return MemoryReviewResult(person_id=person_id, session_id=session_id)
         outputs = {tid: self.db.get_turn_evidence(session_id, tid, owner, include_outputs=True)
                    for tid in batch["turn_ids"]}
+        # The review may quote only what it saw. Keep the source rows intact for audit.
+        visible = []
+        for message in batch["messages"]:
+            original = str(message.get("content") or "").strip()
+            excerpt = original[:REVIEW_MESSAGE_CHARS]
+            visible.append(dict(message, content=excerpt, truncated=excerpt != original))
+        batch = dict(batch, messages=visible)
         messages_text, evidence_by_turn = self._format_batch(batch, outputs)
         statements = [str(m["content"]) for m in batch["messages"] if m["role"] == "user"]
         query = "\n".join(statements)
@@ -148,8 +156,8 @@ class TurnBatchMemoryReviewer:
             selected = [item for ref, item in candidates.items() if ref.startswith(layer)]
             for mid in reply_only(self.short_term._get_conn(), selected, short=layer == "m0:"):
                 candidates.pop(f"{layer}{mid}", None)
-        objects, named = self._include_objects(candidates, set(direct), scope, statements)
-        prior = self._prior_sources(candidates, direct, scope, objects, named, batch)
+        objects = self._include_objects(candidates, set(direct), scope, statements)
+        prior = self._prior_sources(candidates, direct, scope, batch)
         # Batches already contain one speaker in one session, including in group chats.
         first = next(m for m in batch["messages"] if m["role"] == "user")
         speaker = speaker_name(self.db._get_conn(), scope, session_id, first["id"])
@@ -347,7 +355,8 @@ class TurnBatchMemoryReviewer:
                 timestamp = TurnBatchMemoryReviewer._format_timestamp(
                     message.get("created_at")
                 )
-                line = f"[{timestamp} {speaker}] {content[:2000]}"
+                suffix = "（仅展示开头）" if message.get("truncated") else ""
+                line = f"[{timestamp} {speaker}]{suffix} {content}"
                 if speaker == "person":
                     statements.append(line)
                 else:
@@ -431,7 +440,9 @@ class TurnBatchMemoryReviewer:
             mid = primary[0]
             label, speaker = labels[mid]
             item["source_turn"] = f"{label}/{speaker}"
-            if len(messages[mid]["content"]) <= 2000:
+            # Person revisions must quote the visible excerpt. Agent revisions
+            # do not carry quotes, so require the full reply in that case.
+            if speaker == "person" or not messages[mid].get("truncated"):
                 item["review_source"] = mid
             for kind, previous in sources:
                 if kind != "context_message":
@@ -468,14 +479,14 @@ class TurnBatchMemoryReviewer:
                   AND (s.scope_type='person' OR s.scope_verified=1)
             )
             SELECT 'm0:' || id AS ref, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
-                   content, event_time, event_time_end, created_at, structured_value
+                    content, event_time, event_time_end, created_at
             FROM short WHERE status='active' AND (valid_until IS NULL OR valid_until>:now)
         """
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
             sql += """
                 UNION ALL
                 SELECT 'm1:' || id, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
-                       content, event_time, event_time_end, created_at, NULL AS structured_value
+                       content, event_time, event_time_end, created_at
                 FROM memories WHERE scope_type=:scope AND scope_id=:owner AND status='active'
                   AND (valid_until IS NULL OR valid_until>:now)
                   AND id IN (
@@ -494,7 +505,6 @@ class TurnBatchMemoryReviewer:
         conn = self.short_term._get_conn()
         subjects.describe(conn, list(candidates.values()))
         seeds = [m for ref, m in candidates.items() if ref in direct]
-        # One full alias must not suppress a partial name in another turn.
         # Only the local name lookup is per statement, not vector search.
         named = [sid for text in statements for sid in subjects.named(conn, scope, text)]
         primary = dict.fromkeys(named + subjects.ids_for(seeds, scope))
@@ -504,9 +514,9 @@ class TurnBatchMemoryReviewer:
                        for sid in subjects.ids_for([item], scope))
         extra_ids = [sid for rank, (sid, count) in enumerate(hits.most_common())
                      if rank == 0 or count > 1]
-        ids = list(dict.fromkeys([*primary, *extra_ids]))[:4]
+        ids = list(dict.fromkeys([*primary, *extra_ids]))[:subjects.ROOT_LIMIT]
         if not ids:
-            return [], set()
+            return []
         query = "\n".join(statements)
         now = time.time()
         pool = []
@@ -533,12 +543,10 @@ class TurnBatchMemoryReviewer:
             added += 1
             if added == 12:
                 break
-        return subjects.identities(conn, scope, ids), set(named)
+        return subjects.identities(conn, scope, ids)
 
-    def _prior_sources(self, candidates, direct, scope, objects, named, batch):
+    def _prior_sources(self, candidates, direct, scope, batch):
         """No background sweep: revisit at most two related, already recalled episodes."""
-        if not named:
-            return {}
         refs = [ref for ref, m in candidates.items() if ref not in direct
                 and m.get("nature") == "event" and (m.get("scope_type"), m.get("scope_id")) == scope]
         rows = prior_statements(self.short_term._get_conn(), scope, refs,
@@ -546,13 +554,8 @@ class TurnBatchMemoryReviewer:
         exposed = {}
         remaining = 500  # estimated tokens across all historical quotations
         for ref, row in rows.items():
-            text = subjects.name_key(row["content"])
             cost = estimate_tokens(row["content"])
             if cost > remaining:
-                continue
-            matches = {int(o["id"][2:]) for o in objects if any(
-                subjects.name_key(n) in text for n in [o["name"], *o["aliases"]])}
-            if len(matches) < 2 or not matches.intersection(named):
                 continue
             exposed[ref] = row
             remaining -= cost

@@ -256,28 +256,6 @@ class MemoryExtractor:
         """直接用新内容覆盖。"""
         return new_content
 
-    @staticmethod
-    def _is_transient_runtime_memory(content: str) -> bool:
-        """Reject one-off execution failures before they become self-beliefs."""
-        text = (content or "").strip()
-        if not text or re.search(r"要求.{0,8}记住|明确.{0,8}记录|长期约束", text, re.IGNORECASE):
-            return False
-        technical_subject = re.search(
-            r"工具|命令|shell|powershell|bash|python-docx|write_document|read_document|"
-            r"api|接口|模型|服务|网络|数据库|sqlite|依赖|环境|配置|权限|余额|插件|"
-            r"路径|目录|文件夹|工作区|workspace",
-            text,
-            re.IGNORECASE,
-        )
-        transient_failure = re.search(
-            r"暂时|当前|这次|本轮|无法|不能|不可用|不存在|未找到|未安装|未配置|"
-            r"失败|报错|异常|超时|欠费|余额不足|限流|429|连接中断|被禁止|拒绝|"
-            r"unavailable|not found|not installed|not configured|timeout|rate limit|error|failed",
-            text,
-            re.IGNORECASE,
-        )
-        return bool(technical_subject and transient_failure)
-
     def _owned_matches(self, text: str, user_id: str, top_k: int) -> list[dict]:
         # Shared knowledge can inform a reply but is not a private edit target.
         return [
@@ -426,9 +404,9 @@ class MemoryExtractor:
             )
             ids = [result.memory_id for result in results]
             content_to_id = {
-                result.content[:50]: result.memory_id
+                result.content: result.memory_id
                 for result in results
-                if result.layer == "long_term" and len(result.content) >= 5
+                if result.layer == "long_term" and result.content
             }
             logger.info(
                 "[MemoryFormation] formed %d memories (%s)",
@@ -451,6 +429,8 @@ class MemoryExtractor:
             if not isinstance(action_item, dict):
                 continue
 
+            if action_item.get("lifetime", "ongoing") != "ongoing":
+                continue
             action_type = action_item.get("type", "").upper()
             tag = action_item.get("tag", "事实")
             content = action_item.get("content", "").strip()
@@ -469,10 +449,6 @@ class MemoryExtractor:
 
             if not content or action_type == "NOOP":
                 continue
-            if action_type in {"ADD", "UPDATE", "MERGE"} and self._is_transient_runtime_memory(content):
-                logger.info("[Memory FILTER] skipped transient runtime state: %.80s", content)
-                continue
-
             if action_type == "ADD":
                 is_dup = False
                 try:
@@ -499,8 +475,7 @@ class MemoryExtractor:
                     )
                     logger.info("[Memory ADD JSON] #%d: %.50s scenes=%s", memory_id, content, scene_tags)
                     ids.append(memory_id)
-                    if len(content) >= 5:
-                        content_to_id[content[:50]] = memory_id
+                    content_to_id[content] = memory_id
 
             elif action_type in ("UPDATE", "MERGE", "DELETE"):
                 similar = self._owned_matches(content, user_id=user_id, top_k=3)
@@ -512,8 +487,7 @@ class MemoryExtractor:
                     )
                     logger.info("[Memory ADD JSON(fallback)] #%d: %.50s scenes=%s", memory_id, content, scene_tags)
                     ids.append(memory_id)
-                    if len(content) >= 5:
-                        content_to_id[content[:50]] = memory_id
+                    content_to_id[content] = memory_id
                     continue
 
                 old = similar[0]
@@ -575,26 +549,18 @@ class MemoryExtractor:
             logger.debug("[Relations JSON] Invalid type: %s", relation_type)
             return
 
-        # 找 from_memory_id（只找最匹配的1个用于建立关系）
-        from_memory_id: int | None = None
-        for snippet, mid in content_to_id.items():
-            if from_content[:30] in snippet or snippet[:30] in from_content[:30]:
-                from_memory_id = mid
-                break
-        if from_memory_id is None:
-            similar = self._owned_matches(from_content, user_id=user_id, top_k=1)
-            if similar:
-                from_memory_id = similar[0]["id"]
+        self._link_named_memories(from_content, relation_type, to_content, content_to_id, user_id)
 
-        # 找 to_memory_id（只找最匹配的1个用于建立关系）
-        to_memory_id: int | None = None
-        similar_to = self._owned_matches(to_content, user_id=user_id, top_k=1)
-        if similar_to:
-            to_memory_id = similar_to[0]["id"]
+    def _link_named_memories(self, source, relation, target, content_to_id, user_id):
+        """A legacy content reference must resolve exactly, not to a similar memory."""
+        def resolve(text):
+            if text in content_to_id:
+                return content_to_id[text]
+            hits = self._owned_matches(text, user_id=user_id, top_k=2)
+            ids = {m["id"] for m in hits if m.get("content") == text}
+            return ids.pop() if len(ids) == 1 else None
 
-        self._do_add_relation(from_content, relation_type, to_content, user_id, from_memory_id, to_memory_id)
-
-    # ── 回退：行格式处理（保留兼容旧 LLM 输出） ────────────────────────
+        self._do_add_relation(source, relation, target, user_id, resolve(source), resolve(target))
 
     def _execute_line_actions(
         self, llm_output: str, source: str = "manual",
@@ -672,10 +638,6 @@ class MemoryExtractor:
 
             if not content or action == "NOOP":
                 continue
-            if action in {"ADD", "UPDATE", "MERGE"} and self._is_transient_runtime_memory(content):
-                logger.info("[Memory FILTER] skipped transient runtime state: %.80s", content)
-                continue
-
             imp = importance
             if source == "dream":
                 imp = 0.8
@@ -706,8 +668,7 @@ class MemoryExtractor:
                     )
                     logger.info("[Memory ADD] #%d: %.50s", memory_id, content)
                     ids.append(memory_id)
-                    if len(content) >= 5:
-                        content_to_id[content[:50]] = memory_id
+                    content_to_id[content] = memory_id
 
             elif action in ("UPDATE", "MERGE", "DELETE"):
                 similar = self._owned_matches(content, user_id=user_id, top_k=3)
@@ -719,8 +680,7 @@ class MemoryExtractor:
                     )
                     logger.info("[Memory ADD(fallback)] #%d: %.50s", memory_id, content)
                     ids.append(memory_id)
-                    if len(content) >= 5:
-                        content_to_id[content[:50]] = memory_id
+                    content_to_id[content] = memory_id
                     continue
 
                 old = similar[0]
@@ -830,26 +790,7 @@ class MemoryExtractor:
             logger.debug("[Relations] Invalid relation_type: %s", relation_type)
             return
 
-        # 找 from_memory_id：优先从刚创建的记忆匹配，否则 recall
-        from_memory_id: int | None = None
-        for snippet, mid in content_to_id.items():
-            if from_content[:30] in snippet or snippet[:30] in from_content[:30]:
-                from_memory_id = mid
-                break
-
-        if from_memory_id is None:
-            # 降级：从 to_content 的相似记忆反推，或直接 recall from_content
-            similar = self._owned_matches(from_content, user_id=user_id, top_k=1)
-            if similar:
-                from_memory_id = similar[0]["id"]
-
-        # 找 to_memory_id：recall（只找最匹配的1个用于建立关系）
-        to_memory_id: int | None = None
-        similar_to = self._owned_matches(to_content, user_id=user_id, top_k=1)
-        if similar_to:
-            to_memory_id = similar_to[0]["id"]
-
-        self._do_add_relation(from_content, relation_type, to_content, user_id, from_memory_id, to_memory_id)
+        self._link_named_memories(from_content, relation_type, to_content, content_to_id, user_id)
 
     def _do_add_relation(
         self,

@@ -1548,21 +1548,22 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         )
 
         def project(items):
-            from .recall import expand, object_order
+            from .recall import expand, object_order, rank_roots
 
             grounded = self._grounded(items or [])
             if sources or scene or time_range or mem_type or type_weights or context != "auto":
                 return grounded
             owner = MemoryScope.from_key(user_id)
             conn = self._get_conn()
-            ids = subjects.named(conn, owner, query)
-            if not ids:
+            matches = subjects.mentions(conn, owner, query)
+            if not matches.ids:
                 return grounded
             now = time.time()
-            rows = expand(conn, owner, ids, query, grounded, short=False, now=now,
+            rows = expand(conn, owner, matches.ids, query, grounded, short=False, now=now,
                           include_calculated=include_calculated)
             subjects.describe(conn, rows)
-            selected = object_order(rows, ids, query)[:top_k]
+            ids = rank_roots(owner, matches, [], grounded).ids
+            selected = object_order(rows, ids, query, seeds=True)[:top_k]
             original = {m["id"] for m in grounded}
             extra = [row for row in selected if row["id"] not in original]
             if extra:
@@ -1797,6 +1798,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             distance = distances.get(d["id"], 1.0)
             similarity = max(0.0, 1.0 - distance / 2)
             d["score"] = round(similarity, 3)
+            d["semantic_match"] = 2 * similarity - 1
 
             # Combined rank: semantic similarity × strength boost × importance boost
             strength_boost = 0.5 + 0.5 * effective_strength
@@ -1846,20 +1848,12 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         mem_type: str | None = None,
         *, include_calculated: bool = False,
     ) -> list[dict[str, Any]]:
-        """Fallback keyword recall using LIKE."""
+        """Literal fallback when the embedding index is unavailable."""
         conn = self._get_conn()
-        keywords = self._extract_keywords(query)
-        rows = self._search_by_keywords(conn, keywords, user_id, top_k, sources, mem_type,
-                                        include_calculated=include_calculated)
-
+        unique_rows = self._search_by_keywords(
+            conn, query, user_id, top_k, sources, mem_type, include_calculated=include_calculated,
+        )
         result = []
-        seen_ids = set()
-        unique_rows = []
-        for r in rows:
-            if r["id"] not in seen_ids:
-                seen_ids.add(r["id"])
-                unique_rows.append(r)
-
         if not unique_rows:
             return []
 
@@ -2750,65 +2744,28 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
 
     # ── Keyword fallback helpers ────────────────────────────────
 
-    def _extract_keywords(self, query: str) -> list[str]:
-        """Extract search keywords from a query string (fallback only)."""
-        import re
-
-        keywords = [query]
-        cjk_segments = re.findall(r'[\u4e00-\u9fff]{2,}', query)
-        keywords.extend(cjk_segments)
-
-        for seg in cjk_segments:
-            for i in range(len(seg) - 1):
-                pair = seg[i:i+2]
-                keywords.append(pair)
-
-        seen = set()
-        unique = []
-        for kw in keywords:
-            if kw not in seen:
-                seen.add(kw)
-                unique.append(kw)
-        return unique
-
     def _search_by_keywords(
-        self, conn: sqlite3.Connection, keywords: list[str],
+        self, conn: sqlite3.Connection, query: str,
         user_id: str, top_k: int, sources: list[str] | None = None,
         mem_type: str | None = None,
         *, include_calculated: bool = False,
     ) -> list[sqlite3.Row]:
-        """Keyword-based search (fallback when LanceDB unavailable)."""
-        all_rows = []
-        for keyword in keywords:
-            has_cjk = any("\u4e00" <= c <= "\u9fff" for c in keyword)
-            if has_cjk:
-                try:
-                    sql = f"""SELECT m.* FROM memories m
-                           WHERE {visible_sql("m")}
-                             AND m.status = '{STATUS_ACTIVE}'"""
-                    params: list = list(MemoryScope.from_key(user_id))
-                    if not include_calculated:
-                        sql += " AND m.basis IS NOT 'calculated'"
-                    if sources:
-                        src_placeholders = ",".join("?" * len(sources))
-                        sql += f" AND m.source IN ({src_placeholders})"
-                        params.extend(sources)
-                    if mem_type:
-                        sql += " AND m.type = ?"
-                        params.append(mem_type)
-                    sql += """ AND (m.content LIKE ? OR m.subject LIKE ? OR m.aspect LIKE ?)
-                               ORDER BY m.importance DESC, m.created_at DESC LIMIT ?"""
-                    params.extend([f"%{keyword}%"] * 3 + [top_k * 2])
-                    rows = conn.execute(sql, params).fetchall()
-                    all_rows.extend(rows)
-                except Exception as e:
-                    logger.debug("[Recall] Keyword search failed for '%s': %s", keyword[:30], e)
-
-        seen = {}
-        for r in all_rows:
-            rid = r["id"]
-            if rid not in seen:
-                seen[rid] = r
-
-        sorted_rows = sorted(seen.values(), key=lambda r: r["importance"], reverse=True)
-        return sorted_rows[:top_k]
+        """Match literal text in any script. Never treat input as a SQL pattern."""
+        if not query.strip():
+            return []
+        sql = f"""SELECT m.* FROM memories m
+                  WHERE {visible_sql("m")} AND m.status = '{STATUS_ACTIVE}'"""
+        params: list = list(MemoryScope.from_key(user_id))
+        if not include_calculated:
+            sql += " AND m.basis IS NOT 'calculated'"
+        if sources:
+            sql += f" AND m.source IN ({','.join('?' for _ in sources)})"
+            params.extend(sources)
+        if mem_type:
+            sql += " AND m.type = ?"
+            params.append(mem_type)
+        sql += """ AND (instr(lower(m.content), lower(?)) OR instr(lower(m.subject), lower(?))
+                         OR instr(lower(m.aspect), lower(?)))
+                   ORDER BY m.importance DESC, m.created_at DESC LIMIT ?"""
+        params.extend([query.strip()] * 3 + [top_k])
+        return conn.execute(sql, params).fetchall()

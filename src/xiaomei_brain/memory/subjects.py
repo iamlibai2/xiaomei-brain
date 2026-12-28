@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import time
 import unicodedata
 from collections import defaultdict
 from contextlib import contextmanager
+from typing import NamedTuple
 
 from .scope import MemoryScope
+
+ROOT_LIMIT = 4
 
 
 class InvalidBinding(ValueError):
@@ -32,6 +34,19 @@ def writing(conn):
 def name_key(name: str) -> str:
     """Ignore presentation differences, not punctuation, numbers or word order."""
     return "".join(unicodedata.normalize("NFKC", name).casefold().split())
+
+
+def terms(text: str) -> set[str]:
+    """Character pairs for lexical ranking only, never for binding an identity."""
+    return {text[i:i + 2] for i in range(len(text) - 1)} or set(text)
+
+
+def similarity(query_terms: set[str], value: str) -> float:
+    keys = terms(value)
+    common = len(query_terms & keys)
+    coverage = common / max(1, len(query_terms))
+    dice = 2 * common / max(1, len(query_terms) + len(keys))
+    return (coverage + dice) / 2
 
 
 def ensure_subjects(conn: sqlite3.Connection, table: str) -> None:
@@ -137,35 +152,12 @@ def endpoints(conn, uid: str) -> tuple[int | None, int | None]:
     return by_role.get("primary"), by_role.get("related")
 
 
-def stated_target(conn, owner, name: str, ref: str, text: str) -> bool:
-    """A new endpoint needs a name in the source. A known ID can resolve a pronoun."""
-    if ref == "unresolved":
-        return False
-    if ref and ref != "new":
-        return identify(conn, owner, name, ref) is not None
-    if name_key(name) in name_key(text):
-        return True
-    sid = identify(conn, owner, name, ref)
-    if not sid:
-        return False
-    variants = conn.execute("""
-        SELECT name_key FROM subjects WHERE id=?
-        UNION SELECT name_key FROM subject_aliases WHERE subject_id=? AND retired_at IS NULL
-    """, (sid, sid))
-    return any(row[0] in name_key(text) for row in variants)
-
-
-def missing_relation(conn, owner, raw, quote, stamp) -> bool:
+def missing_relation(conn, owner, raw, stamp) -> bool:
     """Old evidence may add a missing edge, not resurrect or displace one."""
     src = resolve(conn, owner, raw.get("subject_id"))
     dst = resolve(conn, owner, raw.get("related_subject_id"))
     if not src or not dst or src == dst or not isinstance(raw.get("aspect"), str):
         return False
-    text = name_key(quote)
-    for obj in identities(conn, owner, [src, dst]):
-        if not any(name_key(n) in text and subject_ids(conn, owner, n) == [int(obj["id"][2:])]
-                   for n in [obj["name"], *obj["aliases"]]):
-            return False
     for table in ("memories0", "memories"):
         rows = conn.execute(f"""
             SELECT m.aspect, r.subject_id, COALESCE(m.event_time_end,m.event_time,m.created_at)
@@ -178,62 +170,6 @@ def missing_relation(conn, owner, raw, quote, stamp) -> bool:
             if name_key(aspect) == name_key(raw["aspect"]) and (other == dst or when > stamp):
                 return False
     return True
-
-
-def relation_in_statement(conn, owner, meaning, text: str, content: str) -> bool:
-    """Ground an explicit relation in one message without guessing from co-occurrence.
-
-    This is only the unquoted path. Both names must be present, even for a
-    known ID. Require wording of the predicate outside the names too. When
-    paraphrasing loses these anchors the reviewer needs an exact quote.
-    """
-    statement = name_key(text)
-    predicate = name_key(content)
-    for name, ref in ((meaning.subject, meaning.subject_id),
-                      (meaning.related_subject, meaning.related_subject_id)):
-        if ref == "unresolved":
-            return False
-        variants = {name_key(name)}
-        sid = identify(conn, owner, name, ref)
-        if sid:
-            variants = {row[0] for row in conn.execute("""
-                SELECT name_key FROM subjects WHERE id=?
-                UNION SELECT name_key FROM subject_aliases WHERE subject_id=? AND retired_at IS NULL
-            """, (sid, sid)) if row[0] in statement and subject_ids(conn, owner, row[0]) == [sid]}
-            if subject_ids(conn, owner, name) == [sid]:
-                variants.add(name_key(name))
-        # Match a possessive between components, never create an alias for it.
-        found = False
-        for value in sorted(variants, key=lambda s: (-len(s), s)):
-            if not value:
-                continue
-            predicate = predicate.replace(value, " ")
-            if value in statement:
-                statement = statement.replace(value, " ")
-                found = True
-            elif len(value) >= 4:
-                for i in range(2, len(value) - 1):
-                    form = value[:i] + "的" + value[i:]
-                    if form in statement:
-                        statement = statement.replace(form, " ")
-                        found = True
-                        break
-        if not found:
-            return False
-    # Require an action/role anchor from the model's assertion in the source,
-    # not an incidental shared character from a name or a role suffix.
-    terms = re.findall(r"[一-鿿]+|[^\W_一-鿿]+", meaning.aspect.casefold())
-    for term in terms:
-        if term in statement and term in predicate:
-            return True
-        if re.fullmatch(r"[一-鿿]{2,}", term):
-            # A shortened verb can still anchor the role ("订了" / "订购人").
-            # A shared suffix such as "人" cannot.
-            if term[0] in predicate and re.search(term[0] + "[了过着]", statement):
-                return True
-            if any(term[i:i+2] in statement and term[i:i+2] in predicate for i in range(len(term)-1)):
-                return True
-    return False
 
 
 def bind(conn, owner: MemoryScope, uid: str, name: str, ref: str = "", *,
@@ -371,7 +307,7 @@ def review_link(conn, owner, change, candidates, messages, *, review_subject_ids
     now = time.time()
     if op in ("alias", "remove_alias"):
         alias = change.get("alias")
-        if not isinstance(alias, str) or not 2 <= len(alias.strip()) <= 80:
+        if not isinstance(alias, str) or not alias.strip():
             return False
         key = name_key(alias)
         if not key or key not in name_key(quote):
@@ -380,7 +316,7 @@ def review_link(conn, owner, change, candidates, messages, *, review_subject_ids
             if not sid:
                 # A person need not have an independent belief or an order yet.
                 name = change.get("subject")
-                if not isinstance(name, str) or not 1 <= len(name.strip()) <= 120:
+                if not isinstance(name, str) or not name.strip():
                     return False
                 name = name.strip()
                 if name_key(name) == key or name_key(name) not in name_key(quote):
@@ -389,7 +325,9 @@ def review_link(conn, owner, change, candidates, messages, *, review_subject_ids
                 if not sid:
                     return False
             canonical = conn.execute("SELECT name_key FROM subjects WHERE id=?", (sid,)).fetchone()[0]
-            if canonical == key or canonical not in name_key(quote):
+            if canonical == key or ("subject" in change and (
+                    not isinstance(change["subject"], str)
+                    or not identify(conn, owner, change["subject"], f"s:{sid}"))):
                 return False
             if op == "remove_alias":
                 return conn.execute("""
@@ -436,44 +374,47 @@ def review_link(conn, owner, change, candidates, messages, *, review_subject_ids
         """, (uid, sid, evidence, now, role)).rowcount == 1
 
 
+class Candidates(NamedTuple):
+    ids: list[int]
+    ambiguous: bool = False
+    partial: bool = False
+    literal: bool = False
+
+
 def named(conn, owner: MemoryScope, query: str) -> list[int]:
-    return mentions(conn, owner, query)[0]
+    return mentions(conn, owner, query).ids
 
 
-def mentions(conn, owner: MemoryScope, query: str) -> tuple[list[int], bool]:
-    """Look up mentions before truncating to the last few dozen memories.
-
-    A partial label is a retrieval hint only. It is never used by bind().
-    """
+def mentions(conn, owner: MemoryScope, query: str) -> Candidates:
+    """Rank scoped lookup candidates, not assertions of identity."""
     text = name_key(query)
     if not text:
-        return [], False
-    # A short distinctive part may occur in the middle of both strings.
-    # Use fixed anchors from the question, not an industry vocabulary.
-    anchors = {text[i:i+3] for i in range(min(192, len(text)-2))}
-    hits = conn.execute("""
+        return Candidates([])
+    words = terms(text)
+    tokens = set(unicodedata.normalize("NFKC", query).casefold().split())
+    rows = conn.execute("""
         SELECT id, name_key FROM subjects WHERE scope_type=? AND scope_id=?
-          AND length(name_key)>=2
         UNION ALL
         SELECT s.id,a.name_key FROM subjects s JOIN subject_aliases a ON a.subject_id=s.id
-        WHERE s.scope_type=? AND s.scope_id=? AND a.retired_at IS NULL AND instr(?,a.name_key)>0
-    """, (*owner, *owner, text))
-    matches = {}
-    exact = defaultdict(set)
-    for sid, key in hits:
-        if key in text:
-            exact[key].add(sid)
-        score = len(key) + len(anchors) if key in text else len(
-            anchors.intersection(key[i:i+3] for i in range(len(key)-2)))
-        if score:
-            matches[sid] = max(matches.get(sid, 0), score)
-    if not matches:
-        return [], False
-    # Never arbitrarily select one of many tied names.
-    best = max(matches.values())
-    top = [sid for sid, score in matches.items() if score == best or score > len(anchors)]
-    ambiguous = any(len(ids) > 1 for ids in exact.values()) or (not exact and len(top) > 1)
-    return (top if len(top) <= 4 else []), ambiguous or len(top) > 4
+        WHERE s.scope_type=? AND s.scope_id=? AND a.retired_at IS NULL
+    """, (*owner, *owner))
+    matches = defaultdict(set)
+    scores = {}
+    for sid, key in rows:
+        score = similarity(words, key)
+        if not score and key not in tokens:
+            continue
+        matches[key].add(sid)
+        scores[key] = (key in text, score)
+    if not scores:
+        return Candidates([])
+    # A partial hit is a fallback for an abbreviated query, not an alias.
+    best = max(scores.values())
+    keys = sorted((key for key in scores if scores[key][0] or scores[key] == best),
+                  key=scores.get, reverse=True)
+    ids = list(dict.fromkeys(sid for key in keys for sid in sorted(matches[key])))
+    return Candidates(ids[:ROOT_LIMIT], best[0] and any(len(matches[key]) > 1 for key in keys),
+                      len(ids) > ROOT_LIMIT, literal=best[0])
 
 
 def ids_for(items: list[dict], owner: MemoryScope) -> list[int]:

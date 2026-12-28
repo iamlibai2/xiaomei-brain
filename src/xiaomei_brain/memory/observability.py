@@ -80,8 +80,8 @@ def list_person_memory_views(
     has_more = len(rows) > limit
     memories = []
     for row in rows[:limit]:
-        summary = _card_summary(row)
-        if not _is_complete_memory_summary(summary):
+        summary = _clean_text(row.get("content"), 500)
+        if not summary:
             continue
         memories.append({
             "id": memory_ref(row.get("id")),
@@ -112,8 +112,8 @@ def list_person_short_term_memory_views(
     """Return the active memories0 projection visible to one Person."""
     memories: list[dict[str, Any]] = []
     for row in short_term_memory.list_for_person(person_id, limit=limit):
-        summary = _card_summary(row)
-        if not _is_complete_memory_summary(summary):
+        summary = _clean_text(row.get("content"), 500)
+        if not summary:
             continue
         memories.append({
             "id": memory_ref(row.get("id"), short=True),
@@ -137,28 +137,9 @@ def list_person_short_term_memory_views(
     return memories
 
 
-def _card_summary(row: dict) -> str:
-    content = _clean_text(row.get("content"), 500)
-    if (content and not _is_complete_memory_summary(content) and row.get("nature") == "belief"
-            and row.get("subject") and row.get("aspect")):
-        return _clean_text(f'{row["subject"]} · {row["aspect"]}：{content}', 500)
-    return content
-
-
 def _clean_text(value: Any, limit: int) -> str:
     text = " ".join(str(value or "").replace("\x00", "").split())
     return text[:limit]
-
-
-def _is_complete_memory_summary(value: str) -> bool:
-    """Keep UI cards useful without encoding language-specific phrases.
-
-    Very short fragments such as an isolated subject and verb are extraction
-    debris rather than independently understandable memories. Six visible
-    characters still allows concise facts while rejecting those fragments.
-    """
-    compact = "".join(str(value or "").split())
-    return len(compact) >= 6
 
 
 def _number(value: Any) -> float:

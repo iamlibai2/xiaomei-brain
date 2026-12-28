@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import json
 import logging
-import re
 from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -22,20 +20,11 @@ from ..scope import MemoryScope, conversation_owner
 logger = logging.getLogger(__name__)
 
 
-def _matches_excerpt(quote: str, text: str) -> bool:
-    if quote in text:
-        return True
-    # A review can end a clause with a full stop where the speaker continued.
-    body = quote.rstrip("。！？!?；;，,").rstrip()
-    return bool(body and body != quote and re.search(re.escape(body) + r"(?=[，,。！？!?；;\s]|$)", text))
-
-
-def _valid_until(day: str, statements: list[str]) -> float:
+def _valid_until(day: str) -> float:
     """An inclusive local calendar day, not a retention policy or a guessed timestamp."""
     try:
         until = date.fromisoformat(day)
-        date_text = rf"(?<!\d){until.year}(?:年0?{until.month}月0?{until.day}日|[-/]0?{until.month}[-/]0?{until.day}(?!\d))"
-        if day != until.isoformat() or not any(re.search(date_text, s) for s in statements):
+        if day != until.isoformat():
             raise ValueError
         return datetime.combine(until + timedelta(days=1), datetime.min.time()).timestamp()
     except (TypeError, ValueError, OverflowError, OSError):
@@ -176,12 +165,10 @@ class MemoryFormationService:
                         or raw.get("type", "ADD") != "ADD" or raw.get("state", "current") != "current"
                         or raw.get("basis") != "stated" or raw.get("evidence") != ["person"]
                         or not isinstance(quote, str) or not quote.strip()
-                        # or quote not in prior["content"]
-                        or not _matches_excerpt(quote.strip(), prior["content"])
+                        or quote.strip() not in prior["content"]
                         or revisions.get(key) or any(raw.get(k) for k in (
-                            # "supersedes",  # Experiment: let the original evidence date decide.
-                            "evidence_turn_ids", "context_quote", "corrects", "conflicts"))
-                        or not subjects.missing_relation(self.short_term._get_conn(), owner, raw, quote,
+                            "evidence_turn_ids", "context_quote", "corrects", "supersedes", "conflicts"))
+                        or not subjects.missing_relation(self.short_term._get_conn(), owner, raw,
                                                          prior["created_at"])):
                     continue
                 action_session = prior["session_id"]
@@ -197,8 +184,7 @@ class MemoryFormationService:
                 quote = raw["quote"]
                 if not isinstance(quote, str) or not quote.strip():
                     continue
-                # matches = {ref for ref in evidence if quote.strip() in person_text.get(ref, "")}
-                matches = {ref for ref in evidence if _matches_excerpt(quote.strip(), person_text.get(ref, ""))}
+                matches = {ref for ref in evidence if quote.strip() in person_text.get(ref, "")}
                 if len(matches) != 1:
                     logger.warning("[MemoryFormation] quote has no unique person source")
                     continue
@@ -211,7 +197,7 @@ class MemoryFormationService:
                     if len(evidence) != 1:
                         continue
                     original = person_text.get(evidence[0], "").strip()
-                    if not original or ("quote" not in raw and len(original) > 300):
+                    if not original:
                         continue
                     # Keep a grounded summary. Older quote-only replies are still readable.
                     summary = raw.get("content")
@@ -263,18 +249,18 @@ class MemoryFormationService:
                 original = [r for r in evidence if r in person_text]
                 if source == "turn_batch_review" and raw.get("valid_through") is not None:
                     try:
-                        until = _valid_until(raw["valid_through"], [person_text[r] for r in original])
+                        if not original:
+                            raise subjects.InvalidBinding("missing person evidence")
+                        until = _valid_until(raw["valid_through"])
                     except subjects.InvalidBinding as exc:
                         logger.warning("[MemoryFormation] skipped unsupported validity date: %s", exc)
                         continue
                     candidate = replace(candidate, valid_until=until)
                 if meaning.related_subject:
                     if (meaning.basis != "stated" or len(original) != 1 or owner.kind != "person"
-                            or not self._grounded_relation(
-                                raw, meaning, owner, original[0][1], person_text[original[0]],
-                                session_id=action_session, review=source == "turn_batch_review",
-                                events=allowed_support_refs,
-                            )):
+                            or not self._has_relation_evidence(
+                                raw, owner, meaning, original[0][1], person_text[original[0]],
+                                action_session, allowed_support_refs)):
                         logger.warning("[MemoryFormation] relation needs direct person evidence")
                         continue
                 if len(original) == 1:
@@ -316,8 +302,6 @@ class MemoryFormationService:
                 episode = candidate.meaning and candidate.meaning.nature == "event"
                 if source == "turn_batch_review":
                     updates += self._inline_revisions(raw, review_candidates, evidence)
-                    if not updates:
-                        updates = self._scalar_conflicts(candidate, owner, review_candidates)
                 if episode and updates and (linked or source != "turn_batch_review"):
                     raise subjects.InvalidBinding("episode corrections must cite the original inline")
                 if updates and ((linked and ids[key] != 1) or not candidate.meaning
@@ -378,35 +362,26 @@ class MemoryFormationService:
             LIMIT 2""", (session_id, message_id, quote.strip())).fetchall()
         return str(rows[0][0]) if len(rows) == 1 else None
 
-    def _grounded_relation(self, raw, meaning, owner, message_id, text, *, session_id, review, events):
-        conn = self.short_term._get_conn()
+    def _has_relation_evidence(self, raw, owner, meaning, message_id, text, session_id, events):
+        """Verify provenance of the citation and endpoint, never the predicate or pronoun."""
         if "quote" not in raw:
-            if not review or raw.get("evidence") != ["person"]:
-                return False
-            # An exposed episode can point back to the very same person message.
-            # Its summary, a neighbouring turn or a guessed memory ID cannot substitute for it.
             refs = raw.get("supported_by")
             if not (events and isinstance(refs, list) and any(
                 isinstance(ref, str) and ref in events
-                and person_evidence_time(conn, owner.id, ref, {message_id}) is not None
+                and person_evidence_time(self.short_term._get_conn(), owner.id, ref, {message_id}) is not None
                 for ref in refs
             )):
-                return subjects.relation_in_statement(conn, owner, meaning, text, str(raw["content"]))
-        # A verified antecedent can identify the target, never establish the action.
-        target, ref = meaning.related_subject, meaning.related_subject_id
-        if subjects.stated_target(conn, owner, target, ref, text):
+                return False
+        if meaning.related_subject_id not in ("", "new"):
+            # Only scoped, exposed IDs reach bind(); unresolved references fail there.
             return True
-        if not review or raw.get("evidence") != ["person"] or "quote" not in raw:
-            return False
-        if "context_quote" in raw and subjects.stated_target(
-                conn, owner, target, ref, raw["context_quote"]):
+        name = subjects.name_key(meaning.related_subject)
+        if name in subjects.name_key(text) or name in subjects.name_key(raw.get("context_quote", "")):
             return True
-        # A direct self-reference need not spell out the author's name. Never
-        # treat the group owner, an arbitrary ID, or a UI label as the speaker.
-        if ref or not self.conversation_db:
-            return False
-        name = speaker_name(self.conversation_db._get_conn(), owner, session_id, message_id)
-        return bool(name and subjects.name_key(target) == subjects.name_key(name))
+        if self.conversation_db:
+            speaker = speaker_name(self.conversation_db._get_conn(), owner, session_id, message_id)
+            return name == subjects.name_key(speaker)
+        return False
 
     @staticmethod
     def _inline_revisions(raw, candidates, evidence):
@@ -434,49 +409,6 @@ class MemoryFormationService:
                         or candidates.get(ref, {}).get("nature") != "belief"):
                     raise subjects.InvalidBinding("not an exposed prior belief")
                 result.append(Revision(ref, relation, raw.get("same_aspect_reason", "")))
-        return tuple(result)
-
-    def _scalar_conflicts(self, candidate, owner, candidates):
-        """A different single value in the same context warrants review, not replacement."""
-        meaning = candidate.meaning
-        value = candidate.structured_value
-        if (owner.kind != "person" or not candidates or candidate.operation != "ADD" or not meaning
-                or meaning.nature != "belief" or meaning.related_subject
-                or meaning.basis == "inferred" or value.get("single") is not True
-                or type(value.get("value")) not in (str, int, float)):
-            return ()
-        conn = self.short_term._get_conn()
-        sid = subjects.identify(conn, owner, meaning.subject, meaning.subject_id)
-        if not sid:
-            return ()
-        result = []
-        for ref, item in candidates.items():
-            if (item.get("nature") != "belief" or item.get("state") != "current"
-                    or (item.get("scope_type"), item.get("scope_id")) != owner
-                    or subjects.primary_ref(item) != f"s:{sid}"
-                    or any(obj.get("role") == "related" for obj in item["subjects"])
-                    or subjects.name_key(item["aspect"]) != subjects.name_key(meaning.aspect)):
-                continue
-            previous = item.get("structured_value")
-            if not previous and ref.startswith("m1:") and item.get("memory_uid"):
-                # Promotion preserves the UID, not a second copy of the structured value.
-                row = conn.execute(
-                    "SELECT structured_value FROM memories0 WHERE memory_uid=? AND scope_type=? "
-                    "AND scope_id=? AND status='consolidated' AND consolidated_memory_id=?",
-                    (item["memory_uid"], *owner, item["id"]),
-                ).fetchone()
-                previous = row[0] if row else None
-            if isinstance(previous, str):
-                try:
-                    previous = json.loads(previous)
-                except ValueError:
-                    continue
-            if (isinstance(previous, dict) and previous.get("single") is True
-                    and type(previous.get("value")) in (str, int, float)
-                    and isinstance(previous["value"], str) == isinstance(value["value"], str)
-                    and previous["value"] != value["value"]
-                    and {**previous, "value": value["value"]} == value):
-                result.append(Revision(ref, "conflicts"))
         return tuple(result)
 
     @staticmethod
@@ -531,19 +463,10 @@ class MemoryFormationService:
                     obj["id"] == ref for m in candidates.values() for obj in m.get("subjects", ()))
                     and not any(ref == f"s:{sid}" for sid in review_subject_ids or ())):
                 return None
-            # Experiment: a review can reuse a displayed ID without repeating
-            # its name verbatim. Keep the generated wording in content and quote.
-            name_field = field.removesuffix("_id")
-            conn = self.short_term._get_conn()
-            if candidates is not None:
-                # if not subjects.identify(conn, owner, raw.get(name_field), ref):
-                #     return None
-                sid = subjects.resolve(conn, owner, ref)
-                if sid is None:
-                    return None
-                raw[name_field] = conn.execute("SELECT name FROM subjects WHERE id=?", (sid,)).fetchone()[0]
-            elif not isinstance(raw.get(name_field), str) or not subjects.identify(
-                    conn, owner, raw[name_field], ref):
+            # A visible ID does not authorize rewriting a conflicting name.
+            name = raw.get(field.removesuffix("_id"))
+            if not isinstance(name, str) or not subjects.identify(
+                    self.short_term._get_conn(), owner, name, ref):
                 return None
         return raw
 
@@ -803,15 +726,6 @@ class MemoryFormationService:
         content = str(raw.get("content") or "").strip()
         if operation == "NOOP" or not content:
             return None
-        if len("".join(content.split())) < 6 and not (
-            raw.get("nature") == "belief" and any(c.isalnum() for c in content)
-        ):
-            logger.warning(
-                "[MemoryFormation] rejected incomplete memory fragment: %r",
-                content,
-            )
-            return None
-
         requested_scope = str(raw.get("scope_type") or "").strip().lower()
         if requested_scope == "session":
             logger.info(

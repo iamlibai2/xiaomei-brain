@@ -303,19 +303,19 @@ def test_panel_excludes_agent_and_other_person_memories(tmp_path):
     assert visible == []
 
 
-def test_incomplete_memory_fragment_is_rejected(tmp_path):
+def test_short_memory_is_accepted_but_empty_text_is_not(tmp_path):
     short_term = ShortTermMemoryStore(str(tmp_path / "brain.db"))
     service = MemoryFormationService(short_term=short_term, long_term=MagicMock())
 
     result = service.form_actions(
-        [{"type": "ADD", "content": "博士认同"}],
+        [{"type": "ADD", "content": "已到账"}, {"type": "ADD", "content": "   "}],
         source="immediate",
         user_id="person-a",
         session_id="session-a",
     )
 
-    assert result == []
-    assert short_term.list_active() == []
+    assert [r.content for r in result] == ["已到账"]
+    assert [m["content"] for m in short_term.list_active()] == ["已到账"]
 
 
 def test_formation_links_only_messages_from_current_turn(tmp_path):

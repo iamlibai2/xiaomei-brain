@@ -166,7 +166,7 @@ def prior_statements(conn, owner: MemoryScope, refs: list[str], before: int) -> 
     rows = conn.execute(f"""
         SELECT l.ref,m.id,m.session_id,m.content,m.created_at {_SOURCES}
           AND l.evidence_type='message' AND m.role='user' AND m.id<:before
-        GROUP BY l.ref HAVING COUNT(DISTINCT m.id)=1 AND length(m.content)<=500
+        GROUP BY l.ref HAVING COUNT(DISTINCT m.id)=1
         ORDER BY m.id DESC
     """, dict(owner=owner.id, group=owner.id.startswith("conversation:"), now=time.time(),
               refs=json.dumps(refs), before=before))

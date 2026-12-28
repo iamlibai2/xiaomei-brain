@@ -17,8 +17,8 @@ from typing import Any, Iterable
 from xiaomei_brain.base.sqlite_store import SQLiteStore
 from .evolution import (Meaning, Revision, correct_episode, ensure_evolution_schema, reject_replay,
                         revise_belief, search_text)
-from .recall import (complete_window, expand, focus_subjects, follow_beliefs,
-                     independent_episodes, object_order, prioritize, relevance, reply_only)
+from .recall import (complete_window, expand, follow_beliefs, independent_episodes,
+                     object_order, prioritize, rank_roots, relevance, reply_only)
 from .scope import MemoryScope, visible_sql
 from . import subjects
 
@@ -221,28 +221,33 @@ class ShortTermMemoryStore(SQLiteStore):
                           meaning, content, candidate.evidence_refs)
         matches = conn.execute(
             """SELECT id, memory_uid, confidence, importance, reinforcement_count,
-                      event_time, event_time_end
+                      event_time, event_time_end, valid_until
                FROM memories0
                WHERE scope_type = ? AND scope_id = ?
                  AND (scope_type = 'person' OR scope_verified = 1)
                  AND normalized_content = ? AND status = 'active'
                  AND nature IS ? AND subject IS ? AND aspect IS ? AND basis IS ?
                  AND (nature IS NOT 'belief' OR state = ?)
-                 AND valid_until IS ?
                  AND (valid_until IS NULL OR valid_until > ?)
                ORDER BY last_seen_at DESC""",
             (candidate.scope_type, candidate.scope_id, normalized,
              meaning.nature if meaning else None, meaning.subject if meaning else None,
              meaning.aspect if meaning else None, meaning.basis if meaning else None,
-             meaning.state if meaning else None, candidate.valid_until, now),
+             meaning.state if meaning else None, now),
         )
 
         existing = matches.fetchone()
         owner = MemoryScope(candidate.scope_type, candidate.scope_id)
+        if not meaning or meaning.nature != "belief":
+            while existing and existing["valid_until"] != candidate.valid_until:
+                existing = matches.fetchone()
         if existing and meaning and meaning.nature == "belief":
             while existing:
                 if meaning.matches_binding(conn, owner, existing["memory_uid"]):
-                    break
+                    if existing["valid_until"] == candidate.valid_until:
+                        break
+                    if self.has_evidence(existing["id"], candidate.evidence_refs):
+                        raise subjects.InvalidBinding("one source cannot assign two deadlines to the same claim")
                 if (self.has_evidence(existing["id"], candidate.evidence_refs)
                         and meaning.same_occurrence(conn, owner, existing["memory_uid"])):
                     break
@@ -679,17 +684,13 @@ class ShortTermMemoryStore(SQLiteStore):
         conn = self._get_conn()
         items = [dict(row) for row in rows]
         excluded = reply_only(conn, items, short=True)
-        eligible = [m for m in items if m["id"] not in excluded]
-        items = focus_subjects(eligible, query)
-        ids = subjects.named(conn, owner, query)
-        items = expand(conn, owner, ids, query, items, short=True, now=cutoff,
+        items = [m for m in items if m["id"] not in excluded]
+        matches = subjects.mentions(conn, owner, query)
+        items = expand(conn, owner, matches.ids, query, items, short=True, now=cutoff,
                        include_calculated=include_calculated)
         extra, _ = follow_beliefs(conn, items, now=cutoff)
         items.extend(extra)
-        # Score other episodes too, but don't let them pull other objects'
-        # conclusions into the focused candidates.
-        focused_ids = {m["id"] for m in items}
-        items.extend(m for m in eligible if m["nature"] == "event" and m["id"] not in focused_ids)
+        # Score every visible candidate before selecting objects.
         cached = self._cached_vectors(items) if query_vector is not None else {}
         for item in items:
             match = relevance(query, item)
@@ -712,14 +713,15 @@ class ShortTermMemoryStore(SQLiteStore):
             item["structured_value"] = json.loads(item.get("structured_value") or "{}")
         items.sort(key=lambda m: m["score"], reverse=True)
         subjects.describe(conn, items)
+        ids = rank_roots(owner, matches, items, []).ids
         size = max(1, min(int(limit), 20))
-        focused = [m for m in items if m["id"] in focused_ids]
-        ranked = prioritize(object_order(focused, ids, query))
-        if not ids and len(focused) == len(items):
+        ranked = prioritize(object_order(items, ids, query, seeds=True))
+        if not ids:
             return ranked[:size]
         episodes = independent_episodes(items, owner)[:size - 1]
         reserved = {m["id"] for m in episodes}
-        other = [m for m in ranked if m["id"] not in reserved]
+        other = [m for m in ranked if m["id"] not in reserved
+                 and (m["nature"] != "event" or m.get("subjects") or m.get("conclusions"))]
         return other[:size - len(episodes)] + episodes
 
     def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None, subject_ref="",

@@ -7,7 +7,6 @@ import sqlite3
 import time
 import unicodedata
 from collections import defaultdict
-from difflib import SequenceMatcher
 
 from .evolution import search_text
 from . import subjects
@@ -18,55 +17,14 @@ def _compact(text: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
 
 
-def _terms(text: str) -> set[str]:
-    # Pairs keep local word order and object identifiers. Single characters
-    # alone match many unrelated items, especially long event descriptions.
-    return {text[i:i + 2] for i in range(len(text) - 1)} or set(text)
-
-
 def relevance(query: str, item: dict) -> float:
-    words = _terms(_compact(query))
+    words = subjects.terms(_compact(query))
     subject, aspect = item.get("subject"), item.get("aspect")
     text = _compact(search_text(item["content"], subject, aspect))
-    # Coverage alone favors long episodes mentioning many unrelated objects.
-    # A concise subject + aspect can be a better match than the whole summary.
-    def match(value: str) -> float:
-        terms = _terms(value)
-        common = len(words & terms)
-        coverage = common / max(1, len(words))
-        dice = 2 * common / max(1, len(words) + len(terms))
-        return (coverage + dice) / 2
-    return max(match(text), match(_compact(subject + aspect))) if subject and aspect else match(text)
-
-
-def focus_subjects(items: list[dict], query: str) -> list[dict]:
-    """Narrow only when the query names a distinctive part of a known object.
-
-    Shared words (e.g. a product common to both projects) cannot select an
-    owner. Comparisons may name multiple objects. This is not an ACL.
-    """
-    subjects = {_compact(m["subject"]) for m in items if m.get("subject")}
-    text = _compact(query)
-    if len(subjects) < 2 or len(text) < 3:
-        return items
-    anchors = set()
-    for subject in subjects:
-        # Retain every named object on comparisons, even if a shared suffix
-        # (e.g. a product type) matches a longer part of the question.
-        for match in SequenceMatcher(None, text, subject, autojunk=False).get_matching_blocks():
-            if match.size < 3:
-                continue
-            token = subject[match.b:match.b + match.size]
-            if match.b == 0 or any(s != subject and token in s and not s.endswith(token) for s in subjects):
-                anchors.add(token)
-    if not anchors:
-        return items
-    focused = []
-    for m in items:
-        body = _compact(m.get("subject") or m["content"])
-        if any(token in body for token in anchors) or m.get("scope_type") == "world":
-            focused.append(m)
-    return focused
+    score = subjects.similarity(words, text)
+    if subject and aspect:
+        score = max(score, subjects.similarity(words, _compact(subject + aspect)))
+    return score
 
 
 def independent_episodes(items: list[dict], owner: MemoryScope) -> list[dict]:
@@ -91,19 +49,30 @@ def independent_episodes(items: list[dict], owner: MemoryScope) -> list[dict]:
     return matches[:2]
 
 
-def _related_claims(items):
-    """Co-present nearby facets without deciding they contradict each other."""
-    groups = {}
-    for m in items:
-        if m.get("nature") == "belief" and m.get("basis") != "calculated":
-            key = (m["scope_type"], m["scope_id"], subjects.primary_ref(m) or _compact(m["subject"]))
-            groups.setdefault(key, []).append(m)
-    for values in groups.values():
-        for index, a in enumerate(values):
-            for b in values[:index]:
-                x, y = _compact(a["aspect"]), _compact(b["aspect"])
-                if x and y and (x.endswith(y) or y.endswith(x)):
-                    a["compare"] = b["compare"] = True
+def rank_roots(owner, matches, recent, permanent):
+    """Rank retrieval hints only. An explicit subject_ref bypasses this path."""
+    if not matches.ids or matches.ambiguous:
+        return matches
+    named = matches.ids if matches.literal else []
+    scores = {}
+    for item in (*recent, *permanent):
+        if (item.get("scope_type"), item.get("scope_id")) != owner or item.get("basis") == "calculated":
+            continue
+        ref = subjects.primary_ref(item)
+        score = item.get("semantic_match", 0)
+        if not ref or score < 0.75 or item.get("_root_candidate") is False:
+            continue
+        sid = int(ref[2:])
+        if sid not in named:
+            scores[sid] = max(scores.get(sid, 0), score)
+    limit = min(2, subjects.ROOT_LIMIT - len(named))
+    ranked = sorted(scores, key=scores.get, reverse=True)
+    # Do not promote an arbitrary subset of tied candidates to roots.
+    if len(ranked) > limit:
+        ranked = [sid for sid in ranked[:limit] if scores[sid] > scores[ranked[limit]]]
+    roots = list(dict.fromkeys(named + ranked + matches.ids))
+    return matches._replace(ids=roots[:subjects.ROOT_LIMIT],
+                            partial=matches.partial or len(roots) > subjects.ROOT_LIMIT)
 
 
 def reply_only(conn: sqlite3.Connection, items: list[dict], *, short: bool) -> set[int]:
@@ -269,7 +238,7 @@ def expand(conn, owner, ids, query, items, *, short, now, events=True, facets_on
     return items + extra
 
 
-def object_order(items: list[dict], ids: list[int], query: str) -> list[dict]:
+def object_order(items: list[dict], ids: list[int], query: str, *, seeds=False) -> list[dict]:
     """Give the identified objects' current facets space ahead of unrelated episodes."""
     if not ids:
         return items
@@ -283,7 +252,24 @@ def object_order(items: list[dict], ids: list[int], query: str) -> list[dict]:
             return 1
         return 0
     text = _compact(query)
-    return sorted(items, key=rank, reverse=True)
+    ranked = sorted(items, key=rank, reverse=True)
+    if not seeds:
+        return ranked
+    # After top-K truncation a previously tied subject may look unique.
+    # Only the original selections may seed expansion in complete_window.
+    for item in ranked:
+        item["_root_candidate"] = subjects.primary_ref(item) in selected
+    if len(ids) < 2:
+        return ranked
+    # Keep one seed per explicitly selected primary before the top-K cut.
+    first = {}
+    for item in ranked:
+        ref = subjects.primary_ref(item)
+        if ref in selected:
+            first.setdefault(ref, item)
+    heads = [first[f"s:{sid}"] for sid in ids if f"s:{sid}" in first]
+    head_ids = {m["id"] for m in heads}
+    return heads + [m for m in ranked if m["id"] not in head_ids]
 
 
 def active_relations(conn, owner, ids, now):
@@ -487,6 +473,7 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
                                     if m.get("scope_type") and m.get("scope_id")}
     ids = []
     ambiguous = False
+    truncated = False
     for owner in owners:
         if subject_ref:
             sid = subjects.resolve(conn, owner, subject_ref)
@@ -494,11 +481,12 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
                 return [], []
             target = [sid]
         else:
-            target, ambiguous = subjects.mentions(conn, owner, query)
+            matches = rank_roots(owner, subjects.mentions(conn, owner, query), recent, permanent)
+            target, ambiguous, truncated = matches.ids, matches.ambiguous, matches.partial
         if not target and not ambiguous:
             # A semantic hit can identify the object even if no name was used.
             seeds = [m for m in recent[:2] if m.get("semantic_match", 0) >= 0.5]
-            seeds += [m for m in permanent[:2] if m.get("score", 0) >= 0.75]
+            seeds += [m for m in permanent[:2] if m.get("semantic_match", 0) >= 0.5]
             target = subjects.ids_for(seeds, owner)[:2]
         if not target:
             continue
@@ -547,6 +535,9 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         selected = _window_candidates(
             [dict(m, memory_layer="short_term") for m in recent]
             + [dict(m, memory_layer="long_term") for m in permanent], **kwargs)
+        if truncated:
+            for item in selected:
+                item.setdefault("window_notice", "partial")
         if neighbours:
             _hint_branches(conn, owner, selected, roots, neighbours, now)
         recent = [m for m in selected if m["memory_layer"] == "short_term"]
@@ -554,7 +545,6 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
     for m in recent:
         if isinstance(m.get("structured_value"), str):
             m["structured_value"] = json.loads(m["structured_value"] or "{}")
-    _related_claims(recent + permanent)
     return recent, permanent
 
 
