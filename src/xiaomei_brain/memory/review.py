@@ -19,10 +19,11 @@ from typing import Any
 
 from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
-from .evidence import artifact_snapshot_name, episode_sources, memory_ref, person_evidence_time, speaker_name
+from .evidence import (artifact_snapshot_name, episode_sources, memory_ref, person_evidence_time,
+                       prior_statements, speaker_name)
 from .evolution import Revision, revise_belief
 from . import subjects
-from .recall import expand, reply_only
+from .recall import active_relations, expand, reply_only
 from .scope import WORLD, MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,8 @@ class MemoryReviewResult:
     deleted: int = 0
     noop: int = 0
     rejected: int = 0
+    rejected_relations: int = 0
+    isolated_subjects: tuple[str, ...] = ()
     memory_ids: tuple[int, ...] = ()
     processed: bool = False
 
@@ -63,6 +66,8 @@ class MemoryReviewResult:
             "deleted": self.deleted,
             "noop": self.noop,
             "rejected": self.rejected,
+            "rejected_relations": self.rejected_relations,
+            "isolated_subjects": list(self.isolated_subjects),
             "count": self.changed_count,
             "memory_ids": list(self.memory_ids),
             "processed": self.processed,
@@ -143,13 +148,15 @@ class TurnBatchMemoryReviewer:
             selected = [item for ref, item in candidates.items() if ref.startswith(layer)]
             for mid in reply_only(self.short_term._get_conn(), selected, short=layer == "m0:"):
                 candidates.pop(f"{layer}{mid}", None)
-        self._include_objects(candidates, set(direct), scope, statements)
+        objects, named = self._include_objects(candidates, set(direct), scope, statements)
+        prior = self._prior_sources(candidates, direct, scope, objects, named, batch)
         # Batches already contain one speaker in one session, including in group chats.
         first = next(m for m in batch["messages"] if m["role"] == "user")
         speaker = speaker_name(self.db._get_conn(), scope, session_id, first["id"])
         prompt = TURN_BATCH_MEMORY_REVIEW_PROMPT.format(
             user_name=speaker or (user_name if owner == person_id else "") or "对方",
             messages=messages_text,
+            review_objects=subjects.label({"subjects": objects}) or "（无）",
             **self._format_candidates(candidates, set(direct)),
         )
         response = self.llm.chat(
@@ -177,6 +184,7 @@ class TurnBatchMemoryReviewer:
             "deleted": 0,
             "noop": 0,
             "rejected": 0,
+            "rejected_relations": 0,
         }
         memory_ids: list[int] = []
         labels = {
@@ -196,13 +204,14 @@ class TurnBatchMemoryReviewer:
             if operation == "NOOP":
                 counts["noop"] += 1
                 continue
-            if operation not in labels:
-                counts["rejected"] += 1
-                continue
             # A reply may explain an event, but cannot co-author a person's statement.
-            if (raw.get("nature") == "belief" and raw.get("basis") == "stated"
-                    and raw.get("evidence") != ["person"]):
+            wrong_source = (raw.get("nature") == "belief" and raw.get("basis") == "stated"
+                            and raw.get("evidence") != ["person"])
+            if operation not in labels or wrong_source:
                 counts["rejected"] += 1
+                if raw.get("related_subject") or raw.get("related_subject_id"):
+                    counts["rejected_relations"] += 1
+                    logger.warning("[MemoryReview] relation rejected: invalid operation or source")
                 continue
             pending.append(raw)
         # New beliefs and revisions are written together; known pairs can
@@ -222,6 +231,8 @@ class TurnBatchMemoryReviewer:
             pending, source="turn_batch_review", user_id=owner, session_id=session_id,
             evidence_by_turn=evidence_by_turn, allowed_target_ids=allowed_target_ids,
             subject_links=links, changes=inline, review_candidates=candidates,
+            review_subject_ids={int(obj["id"][2:]) for obj in objects},
+            prior_sources=prior,
             review_messages=batch["messages"], review_counts=counts,
             allowed_support_refs={
                 ref for ref, item in candidates.items() if item.get("nature") == "event"
@@ -237,6 +248,10 @@ class TurnBatchMemoryReviewer:
             self._apply_changes(existing, candidates, self.formation.local_refs(results),
                                 batch, scope, counts)
 
+        conn = self.short_term._get_conn()
+        touched = subjects.touched(conn, scope, memory_ids, batch["messages"]) if memory_ids or links else set()
+        connected = active_relations(conn, scope, touched, time.time())
+        isolated = tuple(f"s:{sid}" for sid in sorted(touched.difference(connected)))
         self.db.advance_memory_review_checkpoint(
             person_id,
             session_id,
@@ -248,12 +263,13 @@ class TurnBatchMemoryReviewer:
             session_id=session_id,
             turn_count=int(batch["turn_count"]),
             memory_ids=tuple(memory_ids),
+            isolated_subjects=isolated,
             processed=True,
             **counts,
         )
         logger.info(
             "[MemoryReview] person=%s session=%s turns=%d add=%d update=%d "
-            "merge=%d reinforce=%d noop=%d rejected=%d",
+            "merge=%d reinforce=%d noop=%d rejected=%d rejected_relations=%d isolated=%d refs=%s",
             person_id,
             session_id,
             result.turn_count,
@@ -263,6 +279,9 @@ class TurnBatchMemoryReviewer:
             result.reinforced,
             result.noop,
             result.rejected,
+            result.rejected_relations,
+            len(isolated),
+            ",".join(isolated[:12]) or "-",
         )
         return result
 
@@ -487,18 +506,19 @@ class TurnBatchMemoryReviewer:
                      if rank == 0 or count > 1]
         ids = list(dict.fromkeys([*primary, *extra_ids]))[:4]
         if not ids:
-            return
+            return [], set()
         query = "\n".join(statements)
         now = time.time()
         pool = []
         for short in (True, False):
-            for item in expand(conn, scope, ids, query, [], short=short, now=now, events=False):
+            for item in expand(conn, scope, ids, query, [], short=short, now=now, events=bool(named)):
                 ref = memory_ref(item["id"], short=short)
                 if ref not in candidates:
                     pool.append((ref, item))
         subjects.describe(conn, [item for _, item in pool])
         preferred = {f"s:{sid}" for sid in primary}
         pool.sort(key=lambda pair: (
+            pair[1]["nature"] == "belief",
             any(obj["id"] in preferred for obj in pair[1]["subjects"]),
             pair[1]["state"] == "pending", pair[1]["score"],
         ), reverse=True)
@@ -513,6 +533,33 @@ class TurnBatchMemoryReviewer:
             added += 1
             if added == 12:
                 break
+        return subjects.identities(conn, scope, ids), set(named)
+
+    def _prior_sources(self, candidates, direct, scope, objects, named, batch):
+        """No background sweep: revisit at most two related, already recalled episodes."""
+        if not named:
+            return {}
+        refs = [ref for ref, m in candidates.items() if ref not in direct
+                and m.get("nature") == "event" and (m.get("scope_type"), m.get("scope_id")) == scope]
+        rows = prior_statements(self.short_term._get_conn(), scope, refs,
+                                min(m["id"] for m in batch["messages"]))
+        exposed = {}
+        remaining = 500  # estimated tokens across all historical quotations
+        for ref, row in rows.items():
+            text = subjects.name_key(row["content"])
+            cost = estimate_tokens(row["content"])
+            if cost > remaining:
+                continue
+            matches = {int(o["id"][2:]) for o in objects if any(
+                subjects.name_key(n) in text for n in [o["name"], *o["aliases"]])}
+            if len(matches) < 2 or not matches.intersection(named):
+                continue
+            exposed[ref] = row
+            remaining -= cost
+            candidates[ref]["prior_quote"] = row["content"]
+            if len(exposed) == 2:
+                break
+        return exposed
 
     @classmethod
     def _candidate_line(cls, ref, item):
@@ -522,6 +569,8 @@ class TurnBatchMemoryReviewer:
             identity += f' 直接来源={item["source_turn"]}'
         if item.get("source_context"):
             identity += f' 指代依据={json.dumps(item["source_context"], ensure_ascii=False)}'
+        if item.get("prior_quote"):
+            identity += f' 历史原话={json.dumps(item["prior_quote"], ensure_ascii=False)}'
         return (f'- [{ref} {cls._format_meaning(item)} time={cls._format_time_range(item)}{identity}] '
                 f'{item.get("content", "")}')
 

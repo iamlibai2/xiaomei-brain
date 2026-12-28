@@ -61,6 +61,8 @@ class MemoryFormationService:
         subject_links: list[dict] | None = None,
         changes: list[dict] | None = None,
         review_candidates: dict[str, dict] | None = None,
+        review_subject_ids: set[int] | None = None,
+        prior_sources: dict[str, dict] | None = None,
         review_messages: list[dict] | None = None,
         review_counts: dict[str, int] | None = None,
         embedder: Any = None,
@@ -132,21 +134,53 @@ class MemoryFormationService:
             revisions[change["new"]].append(change)
             if isinstance(change.get("old"), str):
                 referenced.add(change["old"])
-        for raw in actions:
+        # Track the last check reached by each proposed edge. An isolated
+        # object is not a failure; a rejected relation is, even on an early exit.
+        rejected_edges = {}
+        for index, raw in enumerate(actions, 1):
+            edge = (source == "turn_batch_review" and isinstance(raw, dict)
+                    and bool(raw.get("related_subject") or raw.get("related_subject_id")))
+            if edge:
+                rejected_edges[index] = "invalid relation"
+                if raw.get("nature") != "belief" or not raw.get("related_subject"):
+                    continue
             if not isinstance(raw, dict) or raw.get("lifetime", "ongoing") != "ongoing":
                 continue
             # Legacy calculations stay readable, but are never a new review decision.
             if source == "turn_batch_review" and raw.get("basis") == "calculated":
                 continue
             key = raw.get("id") if isinstance(raw.get("id"), str) else ""
-            raw = self._resolve_subjects(raw, local, review_candidates, owner)
+            raw = self._resolve_subjects(raw, local, review_candidates, owner, review_subject_ids)
             if raw is None:
+                if edge:
+                    rejected_edges[index] = "unknown or mismatched subject"
                 continue
-            evidence = self._evidence_for_action(
-                raw,
-                evidence_by_turn=evidence_by_turn,
-                sources=sources,
-            )
+            if edge:
+                rejected_edges[index] = "invalid turn or quote"
+            action_session = session_id
+            if "prior_event" in raw:
+                prior_ref = raw["prior_event"]
+                prior = (prior_sources or {}).get(prior_ref) if isinstance(prior_ref, str) else None
+                quote = raw.get("quote")
+                if edge:
+                    rejected_edges[index] = "unverified or obsolete historical relation"
+                if (not edge or not prior or raw.get("operation", "ADD") != "ADD"
+                        or raw.get("type", "ADD") != "ADD" or raw.get("state", "current") != "current"
+                        or raw.get("basis") != "stated" or raw.get("evidence") != ["person"]
+                        or not isinstance(quote, str) or not quote.strip() or quote not in prior["content"]
+                        or revisions.get(key) or any(raw.get(k) for k in (
+                            "evidence_turn_ids", "context_quote", "supersedes", "corrects", "conflicts"))
+                        or not subjects.missing_relation(self.short_term._get_conn(), owner, raw, quote,
+                                                         prior["created_at"])):
+                    continue
+                action_session = prior["session_id"]
+                evidence = (("message", str(prior["id"])),)
+                person_text[evidence[0]] = prior["content"]
+                raw = dict(raw, supported_by=[prior_ref])
+            else:
+                evidence = self._evidence_for_action(
+                    raw, evidence_by_turn=evidence_by_turn, sources=sources,
+                )
             if "quote" in raw:
                 # A quote can narrow the authorized Turn, never search older messages.
                 quote = raw["quote"]
@@ -192,12 +226,16 @@ class MemoryFormationService:
                 raw,
                 source=source,
                 user_id=user_id,
-                session_id=session_id,
+                session_id=action_session,
                 evidence_refs=evidence,
                 default_importance=default_importance,
             )
             if candidate is None:
+                if edge:
+                    rejected_edges[index] = "invalid relation fields"
                 continue
+            if edge:
+                rejected_edges[index] = "unsupported relation evidence"
             if source == "turn_batch_review" and any(kind == "artifact" for kind, _ in evidence):
                 # A snapshot proves only that a particular revision was produced.
                 # Use the stored name, not a free-form claim about sending or receipt.
@@ -222,7 +260,7 @@ class MemoryFormationService:
                     if (meaning.basis != "stated" or len(original) != 1 or owner.kind != "person"
                             or not self._grounded_relation(
                                 raw, meaning, owner, original[0][1], person_text[original[0]],
-                                session_id=session_id, review=source == "turn_batch_review",
+                                session_id=action_session, review=source == "turn_batch_review",
                                 events=allowed_support_refs,
                             )):
                         logger.warning("[MemoryFormation] relation needs direct person evidence")
@@ -231,6 +269,8 @@ class MemoryFormationService:
                     candidate = replace(candidate, meaning=replace(
                         meaning, evidence_id=int(original[0][1])))
             target_memory_id = self._target_memory_id(raw)
+            if edge:
+                rejected_edges[index] = "invalid update target"
             if target_memory_id is not None and (
                 allowed_target_ids is not None
                 and target_memory_id not in allowed_target_ids
@@ -274,13 +314,16 @@ class MemoryFormationService:
                 if len({r.old for r in updates}) != len(updates):
                     raise subjects.InvalidBinding("multiple revisions for one previous belief")
                 result = self.form(
-                    candidate, source=source, user_id=user_id, session_id=session_id,
+                    candidate, source=source, user_id=user_id, session_id=action_session,
                     target_memory_id=target_memory_id, embedder=embedder, revisions=updates,
                 )
             except subjects.InvalidBinding as exc:
+                if edge:
+                    rejected_edges[index] = "binding or revision rejected"
                 logger.warning("[MemoryFormation] skipped binding: %s", exc)
                 continue
             if result is not None:
+                rejected_edges.pop(index, None)
                 if ids[key] == 1:
                     result = replace(result, local_id=key)
                     if deferred or key in referenced:
@@ -296,11 +339,17 @@ class MemoryFormationService:
                     review_counts["updated"] += len(updates)
                 results.append(result)
                 accepted.append((raw, result))
+        if rejected_edges:
+            if review_counts is not None:
+                review_counts["rejected_relations"] = review_counts.get("rejected_relations", 0) + len(rejected_edges)
+            for index, reason in rejected_edges.items():
+                logger.warning("[MemoryFormation] relation rejected: action=%d reason=%s", index, reason)
         self._link_supports(accepted, owner, allowed_support_refs)
         if deferred:
             available = {**(review_candidates or {}), **local}
             for link in deferred:
-                ok = subjects.review_link(self.short_term._get_conn(), owner, link, available, messages)
+                ok = subjects.review_link(self.short_term._get_conn(), owner, link, available, messages,
+                                          review_subject_ids=review_subject_ids)
                 if review_counts is not None:
                     review_counts["updated" if ok else "rejected"] += 1
         return results
@@ -450,7 +499,7 @@ class MemoryFormationService:
             result.append(Revision(old, change.get("relation"), change.get("same_aspect_reason", "")))
         return tuple(result)
 
-    def _resolve_subjects(self, raw, local, candidates, owner):
+    def _resolve_subjects(self, raw, local, candidates, owner, review_subject_ids=None):
         """A local @id always names the primary of a successful earlier belief."""
         if raw.get("nature") != "belief":
             return raw
@@ -466,8 +515,9 @@ class MemoryFormationService:
                 if not ref:
                     return None
                 raw[field] = ref
-            elif candidates is not None and not any(
-                    obj["id"] == ref for m in candidates.values() for obj in m.get("subjects", ())):
+            elif (candidates is not None and not any(
+                    obj["id"] == ref for m in candidates.values() for obj in m.get("subjects", ()))
+                    and not any(ref == f"s:{sid}" for sid in review_subject_ids or ())):
                 return None
             name = raw.get(field.removesuffix("_id"))
             if not isinstance(name, str) or not subjects.identify(

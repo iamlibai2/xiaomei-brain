@@ -264,6 +264,53 @@ def object_order(items: list[dict], ids: list[int], query: str) -> list[dict]:
     return sorted(items, key=rank, reverse=True)
 
 
+def active_relations(conn, owner, ids, now):
+    """Incident edges only: no neighbour contents, recursion or semantic search."""
+    if not ids:
+        return {}
+    edges = {}
+    for short, table in ((True, "memories0"), (False, "memories")):
+        if not short and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+        ).fetchone():
+            continue
+        verified = "AND (m.scope_type='person' OR m.scope_verified=1)" if short else ""
+        rows = conn.execute(f"""
+            WITH bound AS (
+                SELECT DISTINCT ms.memory_uid FROM json_each(:ids) i
+                JOIN memory_subjects ms ON ms.subject_id=i.value AND ms.retired_at IS NULL
+            )
+            SELECT m.id,m.memory_uid,m.scope_type,m.scope_id,m.nature,m.aspect,
+                   p.subject_id AS src,r.subject_id AS dst
+            FROM bound b JOIN {table} m ON m.memory_uid=b.memory_uid
+            JOIN memory_subjects p ON p.memory_uid=b.memory_uid AND p.retired_at IS NULL
+                                   AND COALESCE(p.role,'primary')='primary'
+            JOIN memory_subjects r ON r.memory_uid=b.memory_uid AND r.retired_at IS NULL AND r.role='related'
+            JOIN subjects s ON s.id=p.subject_id AND s.scope_type=m.scope_type AND s.scope_id=m.scope_id
+            JOIN subjects t ON t.id=r.subject_id AND t.scope_type=m.scope_type AND t.scope_id=m.scope_id
+            WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.nature='belief'
+              AND m.basis='stated' AND m.state='current' AND m.status='active'
+              AND (m.valid_until IS NULL OR m.valid_until>:now) {verified}
+            ORDER BY m.created_at DESC,m.id DESC
+        """, dict(ids=json.dumps(list(ids)), scope=owner.kind, owner=owner.id, now=now))
+        items = [dict(r) for r in rows]
+        excluded = reply_only(conn, items, short=short)
+        edges.update((m["memory_uid"], m) for m in items if m["id"] not in excluded)
+    if not edges:
+        return {}
+    conflicts = {uid for _, uid, _, _, peer, *_ in _connections(conn, list(edges.values()), now) if peer}
+    incident = defaultdict(list)
+    for uid, edge in edges.items():
+        if uid in conflicts:
+            continue
+        src, dst, aspect = edge["src"], edge["dst"], edge["aspect"]
+        if src in ids:
+            incident[src].append((dst, aspect, False))
+        if dst in ids:
+            incident[dst].append((src, aspect, True))
+    return incident
+
+
 def _neighbours(items, roots, query):
     """Only explicitly bound, undisputed relationships can introduce objects."""
     ranked = {}
@@ -281,6 +328,29 @@ def _neighbours(items, roots, query):
         item["via_relation"] = other
         ranked[other] = max(ranked.get(other, 0), relevance(query, item))
     return sorted(ranked, key=ranked.get, reverse=True)
+
+
+def _hint_branches(conn, owner, selected, roots, neighbours, now):
+    """Show only the kinds of unseen links, once per visible first-hop branch."""
+    branches = {}
+    for item in selected:
+        via = item.get("via_relation")
+        if via and via in neighbours[:4]:
+            branches.setdefault(int(via[2:]), item)
+    incident = active_relations(conn, owner, set(branches), now)
+    visible = roots.union(neighbours[:4])
+    for sid, edges in incident.items():
+        hints = []
+        for other, aspect, reverse in edges:
+            if f"s:{other}" in visible:
+                continue
+            hint = ("被关联：" if reverse else "") + aspect[:20]
+            if hint not in hints:
+                hints.append(hint)
+            if len(hints) == 3:
+                break
+        if hints:
+            branches[sid]["unexpanded_relations"] = hints
 
 
 def _history(conn, owner, anchors, recent, permanent, now, *, include_calculated):
@@ -383,6 +453,10 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
     if subject_ref and not owner:
         return [], []
     hits = recent + permanent
+    for item in hits:
+        # Branches are local to the current roots, never persisted or reused.
+        item.pop("via_relation", None)
+        item.pop("unexpanded_relations", None)
     subjects.describe(conn, hits)
     owners = [owner] if owner else {MemoryScope(m["scope_type"], m["scope_id"]) for m in hits
                                     if m.get("scope_type") and m.get("scope_id")}
@@ -448,6 +522,8 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         selected = _window_candidates(
             [dict(m, memory_layer="short_term") for m in recent]
             + [dict(m, memory_layer="long_term") for m in permanent], **kwargs)
+        if neighbours:
+            _hint_branches(conn, owner, selected, roots, neighbours, now)
         recent = [m for m in selected if m["memory_layer"] == "short_term"]
         permanent = [m for m in selected if m["memory_layer"] == "long_term"]
     for m in recent:

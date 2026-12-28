@@ -70,7 +70,8 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
         description=(
             "通用的'想一想'工具。当你对一件事不确定、记不清、或者需要回忆相关经验时使用。"
             "不是简单关键词搜索——会从当前线索扩散激活，找到关联记忆。"
-            "可跨短期和长期查询。上下文不完整时，传 subject_ref（如 s:3）补查该对象的认知、经历与历史；"
+            "跨短期和长期查询。要了解未展开的关联，保留问题 query，用提示的 subject_ref（如 s:3）"
+            "查询该对象和它的直接关联；可沿新线索继续，不必重复查询同一对象。"
             "更多结果按提示传 offset。用 memory_evidence 查证据原文。"
         ),
     )

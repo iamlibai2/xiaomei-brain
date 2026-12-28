@@ -156,6 +156,23 @@ def episode_sources(conn, owner: MemoryScope, ref: str) -> list[sqlite3.Row]:
     """, (layer, mid, layer, mid, *owner)).fetchall()
 
 
+def prior_statements(conn, owner: MemoryScope, refs: list[str], before: int) -> dict[str, dict]:
+    """Only unique, authorised original statements behind selected prior episodes."""
+    if not refs or owner.kind != "person" or conn.execute("""
+        SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+        AND name IN ('memories','artifacts','conversation_sessions')
+    """).fetchone()[0] != 3:
+        return {}
+    rows = conn.execute(f"""
+        SELECT l.ref,m.id,m.session_id,m.content,m.created_at {_SOURCES}
+          AND l.evidence_type='message' AND m.role='user' AND m.id<:before
+        GROUP BY l.ref HAVING COUNT(DISTINCT m.id)=1 AND length(m.content)<=500
+        ORDER BY m.id DESC
+    """, dict(owner=owner.id, group=owner.id.startswith("conversation:"), now=time.time(),
+              refs=json.dumps(refs), before=before))
+    return {r["ref"]: dict(r) for r in rows}
+
+
 def person_evidence_time(conn: sqlite3.Connection, owner: str, ref: str,
                          message_ids: set[str]) -> float | None:
     """An update must be grounded in a live, scoped statement in this batch."""

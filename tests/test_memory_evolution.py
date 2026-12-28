@@ -331,6 +331,68 @@ def test_revision_rollback_preserves_long_term_evidence_and_allows_retry(case):
     assert conn.execute("SELECT COUNT(*) FROM memory_links").fetchone()[0] == 1
 
 
+def test_review_recovers_only_missing_relation_from_old_original(case):
+    db, service, _ = case
+    conn = db._get_conn()
+    original = "许宁策划春展，春展五月开幕。"
+    turn(db, "intro", original)
+    service.form_actions([dict(EVENT, quote=original, content="许宁策划春展。")],
+                         source="immediate", user_id="alice", session_id="a", turn_id="intro")
+    run_review(case, actions=[
+        dict(BELIEF, subject="春展", aspect="日期", content="春展五月开幕。",
+             evidence_turn_ids=["T1"], supported_by=["m0:1"]),
+        dict(BELIEF, subject="许宁", aspect="工作", content="许宁从事策划工作。",
+             evidence_turn_ids=["T1"], supported_by=["m0:1"]),
+    ])
+    service.short_term.find_similar = Mock(return_value=[])
+    edge = dict(BELIEF, subject="春展", subject_id="s:1", aspect="策划人", prior_event="m0:1",
+                related_subject="许宁", related_subject_id="s:2", quote="许宁策划春展",
+                content="春展由许宁策划。")
+    turn(db, "later", "许宁和春展的情况呢？")
+    result, prompt = run_review(case, actions=[
+        dict(edge, prior_event="m0:999"), dict(edge, quote="许宁负责春展"), edge,
+    ])
+    assert "历史原话=" in prompt
+    assert result.added == 1 and result.rejected_relations == 2
+    mid, = result.memory_ids
+    assert supporting_events(conn, ALICE, f"m0:{mid}") == ["m0:1"]
+    assert service.short_term.get_active(mid)["event_time"] == db.get_message_created_at(1, "a")
+    reviewed_turn(case, "change", "春展策划人换成陈澜。", [
+        dict(BELIEF, subject="春展", aspect="策划人", related_subject="陈澜",
+             content="春展由陈澜策划。", quote="春展策划人换成陈澜", supersedes=[f"m0:{mid}"]),
+    ])
+    turn(db, "again", "许宁和春展呢？")
+    result, prompt = run_review(case, actions=[dict(edge, content="许宁是春展的策划人。")])
+    assert "历史原话=" in prompt and result.added == 0 and result.rejected_relations == 1
+
+
+def test_review_reuses_isolated_alias_and_reports_failed_edges(case, caplog):
+    db, service, _ = case
+    conn = db._get_conn()
+    turn(db, "intro", "许宁也叫小柠。春展五月开幕。")
+    first, _ = run_review(case, actions=[
+        dict(BELIEF, subject="春展", aspect="日期", content="春展五月开幕。", evidence_turn_ids=["T1"])
+    ], subject_links=[dict(operation="alias", subject="许宁", alias="小柠", quote="许宁也叫小柠")])
+    person, = subjects.subject_ids(conn, ALICE, "小柠")
+    show, = subjects.subject_ids(conn, ALICE, "春展")
+    assert set(first.isolated_subjects) == {f"s:{person}", f"s:{show}"}
+    assert first.rejected_relations == 0
+    turn(db, "later", "春展由小柠策划。")
+    edge = dict(BELIEF, subject="春展", subject_id=f"s:{show}", aspect="策划人",
+                related_subject="许宁", related_subject_id=f"s:{person}",
+                quote="春展由小柠策划", evidence_turn_ids=["T1"], content="春展由许宁策划。")
+    second, prompt = run_review(case, actions=[
+        dict(edge, related_subject_id="s:900"), dict(edge, quote="另一段未说过的话"),
+        dict(edge, evidence=["agent"]), edge,
+    ])
+    assert f"s:{person} 许宁（又称小柠）" in prompt and "保持独立" in prompt
+    assert second.rejected == second.to_dict()["rejected_relations"] == 3
+    assert "unknown or mismatched subject" in caplog.text and "invalid turn or quote" in caplog.text
+    assert second.added == 1 and not second.isolated_subjects
+    saved = service.short_term.get_active(second.memory_ids[0])
+    assert subjects.endpoints(conn, saved["memory_uid"]) == (show, person)
+
+
 def test_replay_new_relation_wrong_name_and_rebinding_keep_direction(case):
     db, service, _ = case
     conn = db._get_conn()
@@ -400,6 +462,16 @@ def test_alias_window_balances_two_orders_without_vectors_or_a_second_hop(case):
     assert "152米" not in current and "149米" in current and "85米" in current
     assert "m0:3" in old and "已纠正" in old and "152米" in old and "m0:9" in old
     assert "运输队" not in current
+    assert current.count("未展开关联：承运方") == 1
+    pivot = f's:{subjects.subject_ids(db._get_conn(), ALICE, "南仓屋面板")[0]}'
+    assert f"subject_ref={pivot}" in current
+    from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
+    agent = SimpleNamespace(short_term_memory=store, longterm_memory=service.long_term, user_id="alice")
+    lookup = create_memory_search_tools(agent)[0]
+    result = lookup.execute(query="谁承运，地址在哪？", subject_ref=pivot)
+    assert "运输队地址在西路" in result and "北厂墙面板" not in result
+    agent.user_id = "bob"
+    assert "没有找到" in lookup.execute(query="谁承运？", subject_ref=pivot)
     from xiaomei_brain.base.message_utils import estimate_tokens
     from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
     limited = "\n".join(_render_memory_view(si, budget=520))
@@ -414,6 +486,30 @@ def test_alias_window_balances_two_orders_without_vectors_or_a_second_hop(case):
     assert store.complete_window(short, long, query, person_id="bob") == ([], [])
     assert store.complete_window([], [], query, person_id="conversation:room") == ([], [])
     service.long_term._embed_batch.assert_not_called()
+
+
+def test_branch_hints_ignore_pending_expired_conflicted_and_retracted_edges(case):
+    db, service, _ = case
+    facts = [
+        ("展览", "策划人", "许宁"), ("展览", "场地", "东馆"),
+        ("展览", "场地", "西馆"), ("展览", "主持人", "杨林"),
+        ("展览", "承办方", "明月社"), ("展览", "顾问", "孙岚"),
+    ]
+    for i, (subject, aspect, target) in enumerate(facts):
+        text = f"{subject}的{aspect}是{target}。"
+        fact = dict(BELIEF, subject=subject, aspect=aspect, related_subject=target,
+                    quote=text, content=text, state="pending" if i == 3 else "current")
+        if i == 2:
+            fact["conflicts"] = ["m0:2"]
+        assert reviewed_turn(case, str(i), text, [fact]) == [i+1]
+    conn = db._get_conn()
+    conn.execute("UPDATE memories0 SET valid_until=1 WHERE id=5")
+    conn.execute("UPDATE memory_subjects SET retired_at=1 WHERE role='related' AND "
+                 "memory_uid=(SELECT memory_uid FROM memories0 WHERE id=6)")
+    conn.commit()
+    rows, _ = service.short_term.complete_window([], [], "许宁", person_id="alice")
+    assert [r["id"] for r in rows] == [1]
+    assert "未展开" not in subjects.label(rows[0])
 
 
 def test_two_orders_complete_across_tiers_without_stale_or_unrelated_filler(case):

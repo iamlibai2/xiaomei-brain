@@ -155,6 +155,31 @@ def stated_target(conn, owner, name: str, ref: str, text: str) -> bool:
     return any(row[0] in name_key(text) for row in variants)
 
 
+def missing_relation(conn, owner, raw, quote, stamp) -> bool:
+    """Old evidence may add a missing edge, not resurrect or displace one."""
+    src = resolve(conn, owner, raw.get("subject_id"))
+    dst = resolve(conn, owner, raw.get("related_subject_id"))
+    if not src or not dst or src == dst or not isinstance(raw.get("aspect"), str):
+        return False
+    text = name_key(quote)
+    for obj in identities(conn, owner, [src, dst]):
+        if not any(name_key(n) in text and subject_ids(conn, owner, n) == [int(obj["id"][2:])]
+                   for n in [obj["name"], *obj["aliases"]]):
+            return False
+    for table in ("memories0", "memories"):
+        rows = conn.execute(f"""
+            SELECT m.aspect, r.subject_id, COALESCE(m.event_time_end,m.event_time,m.created_at)
+            FROM memory_subjects p JOIN {table} m ON m.memory_uid=p.memory_uid
+            JOIN memory_subjects r ON r.memory_uid=p.memory_uid AND r.role='related'
+            WHERE p.subject_id=? AND COALESCE(p.role,'primary')='primary'
+              AND m.scope_type=? AND m.scope_id=? AND m.nature='belief'
+        """, (src, *owner))
+        for aspect, other, when in rows:
+            if name_key(aspect) == name_key(raw["aspect"]) and (other == dst or when > stamp):
+                return False
+    return True
+
+
 def relation_in_statement(conn, owner, meaning, text: str, content: str) -> bool:
     """Ground an explicit relation in one message without guessing from co-occurrence.
 
@@ -261,12 +286,50 @@ def describe(conn, items: list[dict]) -> None:
         item["subjects"] = list(labels[uid].values())
 
 
+def identities(conn, owner: MemoryScope, ids: list[int]) -> list[dict]:
+    """Include confirmed aliases even when an object has no separate beliefs yet."""
+    if not ids:
+        return []
+    rows = conn.execute("""
+        SELECT s.id,s.name,a.alias FROM json_each(?) i JOIN subjects s ON s.id=i.value
+        LEFT JOIN subject_aliases a ON a.subject_id=s.id AND a.retired_at IS NULL
+        WHERE s.scope_type=? AND s.scope_id=? ORDER BY i.key,a.created_at DESC
+    """, (json.dumps(ids), *owner))
+    objects = {}
+    for sid, name, alias in rows:
+        obj = objects.setdefault(sid, {"id": f"s:{sid}", "name": name, "aliases": []})
+        if alias:
+            obj["aliases"].append(alias)
+    return list(objects.values())
+
+
+def touched(conn, owner: MemoryScope, memory_ids, messages) -> set[int]:
+    """Only objects actually bound by this review or named in its alias evidence."""
+    rows = conn.execute("""
+        WITH touched(sid) AS (
+            SELECT ms.subject_id FROM json_each(:ids) i JOIN memories0 m ON m.id=i.value
+            JOIN memory_subjects ms ON ms.memory_uid=m.memory_uid AND ms.retired_at IS NULL
+            WHERE m.scope_type=:scope AND m.scope_id=:owner
+            UNION
+            SELECT subject_id FROM subject_aliases WHERE retired_at IS NULL
+                AND evidence_id IN (SELECT value FROM json_each(:messages))
+        )
+        SELECT s.id FROM touched t JOIN subjects s ON t.sid=s.id
+        WHERE s.scope_type=:scope AND s.scope_id=:owner
+    """, dict(ids=json.dumps(memory_ids), messages=json.dumps([m["id"] for m in messages]),
+              scope=owner.kind, owner=owner.id))
+    return {r[0] for r in rows}
+
+
 def label(item: dict) -> str:
     parts = []
     for obj in item.get("subjects", ())[:4]:
         names = "、".join(obj["aliases"][:3])
         prefix = "关联对象 " if obj.get("role") == "related" else ""
         parts.append(f'{prefix}{obj["id"]} {obj["name"]}' + (f"（又称{names}）" if names else ""))
+    if item.get("unexpanded_relations") and item.get("via_relation"):
+        aspects = "、".join(item["unexpanded_relations"])
+        parts.append(f'未展开关联：{aspects}（memory_search 传 subject_ref={item["via_relation"]}）')
     return "；".join(parts)
 
 
@@ -277,7 +340,7 @@ def primary_ref(item: dict) -> str | None:
     return refs[0] if len(refs) == 1 else None
 
 
-def review_link(conn, owner, change, candidates, messages) -> bool:
+def review_link(conn, owner, change, candidates, messages, *, review_subject_ids=None) -> bool:
     """A new identity can be stated directly; existing IDs must be in scope and exposed."""
     if (not isinstance(change, dict) or owner.kind != "person"
             or change.get("lifetime", "ongoing") != "ongoing"):
@@ -293,7 +356,8 @@ def review_link(conn, owner, change, candidates, messages) -> bool:
         if not ref:
             return False
     sid = resolve(conn, owner, ref)
-    if ref is not None and (not sid or sid not in ids_for(list(candidates.values()), owner)):
+    if ref is not None and (not sid or (sid not in (review_subject_ids or ())
+                                        and sid not in ids_for(list(candidates.values()), owner))):
         return False
     evidence = sources[0]
     if not conn.execute("""
@@ -437,10 +501,10 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
         UNION SELECT l.source_uid, b.sid FROM bound b
               JOIN memory_links l ON l.target_uid=b.uid AND l.relation='supports'
     """ if events else ""
-    # A neighbour contributes its own facts, not relationships to yet more objects.
+    # Even after detachment, the old relationship text is not a scalar facet.
     facets = """AND NOT EXISTS (
         SELECT 1 FROM memory_subjects r WHERE r.memory_uid=ms.memory_uid
-        AND r.role='related' AND r.retired_at IS NULL
+        AND r.role='related'
     )""" if facets_only else ""
     rows = conn.execute(f"""
         WITH bound(uid,sid) AS (
