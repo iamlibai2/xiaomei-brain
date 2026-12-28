@@ -69,6 +69,28 @@ def focus_subjects(items: list[dict], query: str) -> list[dict]:
     return focused
 
 
+def independent_episodes(items: list[dict], owner: MemoryScope) -> list[dict]:
+    """Rank unbound episodes by the question, never by importance alone.
+
+    A single turn can precede the first review of its session. Keep strong
+    matches as evidence only; neither guess an object nor follow a new edge.
+    """
+    matches = []
+    for item in items:
+        if (item.get("nature") != "event" or item.get("subjects") or item.get("conclusions")
+                or (item.get("scope_type"), item.get("scope_id")) != owner):
+            continue
+        text = item.get("text_match", 0.0)
+        semantic = max(0.0, item.get("semantic_match", 0.0))
+        # Require a strong signal or agreement between the two. Lexical
+        # retrieval must still work when the embedding service is offline.
+        if text >= 0.35 or semantic >= 0.75 or (text >= 0.2 and semantic >= 0.5):
+            matches.append(item)
+    matches.sort(key=lambda m: (m.get("score", 0.0), m.get("last_seen_at") or m.get("created_at", 0)),
+                 reverse=True)
+    return matches[:2]
+
+
 def _related_claims(items):
     """Co-present nearby facets without deciding they contradict each other."""
     groups = {}
@@ -372,7 +394,7 @@ def _history(conn, owner, anchors, recent, permanent, now, *, include_calculated
                 yield old
 
 
-def _window_candidates(items, *, roots, neighbours, query, prior, ambiguous, directed):
+def _window_candidates(items, *, roots, neighbours, query, prior, ambiguous, directed, owner):
     """Round-robin across objects and tiers. Only the renderer knows text cost."""
     branches = defaultdict(list)
     other = []
@@ -419,10 +441,13 @@ def _window_candidates(items, *, roots, neighbours, query, prior, ambiguous, dir
     visible_claims = {m.get("memory_uid") for m in ranked if m.get("nature") == "belief"}
     ranked = [m for m in ranked if m.get("nature") != "event" or not m.get("conclusions")
               or visible_claims.intersection(m["conclusions"])]
-    # When an object is known, do not fill spare space with unrelated records
-    # just because they shared words with the question. Retain unbound seeds
-    # only as a fallback for objects without any grounded facts yet.
-    picked = prioritize(ranked or other)
+    # Independent episodes are context, not members of any object branch.
+    if not directed:
+        if ranked:
+            ranked.extend(independent_episodes(other, owner))
+        else:
+            ranked = other
+    picked = prioritize(ranked)
     picked.sort(key=lambda m: m.get("nature") != "belief")
     for index, item in enumerate(picked):
         item["window_rank"] = index
@@ -517,7 +542,7 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         prior = defaultdict(list)
         for old in history:
             prior[old["replaced_by"]].append(old)
-        kwargs = dict(roots=roots, neighbours=neighbours, query=query, prior=prior,
+        kwargs = dict(roots=roots, neighbours=neighbours, query=query, prior=prior, owner=owner,
                       ambiguous=ambiguous, directed=bool(subject_ref))
         selected = _window_candidates(
             [dict(m, memory_layer="short_term") for m in recent]

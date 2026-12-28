@@ -17,8 +17,8 @@ from typing import Any, Iterable
 from xiaomei_brain.base.sqlite_store import SQLiteStore
 from .evolution import (Meaning, Revision, correct_episode, ensure_evolution_schema, reject_replay,
                         revise_belief, search_text)
-from .recall import (complete_window, expand, focus_subjects, follow_beliefs, object_order,
-                     prioritize, relevance, reply_only)
+from .recall import (complete_window, expand, focus_subjects, follow_beliefs,
+                     independent_episodes, object_order, prioritize, relevance, reply_only)
 from .scope import MemoryScope, visible_sql
 from . import subjects
 
@@ -679,12 +679,17 @@ class ShortTermMemoryStore(SQLiteStore):
         conn = self._get_conn()
         items = [dict(row) for row in rows]
         excluded = reply_only(conn, items, short=True)
-        items = focus_subjects([m for m in items if m["id"] not in excluded], query)
+        eligible = [m for m in items if m["id"] not in excluded]
+        items = focus_subjects(eligible, query)
         ids = subjects.named(conn, owner, query)
         items = expand(conn, owner, ids, query, items, short=True, now=cutoff,
                        include_calculated=include_calculated)
         extra, _ = follow_beliefs(conn, items, now=cutoff)
         items.extend(extra)
+        # Score other episodes too, but don't let them pull other objects'
+        # conclusions into the focused candidates.
+        focused_ids = {m["id"] for m in items}
+        items.extend(m for m in eligible if m["nature"] == "event" and m["id"] not in focused_ids)
         cached = self._cached_vectors(items) if query_vector is not None else {}
         for item in items:
             match = relevance(query, item)
@@ -707,8 +712,15 @@ class ShortTermMemoryStore(SQLiteStore):
             item["structured_value"] = json.loads(item.get("structured_value") or "{}")
         items.sort(key=lambda m: m["score"], reverse=True)
         subjects.describe(conn, items)
-        ranked = object_order(items, ids, query)
-        return prioritize(ranked)[: max(1, min(int(limit), 20))]
+        size = max(1, min(int(limit), 20))
+        focused = [m for m in items if m["id"] in focused_ids]
+        ranked = prioritize(object_order(focused, ids, query))
+        if not ids and len(focused) == len(items):
+            return ranked[:size]
+        episodes = independent_episodes(items, owner)[:size - 1]
+        reserved = {m["id"] for m in episodes}
+        other = [m for m in ranked if m["id"] not in reserved]
+        return other[:size - len(episodes)] + episodes
 
     def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None, subject_ref="",
                         include_calculated=False):

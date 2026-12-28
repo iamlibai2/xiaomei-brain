@@ -1787,6 +1787,46 @@ def test_object_and_aspect_rank_a_concise_conclusion_and_reject_self_citations(c
     assert service.long_term._embed_batch.call_count == before
 
 
+def test_unbound_episodes_survive_focused_recall_without_binding_or_crossing_scopes(case):
+    from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
+
+    db, service, _ = case
+    store = service.short_term
+    reviewed_turn(case, "plan", "春季影展的具体安排还未确定。", [
+        dict(BELIEF, subject="春季影展", aspect=aspect, state="pending", content=f"春季影展的{aspect}待定。")
+        for aspect in ("地点", "时间", "主持人", "嘉宾")
+    ] + [dict(BELIEF, subject="秋季影展", aspect="时间", content="秋季影展十月开始。")])
+    with closing(PeopleStore(db.db_path)) as people:
+        people.ensure_session("later", "person", "alice")
+    for tid, text, sid, who in [
+        ("hall", "场馆订在东方剧院。", "later", "alice"),
+        ("date", "开幕定在五月初。", "later", "alice"),
+        ("private", "另一个人的秘密安排。", "b", "bob"),
+        ("group", "另一个群的活动。", "g", "alice"),
+    ]:
+        turn(db, tid, text, sid, who)
+        service.form_actions([dict(EVENT, quote=text, content=text)], source="immediate",
+                             user_id=who, session_id=sid, turn_id=tid)
+    query = "春季影展的时间地点有消息吗？"
+    seeds = store.recall(query, person_id="alice", limit=3, query_vector=[1., 0.])
+    assert len(seeds) == 3 and seeds[0]["nature"] == "belief"
+    assert {m["id"] for m in seeds[1:]} == {6, 7}
+    assert all(not m["subjects"] for m in seeds[1:])
+    short, _ = store.complete_window(seeds, [], query, person_id="alice")
+    assert sorted(m["id"] for m in short) == [1, 2, 3, 4, 6, 7]
+    tool = create_memory_search_tools(SimpleNamespace(
+        short_term_memory=store, longterm_memory=service.long_term, user_id="alice"))[0]
+    result = tool.execute(query=query, top_k=3)
+    assert "东方剧院" in result and "五月初" in result and "相关经历" in result
+    direct = tool.execute(query=query, subject_ref="s:1")
+    assert "尚待核实" in direct and "东方剧院" not in direct and "五月初" not in direct
+    empty = subjects.identify(store._get_conn(), ALICE, "冬季影展", create=True)
+    assert store.complete_window(seeds, [], query, person_id="alice", subject_ref=f"s:{empty}") == ([], [])
+    # With no semantic match, unrelated independent episodes must not pad a known object.
+    cold = store.recall(query, person_id="alice", query_vector=[0., 1.])
+    assert all(m["nature"] == "belief" for m in cold)
+
+
 def test_focused_recall_handles_distinct_subjects_and_comparisons(case):
     db, service, _ = case
     turn(db, "1", "甲乙各自的邀请函内容不同。")
