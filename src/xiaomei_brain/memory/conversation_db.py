@@ -21,6 +21,7 @@ from typing import Any
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
 from xiaomei_brain.base.message_utils import estimate_tokens
+from . import sources as originals
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,7 @@ class ConversationDB(SQLiteStore):
         conn.commit()
 
         self._migrate(conn)
+        originals.initialize(conn)
 
         # 初始化后做一次被动 checkpoint，避免 WAL 文件过度堆积
         try:
@@ -597,12 +599,22 @@ class ConversationDB(SQLiteStore):
         except Exception:
             content = content.replace("\udc00", "?").replace("\ud800", "?")
         token_count = estimate_tokens(content)
-        metadata_json = json.dumps(metadata or {}, ensure_ascii=False)
+        public = dict(metadata or {})
+        if isinstance(public.get("attachments"), list):
+            public["attachments"] = [
+                {k: v for k, v in item.items() if k != "_original_digest"}
+                if isinstance(item, dict) else item for item in public["attachments"]
+            ]
+        metadata_json = json.dumps(public, ensure_ascii=False)
+        download = None
+        if role == "tool" and tool_name == "browser_control":
+            download = originals.browser_download(originals.root_for(self.db_path), content)
 
         last_error = None
         for attempt in range(3):
             conn = self._get_conn()
             try:
+                stamp = self._next_timeline_timestamp()
                 cur = conn.execute(
                     """INSERT INTO messages
                        (user_id, session_id, role, content, token_count, tool_name,
@@ -610,9 +622,17 @@ class ConversationDB(SQLiteStore):
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         user_id, session_id, role, content, token_count,
-                        tool_name, tool_call_id, metadata_json, self._next_timeline_timestamp(),
+                        tool_name, tool_call_id, metadata_json, stamp,
                     ),
                 )
+                if role == "user" and metadata and metadata.get("attachments"):
+                    originals.record_attachments(
+                        conn, session_id=session_id, user_id=user_id, message_id=cur.lastrowid,
+                        metadata=metadata, stamp=stamp,
+                    )
+                if download:
+                    originals.record_download(conn, cur.lastrowid, session_id, user_id, metadata,
+                                              tool_call_id, stamp, download)
                 conn.commit()
                 logger.debug("[DB] Saved #%d [%s/%s] %s (%d chars)",
                              cur.lastrowid, user_id, session_id, role, len(content) if content else 0)
@@ -632,6 +652,10 @@ class ConversationDB(SQLiteStore):
                         pass
                     time.sleep(0.5 * (attempt + 1))
                     continue
+                conn.rollback()
+                raise
+            except Exception:
+                conn.rollback()
                 raise
         raise last_error  # type: ignore[misc]
 
@@ -686,9 +710,15 @@ class ConversationDB(SQLiteStore):
                     timestamp,
                 ),
             )
+            mid = int(cur.lastrowid) if cur.rowcount > 0 else None
+            if mid and metadata:
+                originals.record_attachments(
+                    self._get_conn(), session_id=session_id, user_id=person_id or "",
+                    message_id=mid, metadata=metadata, stamp=timestamp, group=True,
+                )
             self._get_conn().commit()
-            return int(cur.lastrowid) if cur.rowcount > 0 else None
-        except sqlite3.OperationalError:
+            return mid
+        except Exception:
             self._get_conn().rollback()
             raise
 
@@ -793,7 +823,7 @@ class ConversationDB(SQLiteStore):
         """Merge durable materialization state into one group message."""
         conn = self._get_conn()
         row = conn.execute(
-            "SELECT metadata FROM group_messages WHERE id = ? LIMIT 1",
+            "SELECT metadata,session_id,person_id,created_at FROM group_messages WHERE id = ? LIMIT 1",
             (int(group_message_id),),
         ).fetchone()
         if row is None:
@@ -805,15 +835,29 @@ class ConversationDB(SQLiteStore):
         if not isinstance(metadata, dict):
             metadata = {}
         metadata.update(dict(updates))
+        public = dict(metadata)
+        if isinstance(public.get("materialized_attachment"), dict):
+            public["materialized_attachment"] = {
+                k: v for k, v in public["materialized_attachment"].items() if k != "_original_digest"
+            }
         conn.execute(
             "UPDATE group_messages SET metadata = ? WHERE id = ?",
             (
-                json.dumps(metadata, ensure_ascii=False),
+                json.dumps(public, ensure_ascii=False),
                 int(group_message_id),
             ),
         )
-        conn.commit()
-        return True
+        try:
+            if "materialized_attachment" in updates:
+                originals.record_attachments(
+                    conn, session_id=row["session_id"], user_id=row["person_id"] or "",
+                    message_id=group_message_id, metadata=metadata, stamp=time.time(), group=True,
+                )
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
 
     def update_message_metadata(
         self,
@@ -943,9 +987,9 @@ class ConversationDB(SQLiteStore):
 
         if include_outputs:
             for row in conn.execute(
-                """SELECT id, artifact_id, updated_at FROM artifacts
+                """SELECT id, artifact_id, updated_at FROM artifact_revisions
                    WHERE session_id = ? AND turn_id = ? AND (user_id = ? OR ?)
-                     AND artifact_id <> ''""", (session_id, turn_id, owner, group),
+                     AND artifact_id <> '' ORDER BY updated_at DESC""", (session_id, turn_id, owner, group),
             ):
                 # Artifacts are upserted. Pin the row AND revision, never a path.
                 ref = ("artifact", json.dumps([row["id"], turn_id, row["updated_at"]]))
@@ -956,7 +1000,7 @@ class ConversationDB(SQLiteStore):
     def get_artifact_evidence_time(self, ref: str, session_id: str) -> float | None:
         row_id, turn_id, updated_at = json.loads(ref)
         row = self._get_conn().execute(
-            """SELECT updated_at FROM artifacts
+            """SELECT updated_at FROM artifact_revisions
                WHERE id = ? AND session_id = ? AND turn_id = ? AND updated_at = ?""",
             (row_id, session_id, turn_id, updated_at),
         ).fetchone()
@@ -996,7 +1040,6 @@ class ConversationDB(SQLiteStore):
             tool_call_id=tool_call_id,
             created_at=timestamp,
         )
-        conn.commit()
         row = conn.execute(
             "SELECT id, created_at, updated_at, presented_at FROM artifacts "
             "WHERE session_id = ? AND artifact_id = ?",
@@ -1005,6 +1048,12 @@ class ConversationDB(SQLiteStore):
         artifact["created_at"] = float(row["created_at"])
         artifact["updated_at"] = float(row["updated_at"])
         artifact["presented_at"] = float(row["presented_at"] or 0)
+        try:
+            originals.record_artifact(conn, session_id, user_id, artifact, row["id"], tool_call_id)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         return int(row["id"])
 
     def get_artifact_metadata(

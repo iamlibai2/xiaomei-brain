@@ -105,6 +105,28 @@ def test_review_links_only_selected_speakers_of_completed_turns(tmp_path):
     assert "中间调用" not in prompt
 
 
+def test_review_uses_bounded_reading_evidence_without_shell_logs(tmp_path):
+    reviewer, db, _, llm = _reviewer(tmp_path, """{"actions":[
+        {"nature":"belief","basis":"observed","subject":"目录","aspect":"页数",
+         "content":"目录共三页","evidence_turn_ids":["T1"],"evidence":["tool_result:1"]},
+        {"nature":"belief","basis":"stated","subject":"目录","aspect":"页数",
+         "content":"人物说目录共三页","evidence_turn_ids":["T1"],"evidence":["tool_result:1"]}
+    ]}""")
+    meta = {"turn_id":"t"}
+    db.log("s", "user", "帮我看看", "alice", metadata=meta)
+    mid = db.log("s", "tool", '{"content":"目录共三页' + "x"*600 + '末尾"}',
+                 "alice", "read_document", "a", meta)
+    db.log("s", "tool", '{"content":"shell输出"}', "alice", "bash", "b", meta)
+    db.log("s", "assistant", "看过了", "alice", metadata=meta)
+    result = reviewer.review_next(person_id="alice", session_id="s", batch_turns=1)
+    prompt = llm.calls[0]["messages"][0]["content"]
+    assert "目录共三页" in prompt and "末尾" not in prompt and "shell输出" not in prompt
+    assert len(result.memory_ids) == 1
+    link, = db._get_conn().execute(
+        "SELECT evidence_id FROM memory_evidence_links WHERE evidence_type='tool_result'")
+    assert link[0] == str(mid)
+
+
 def test_review_keeps_person_statements_separate_from_own_doubts(tmp_path):
     reviewer, db, short, llm = _reviewer(tmp_path, """{"actions":[
         {"nature":"belief","basis":"stated","subject":"春展","aspect":"新增名额",

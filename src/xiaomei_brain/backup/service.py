@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import shutil
@@ -25,13 +26,7 @@ class BackupSnapshot:
 
 
 class AgentBackupService:
-    """Create consistent copies of the Agent's SQLite databases.
-
-    This intentionally starts small: it provides whole-Agent database
-    recovery without introducing record-level rollback or a backup UI. Asset
-    blobs will join the same snapshot manifest when the unified AssetService
-    owns them.
-    """
+    """Snapshot the databases and the exact originals referenced by their copies."""
 
     def __init__(
         self,
@@ -74,17 +69,20 @@ class AgentBackupService:
         snapshot_dir = self.backup_root / f"snapshot-{stamp}-{uuid4().hex[:8]}"
         snapshot_dir.mkdir(parents=True, exist_ok=False)
         copied: list[str] = []
+        originals = 0
         try:
             for source in self.database_paths:
                 if not source.is_file():
                     continue
                 target = snapshot_dir / source.name
                 self._backup_sqlite(source, target)
+                originals += self._backup_originals(target)
                 copied.append(source.name)
             manifest = {
                 "created_at": created_at,
                 "reason": reason,
                 "databases": copied,
+                "original_files": originals,
             }
             self._write_json(snapshot_dir / "manifest.json", manifest)
             self.backup_root.mkdir(parents=True, exist_ok=True)
@@ -115,6 +113,31 @@ class AgentBackupService:
         finally:
             target_conn.close()
             source_conn.close()
+
+    def _backup_originals(self, database: Path) -> int:
+        from ..memory.sources import blob_path
+
+        conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+        count = 0
+        try:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_files'"
+            ).fetchone():
+                return 0
+            for digest, size in conn.execute(
+                "SELECT DISTINCT digest,size FROM source_files WHERE digest IS NOT NULL"
+            ):
+                source = blob_path(self.agent_root, digest)
+                target = blob_path(database.parent, digest)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, target)
+                with target.open("rb") as saved:
+                    if target.stat().st_size != size or hashlib.file_digest(saved, "sha256").hexdigest() != digest:
+                        raise ValueError("Archived source failed integrity check")
+                count += 1
+        finally:
+            conn.close()
+        return count
 
     def _read_latest(self) -> BackupSnapshot | None:
         marker = self.backup_root / "latest.json"

@@ -25,7 +25,7 @@ from ...memory.scope import conversation_owner
 from ...memory.subjects import label
 from ..base import Tool, tool
 from ..execution_context import current_tool_execution
-from .history_search import create_history_search_tool
+from .history_search import create_history_read_tool, create_history_search_tool
 from .memory_evidence import create_memory_evidence_tool
 
 logger = logging.getLogger(__name__)
@@ -177,4 +177,5 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
             lines.append(f"仅展示部分结果。保持查询条件，下一页传 offset={offset + len(page)}。")
         return "\n".join(lines)
 
-    return [memory_search, create_memory_evidence_tool(agent), create_history_search_tool(agent)]
+    return [memory_search, create_memory_evidence_tool(agent), create_history_search_tool(agent),
+            create_history_read_tool(agent)]

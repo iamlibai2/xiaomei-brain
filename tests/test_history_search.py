@@ -39,6 +39,197 @@ def lookup(registry, *, person="alice", session="new", turn="now", **args):
         return json.loads(registry.execute("history_search", **args))
 
 
+def reread(registry, ref, *, person="alice", session="new", **args):
+    with bind_tool_execution(tool_call_id="r", tool_name="history_read", arguments={"ref": ref},
+                             artifact_callback=None, person_id=person, session_id=session, turn_id="now"):
+        return json.loads(registry.execute("history_read", ref=ref, **args))
+
+
+def test_attachment_references_follow_scope_and_verified_backup(case, tmp_path):
+    from xiaomei_brain.backup.service import AgentBackupService
+    from xiaomei_brain.memory.sources import blob_path, preserve, verified_bytes
+
+    db, people, reg = case
+    data = b"original"
+    digest = preserve(tmp_path, data)
+    item = dict(id="f", name="清单.txt", mime_type="text/plain", size=len(data), _original_digest=digest)
+    mid = db.log("old", "user", "看清单", "alice", metadata={"attachments": [item]})
+    original, = lookup(reg, query="清单", kind="attachment")["messages"]
+    ref = original["ref"]
+    assert reread(reg, f"msg:{mid}")["files"] == [original]
+    assert reread(reg, ref, offset=2, limit=3)["text"] == "igi"
+    assert digest not in str(reread(reg, ref))
+    assert "error" in reread(reg, ref, person="bob", session="private")
+    assert "error" in reread(reg, ref, session="group")
+    backup = AgentBackupService(tmp_path, [db.db_path])
+    snap = backup.backup_now(reason="test")
+    assert verified_bytes(snap.path, digest, len(data)) == data
+    blob_path(tmp_path, digest).write_bytes(b"tampered")
+    assert reread(reg, ref)["availability"] == "unavailable"
+    with pytest.raises(ValueError, match="integrity"):
+        backup.backup_now(reason="test")
+    assert verified_bytes(snap.path, digest, len(data)) == data
+    people.delete_session("old", "person", "alice")
+    assert "error" in reread(reg, ref, details_only=True)
+
+
+def test_archive_hint_only_for_visible_files_after_deduplication(case, tmp_path):
+    from xiaomei_brain.memory.sources import preserve
+
+    db, _, reg = case
+    for n, data in enumerate((b"first", b"second")):
+        item = dict(id=str(n), name="notes.txt", mime_type="text/plain", size=len(data),
+                    _original_digest=preserve(tmp_path, data))
+        db.log("old", "user", "归档资料", "alice", metadata={"attachments": [item]})
+
+    page = lookup(reg, query="归档资料")
+    assert "history_read" in page["read_hint"]
+    refs = [msg["files"][0]["ref"] for msg in page["messages"]]
+    assert [reread(reg, ref)["text"] for ref in refs] == ["first", "second"]
+    assert "read_hint" not in lookup(reg, query="归档资料")
+    assert "read_hint" not in lookup(reg, query="归档资料", person="bob", session="private")
+    files = lookup(reg, kind="attachment", query="notes.txt")
+    assert "history_read" in files["read_hint"]
+    assert [f["ref"] for f in files["messages"]] == refs
+
+
+def test_group_remote_materialized_in_place(case, tmp_path):
+    from xiaomei_brain.memory.sources import preserve
+
+    db, _, reg = case
+    item = dict(id="remote", name="手册.txt", mime_type="text/plain")
+    mid = db.log_group_message(session_id="group", channel="feishu", issuer="t", external_message_id="1",
+                               external_subject="x", content="资料", person_id="bob",
+                               metadata={"remote_attachment": item})
+    page = lookup(reg, session="group", query="手册", kind="attachment")
+    assert "read_hint" not in page
+    file, = page["messages"]
+    assert file["availability"] == "remote_only"
+    ref = file["ref"]
+    assert "text" not in reread(reg, ref, session="group")
+    db.update_group_message_metadata(mid, {"materialized_attachment": dict(
+        item, size=3, _original_digest=preserve(tmp_path, b"doc"))})
+    assert reread(reg, ref, session="group")["text"] == "doc"
+    assert "error" in reread(reg, ref, session="other")
+    assert "error" in reread(reg, ref, person="bob", session="private")
+
+
+def test_revoked_file_cannot_be_replayed_from_reread_result(case, tmp_path):
+    from xiaomei_brain.memory.sources import preserve
+
+    db, people, reg = case
+    db.log("old", "user", "资料", "alice", metadata={"attachments": [
+        dict(id="one", name="资料.txt", size=6, _original_digest=preserve(tmp_path, b"secret")),
+    ]})
+    file, = lookup(reg, kind="attachment", query="资料")["messages"]
+    content = json.dumps(reread(reg, file["ref"]))
+    mid = db.log("new", "tool", content, "alice", "history_read", "x", {"turn_id":"then"})
+    db.log("new", "tool", content, "alice", "history_search", "y", {"turn_id":"then"})
+    hit, = lookup(reg, query="secret", kind="tool_result")["messages"]
+    assert hit["ref"] == f"tool:{mid}"
+    people.delete_session("old", "person", "alice")
+    assert not lookup(reg, query="secret", kind="tool_result")["messages"]
+    assert "error" in reread(reg, hit["ref"])
+
+
+def test_browser_download_and_activity_delivery_are_different_sources(case, tmp_path):
+    from xiaomei_brain.activity.service import ActivityService
+    from xiaomei_brain.activity.store import ActivityStore
+
+    db, _, reg = case
+    path = tmp_path / "workspace" / "downloads" / "manual.txt"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"edition 1")
+    data = dict(name=path.name, downloaded=True, size=9, workspace_path="downloads/manual.txt")
+    db.log("old", "tool", json.dumps(data), "alice", "browser_control", "dl", {"turn_id":"then"})
+    path.write_bytes(b"edition 2")
+    store = ActivityStore(db.db_path)
+    try:
+        ActivityService(store).create(category="work", kind="work", title="manual",
+            scope_type="person", scope_id="alice", person_id="alice",
+            origin_session_id="old", delivery_status="not_delivered")
+        hits = lookup(reg, kind=["resource","receipt"], query="manual")["messages"]
+        resource, receipt = hits
+        assert reread(reg, resource["ref"])["text"] == "edition 1"
+        assert reread(reg, receipt["ref"])["status"] == "not_delivered"
+        assert "error" in reread(reg, receipt["ref"], session="private", person="bob")
+    finally:
+        store.close()
+
+
+def test_version_chain_and_tool_result_references(case, tmp_path, monkeypatch):
+    from xiaomei_brain.gateway import artifacts
+
+    db, _, reg = case
+    monkeypatch.setattr(artifacts, "_agent_root", lambda _: tmp_path)
+    path = tmp_path / "workspace" / "outputs" / "report.txt"
+    path.parent.mkdir(parents=True)
+    for i, text in enumerate(("first", "second")):
+        path.write_text(text, encoding="utf-8")
+        item, = artifacts.discover_tool_artifacts("demo", "old", "t", "write", {"path":str(path)}, "ok")
+        db.log("old", "tool", "written " + text, "alice", tool_name="write",
+               tool_call_id=str(i), metadata={"turn_id":"t"})
+        db.save_artifact("old", item, user_id="alice", tool_call_id=str(i))
+    path.unlink()
+    first, second = lookup(reg, query="report.txt", kind="artifact")["messages"]
+    old = reread(reg, first["ref"])
+    assert old["text"] == "first"
+    linked = {v["relation"]: v["ref"] for v in old["links"]}
+    assert linked["next"] == second["ref"]
+    assert reread(reg, second["ref"])["text"] == "second"
+    tool, = lookup(reg, query="written first", kind="tool_result")["messages"]
+    assert linked["tool_result"] == tool["ref"]
+    assert reread(reg, tool["ref"])["files"] == [first]
+    assert "error" in reread(reg, tool["ref"], session="private", person="bob")
+
+
+def test_reread_sheet_and_vision_on_demand_only(case, tmp_path, monkeypatch):
+    import base64
+    import io
+    from unittest.mock import Mock
+
+    from xiaomei_brain.gateway import attachments
+    from xiaomei_brain.plugin.registry import PluginRegistry
+    from xiaomei_brain.plugins.tools.document_spreadsheet.extractor import SpreadsheetExtractor
+
+    db, _, _ = case
+    monkeypatch.setattr(attachments, "_agent_root", lambda _: tmp_path)
+    book = pytest.importorskip("openpyxl").Workbook()
+    book.active.append(["first"])
+    book.create_sheet("second").append(["second", 123])
+    buffer = io.BytesIO()
+    book.save(buffer)
+    image = b"original-image"
+    prepared, _, paths = attachments.prepare_attachments("demo", "old", [
+        dict(id=name, name=name, mime_type=mime, size=len(data),
+             data_base64=base64.b64encode(data).decode("ascii"))
+        for name, mime, data in [("sample.xlsx", SpreadsheetExtractor.mime_types[0], buffer.getvalue()),
+                                 ("sample.png", "image/png", image)]
+    ])
+    db.log("old", "user", "请核对", "alice", metadata={"attachments":prepared})
+    for path in paths:
+        path.unlink()
+    plugins = PluginRegistry()
+    plugins.register_document_extractor(SpreadsheetExtractor())
+    model = Mock(supports_vision=True)
+    model.chat.return_value = SimpleNamespace(content="仅为识别结果")
+    agent = SimpleNamespace(conversation_db=db, _registry=plugins, llm=model)
+    registry = ToolRegistry()
+    for tool in create_memory_search_tools(agent):
+        registry.register(tool)
+    sheet, photo = lookup(registry, query="sample", kind="attachment")["messages"]
+    first = reread(registry, sheet["ref"])["document"]
+    assert first["content"] == "first"
+    result = reread(registry, sheet["ref"], section=first["sections"][1]["key"])
+    assert "123" in result["document"]["content"]
+    assert "notice" in reread(registry, photo["ref"])
+    assert "error" in reread(registry, photo["ref"], person="bob", session="private", question="描述")
+    model.chat.assert_not_called()
+    assert reread(registry, photo["ref"], question="描述")["interpretation"] == "仅为识别结果"
+    content = model.chat.call_args.kwargs["messages"][0]["content"]
+    assert base64.b64decode(content[1]["image_url"]["url"].split(",")[1]) == image
+
+
 def test_find_unextracted_message_and_correction_only_in_original_session(case):
     db, _, reg = case
     db.log("old", "user", "我们说的是北库。", "alice")

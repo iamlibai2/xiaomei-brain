@@ -93,6 +93,45 @@ def test_spreadsheet_plugin_returns_one_section_per_sheet(tmp_path):
     assert "Users\t12" in result.sections[0].content
 
 
+def test_spreadsheet_reads_unsized_and_empty_sheets(tmp_path):
+    openpyxl = pytest.importorskip("openpyxl")
+    path = tmp_path / "streamed.xlsx"
+    # Write-only sheets omit the optional dimension element.
+    workbook = openpyxl.Workbook(write_only=True)
+    sheet = workbook.create_sheet("Data")
+    sheet.append(["Item", None, "Amount"])
+    sheet.append(["A", 0])
+    workbook.create_sheet("Empty")
+    workbook.save(path)
+
+    data, empty = SpreadsheetExtractor().extract(path).sections
+
+    assert data.content == "Item\t\tAmount\nA\t0"
+    assert data.metadata == {"sheet": 1, "rows": 2, "columns": 3, "truncated": False}
+    assert empty.content == "[工作表为空]"
+    assert empty.metadata["rows"] == empty.metadata["columns"] == 0
+
+
+def test_unsized_spreadsheet_respects_read_limits(tmp_path, monkeypatch):
+    openpyxl = pytest.importorskip("openpyxl")
+    from xiaomei_brain.plugins.tools.document_spreadsheet import extractor
+
+    monkeypatch.setattr(extractor, "MAX_ROWS", 2)
+    monkeypatch.setattr(extractor, "MAX_COLUMNS", 2)
+    path = tmp_path / "bounded.xlsx"
+    workbook = openpyxl.Workbook(write_only=True)
+    sheet = workbook.create_sheet()
+    sheet.append(["A", "B", "C"])
+    sheet.append([1, 2, 3])
+    sheet.append([4, 5, 6])
+    workbook.save(path)
+
+    section = SpreadsheetExtractor().extract(path).sections[0]
+
+    assert section.content == "A\tB\n1\t2\n[仅提取前 2 行]"
+    assert section.metadata["truncated"] is True
+
+
 class _CountingExtractor:
     extractor_id = "counting"
     extractor_version = "1"

@@ -15,6 +15,8 @@ from typing import Any
 from uuid import uuid4
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
+from ..memory.sources import preserve
+
 MAX_ARTIFACT_BYTES = 20 * 1024 * 1024
 MAX_VIDEO_ARTIFACT_BYTES = 128 * 1024 * 1024
 MAX_VISUALIZATION_ARTIFACT_BYTES = 1 * 1024 * 1024
@@ -44,7 +46,11 @@ def discover_tool_artifacts(
     """
     # Read-only tools describe files they consumed. Treating those paths as
     # newly-created output leaks inputs into the Agent's deliverable list.
-    if tool_name in {"read", "glob", "grep", "read_file", "web_get", "web_search"}:
+    if tool_name in {
+        "read", "glob", "grep", "read_file", "read_document", "read_workspace_asset",
+        "web_get", "web_search", "history_search", "history_read", "memory_evidence",
+        "memory_search", "browser_control",
+    }:
         return []
     if _tool_failed(result):
         return []
@@ -143,7 +149,11 @@ def discover_tool_artifacts(
             agent_id, storage_session_id, artifact_id, suffix,
         )
         storage_path.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write(storage_path, resolved.read_bytes())
+        data = resolved.read_bytes()
+        if len(data) != size:
+            continue
+        digest = preserve(agent_root, data)
+        _atomic_write(storage_path, data)
         if suffix == ".pptx":
             _snapshot_presentation_project(
                 resolved,
@@ -155,6 +165,7 @@ def discover_tool_artifacts(
             )
         artifacts.append({
             "id": artifact_id,
+            "_original_digest": digest,
             "session_id": storage_session_id,
             "name": resolved.name,
             "mime_type": mime_type,
@@ -303,6 +314,7 @@ def project_stored_artifact(
     if not data or len(data) != int(artifact.get("size", -1)):
         raise ArtifactError("产物快照与会话记录不一致")
     target.parent.mkdir(parents=True, exist_ok=True)
+    artifact["_original_digest"] = preserve(_agent_root(agent_id), data)
     target.write_bytes(data)
     source_project = _presentation_project_storage_path(
         agent_id, source_session_id, artifact_id,

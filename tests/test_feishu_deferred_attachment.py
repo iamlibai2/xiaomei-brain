@@ -8,11 +8,12 @@ from xiaomei_brain.plugins.channels.feishu.deferred_attachment import (
     create_fetch_group_attachment_tool,
 )
 from xiaomei_brain.tools.execution_context import bind_tool_execution
-from xiaomei_brain.tools.dynamic import _contextual_required_tool_names
 from xiaomei_brain.workspaces import WorkspaceService, WorkspaceStore
 
 
 def test_remote_group_attachment_guarantees_fetch_tool_selection():
+    from xiaomei_brain.tools.dynamic import _contextual_required_tool_names
+
     required = _contextual_required_tool_names(
         "<group_observations>remote_group_attachment "
         "ref=feishu_om-file-1 name=quote.xlsx</group_observations>"
@@ -103,6 +104,12 @@ def test_feishu_group_attachment_downloads_only_when_tool_is_called(
         "feishu_om-file-1",
     )[0]
     assert stored["materialized_attachment"]["id"] == "feishu_om-file-1"
+    assert "_original_digest" not in stored["materialized_attachment"]
+    source, = db._get_conn().execute("SELECT name, digest, size FROM source_files")
+    from xiaomei_brain.memory.sources import verified_bytes
+
+    assert source["name"] == "quote.txt"
+    assert verified_bytes(tmp_path / ".xiaomei-brain" / "test", source["digest"], source["size"]) == b"quote total: 1200"
     db.close()
 
 

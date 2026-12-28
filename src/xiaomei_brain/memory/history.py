@@ -6,14 +6,17 @@ import json
 import sqlite3
 from datetime import datetime, timedelta
 from itertools import islice
+from heapq import merge
 from pathlib import PureWindowsPath
 from sys import maxsize
 
-from .evidence import history_owner, visible_message_text
+from .evidence import history_owner, visible_message_text, _excerpt
+from .sources import VISIBLE_TOOL
 
 MAX_PAGE = 20
 MAX_TERMS = 12
 _TEXT_LIMIT = 1200
+KINDS = ("message", "attachment", "artifact", "resource", "tool_result", "receipt")
 
 # All lookups (including a ref supplied by the model) start from this same scope.
 _DIALOGUE = """
@@ -36,9 +39,8 @@ _DIALOGUE = """
 # A mention can be stored both as group perception and as an interactive turn.
 # Prefer the dialogue row; identical text sent twice is NOT a duplicate.
 _GROUP = """
-    UNION ALL
-    SELECT 'group', g.id, g.session_id, g.created_at, 'user', g.content,
-           g.metadata, g.person_id, g.display_name
+    SELECT 'group' AS kind, g.id, g.session_id, g.created_at, 'user' AS role, g.content,
+           g.metadata, g.person_id AS user_id, g.display_name
     FROM group_messages g
     JOIN conversation_sessions s ON s.session_id=g.session_id
     WHERE s.deleted_at IS NULL AND s.scope_type='conversation' AND s.scope_id=:owner
@@ -87,14 +89,14 @@ def _search_terms(query: str | list[str]) -> tuple[str, ...]:
 def _message(row: sqlite3.Row, person_id: str, terms: tuple[str, ...] = (),
              text_offset: int = 0) -> dict | None:
     text = visible_message_text(row["content"], row["role"])
+    names = _attachment_names(row["metadata"])
     # Do not let matches in a redacted credential or hidden reasoning leak through.
     pos = 0
     if terms:
         lower = text.lower()
         pos = min((i for term in terms if (i := lower.find(term.lower())) >= 0), default=-1)
-        if pos < 0:
+        if pos < 0 and not any(term.lower() in name.lower() for term in terms for name in names):
             return None
-    names = _attachment_names(row["metadata"])
     if not text.strip() and not names:
         return None
     start = text_offset or max(0, min(pos - _TEXT_LIMIT // 3, len(text) - _TEXT_LIMIT))
@@ -145,9 +147,20 @@ def _around(conn: sqlite3.Connection, sql: str, params: dict, ref: str, text_off
     return [*reversed(neighbors(True)), center, *neighbors(False)]
 
 
+def access(conn, person_id, session_id, turn_id, source="both"):
+    owner = history_owner(conn, person_id, session_id)
+    if not owner:
+        raise ValueError("当前会话未绑定有效身份，无法回查。")
+    return dict(person=person_id, current=session_id, turn=turn_id,
+                role={"person": "user", "agent": "assistant", "both": ""}[source],
+                scope="conversation" if owner.startswith("conversation:") else "person",
+                owner=owner.removeprefix("conversation:"))
+
+
 def search_history(conn: sqlite3.Connection, *, person_id: str, session_id: str, turn_id: str,
                    query: str | list[str] = "", start: str = "", end: str = "", around: str = "",
-                   offset: int = 0, limit: int = 8, text_offset: int = 0, source: str = "person") -> dict:
+                   offset: int = 0, limit: int = 8, text_offset: int = 0, source: str = "person",
+                   kind: str | list[str] = "message") -> dict:
     """Return chronological pages or only the neighbors in an authorized anchor's session."""
     if not all(isinstance(value, str) for value in (start, end, around)):
         raise ValueError("起止时间和消息编号应为字符串。")
@@ -163,24 +176,25 @@ def search_history(conn: sqlite3.Connection, *, person_id: str, session_id: str,
         raise ValueError("查看前后文时只需传 around，不要附带检索条件。")
     if type(text_offset) is not int or text_offset < 0 or (text_offset and not around):
         raise ValueError("续读长消息时，请同时传 around 和非负整数 text_offset。")
-    owner = history_owner(conn, person_id, session_id)
-    if not owner:
-        return {"error": "当前会话未绑定有效身份，无法回查。"}
-    group = owner.startswith("conversation:")
-    params = dict(person=person_id, current=session_id, turn=turn_id,
-                  role={"person": "user", "agent": "assistant", "both": ""}[source],
-                  scope="conversation" if group else "person",
-                  owner=owner.removeprefix("conversation:"))
-    observations = _GROUP if group and source != "agent" else ""
+    kinds = [kind] if isinstance(kind, str) else kind
+    if not isinstance(kinds, list) or not kinds or any(k not in KINDS for k in kinds):
+        raise ValueError("未知的来源类型。")
+    params = access(conn, person_id, session_id, turn_id, source)
+    group = params["scope"] == "conversation"
+    observations = " UNION ALL " + _GROUP if group and source != "agent" else ""
     sql = "WITH visible AS NOT MATERIALIZED (" + _DIALOGUE + observations + ")"
     if around:
-        return {"messages": _around(conn, sql, params, around, text_offset), "around": around}
+        messages = _around(conn, sql, params, around, text_offset)
+        attach_refs(conn, params, messages)
+        return {"messages": messages, "around": around}
 
     filters = []
     if terms:
         # OR predicates keep a single row per message before ordering/paging.
         keys = {f"q{i}": term for i, term in enumerate(terms)}
-        filters.append("(" + " OR ".join(f"instr(lower(content),lower(:{key})) > 0" for key in keys) + ")")
+        filters.append("(" + " OR ".join(
+            f"instr(lower(content),lower(:{key})) > 0 OR instr(lower(metadata),lower(:{key})) > 0"
+            for key in keys) + ")")
         params.update(keys)
     try:
         if start:
@@ -193,13 +207,136 @@ def search_history(conn: sqlite3.Connection, *, person_id: str, session_id: str,
         raise ValueError("时间格式应为 YYYY-MM-DD 或 ISO 日期时间。") from None
     if start and end and params["start"] >= params["end"]:
         raise ValueError("结束时间应晚于开始时间。")
-    rows = conn.execute(sql + " SELECT * FROM visible WHERE " + " AND ".join(filters)
-                        + " ORDER BY created_at, kind, id", params)
+    where = " AND ".join(filters)
+    streams = []
+    if "message" in kinds:
+        rows = conn.execute(sql + " SELECT * FROM visible WHERE " + where
+                            + " ORDER BY created_at, kind, id", params)
+        streams.append((row["created_at"], item) for row in rows
+                       if (item := _message(row, person_id, terms)))
+    if any(k != "message" for k in kinds):
+        streams.append(_other_hits(conn, params, kinds, where, terms))
     # Count only visible hits. Hidden reasoning and redacted secrets must not
     # change page boundaries or signal another match through next_offset.
-    visible = (item for row in rows if (item := _message(row, person_id, terms)))
+    visible = (item for _, item in merge(*streams, key=lambda pair: pair[0]))
     page = list(islice(visible, offset, offset + limit + 1))
     result = {"messages": page[:limit], "has_more": len(page) > limit}
+    attach_refs(conn, params, result["messages"])
     if result["has_more"]:
         result["next_offset"] = offset + limit
     return result
+
+
+_FILES = """
+    SELECT f.* FROM source_files f
+    JOIN conversation_sessions s ON s.session_id=f.session_id
+    WHERE s.deleted_at IS NULL AND s.scope_type=:scope AND s.scope_id=:owner
+      AND (:scope='conversation' OR f.user_id=:owner)
+      AND (:turn='' OR f.session_id<>:current OR f.turn_id<>:turn)
+"""
+
+_TOOLS = f"""
+    SELECT m.id,m.session_id,m.created_at,m.tool_name,m.content,m.tool_call_id,
+           json_extract(m.metadata,'$.turn_id') AS turn_id
+    FROM messages m JOIN conversation_sessions s ON s.session_id=m.session_id
+    WHERE m.role='tool' AND s.deleted_at IS NULL AND s.scope_type=:scope AND s.scope_id=:owner
+      AND {VISIBLE_TOOL}
+      AND (:scope='conversation' OR m.user_id=:owner)
+      AND json_valid(m.metadata) AND (:turn='' OR m.session_id<>:current OR
+            coalesce(json_extract(m.metadata,'$.turn_id'),'')<>:turn)
+"""
+
+
+def attach_refs(conn, params, items):
+    for item in items:
+        if not item.get("attachments"):
+            continue
+        prefix, _, number = item["ref"].partition(":")
+        field = "message_id" if prefix == "msg" else "group_id"
+        rows = conn.execute(_FILES + f" AND f.{field}=:mid ORDER BY f.id LIMIT 12",
+                            {**params, "mid": number})
+        refs = [file_header(r) for r in rows]
+        if refs:
+            item["files"] = refs
+
+
+def file_header(row):
+    item = dict(ref=f"source:{row['id']}", source=row["kind"], name=row["name"],
+                time=datetime.fromtimestamp(row["occurred_at"]).isoformat(" ", "seconds"),
+                availability="archived" if row["digest"] else "remote_only")
+    if row["presented"]:
+        item["presentation"] = "已登记展示，不代表对方收到或已读"
+    return item
+
+
+_RECEIPTS = """
+    SELECT a.id,a.revision,a.title,a.delivery_status,a.delivered_at,a.updated_at
+    FROM agent_activity_runs a JOIN conversation_sessions s ON s.session_id=a.origin_session_id
+    WHERE s.deleted_at IS NULL AND s.scope_type=:scope AND s.scope_id=:owner
+      AND a.delivery_status IN ('delivered','not_delivered')
+      AND (a.scope_type='person' OR (a.scope_type='session' AND a.origin_session_id=:current))
+      AND :scope='person' AND a.person_id=:person
+      AND (:turn='' OR a.origin_session_id<>:current OR a.origin_turn_id<>:turn)
+"""
+
+
+def has_receipts(conn):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_activity_runs'").fetchone()
+
+
+def _other_hits(conn, params, kinds, where, terms):
+    parts = []
+    if set(kinds).intersection({"attachment", "artifact", "resource"}):
+        params["kinds"] = json.dumps(kinds)
+        parts.append(f"""
+            SELECT 'file' AS type,id,occurred_at AS created_at,name AS content,'' AS metadata
+            FROM ({_FILES}) WHERE kind IN (SELECT value FROM json_each(:kinds))""")
+    if "tool_result" in kinds:
+        parts.append(f"""
+            SELECT 'tool' AS type,id,created_at,content,tool_name AS metadata FROM ({_TOOLS})""")
+    if "receipt" in kinds and has_receipts(conn):
+        parts.append(f"""
+            SELECT 'receipt' AS type,id,coalesce(delivered_at,updated_at) AS created_at,
+                   title AS content,delivery_status AS metadata
+            FROM ({_RECEIPTS})""")
+    if not parts:
+        return
+    sql = " UNION ALL ".join(parts)
+    for hit in conn.execute(f"SELECT type,id,created_at FROM ({sql}) WHERE {where} "
+                            "ORDER BY created_at,type,id", params):
+        bound = {**params, "id": hit["id"]}
+        if hit["type"] == "file":
+            row = conn.execute(_FILES + " AND f.id=:id", bound).fetchone()
+            if row:
+                yield hit["created_at"], file_header(row)
+            continue
+        if hit["type"] == "receipt":
+            row = conn.execute(_RECEIPTS + " AND a.id=:id", bound).fetchone()
+            if row:
+                item = receipt_header(row)
+                if not terms or any(t.lower() in (item["name"] + item["status"]).lower() for t in terms):
+                    yield hit["created_at"], item
+            continue
+        row = conn.execute(_TOOLS + " AND m.id=:id", bound).fetchone()
+        if not row:
+            continue
+        text = tool_text(row)
+        name = row["tool_name"] or ""
+        if terms and not any(t.lower() in (name + " " + text).lower() for t in terms):
+            continue
+        pos = min((i for t in terms if (i := text.lower().find(t.lower())) >= 0), default=0)
+        start = max(0, pos - 100)
+        yield hit["created_at"], dict(ref=f"tool:{row['id']}", source="tool_result", tool=name,
+            time=datetime.fromtimestamp(row["created_at"]).isoformat(" ", "seconds"),
+            text=text[start:start+400], text_offset=start, truncated=len(text)>400)
+
+
+def tool_text(row):
+    return _excerpt(row["content"], "tool", row["tool_name"], maxsize)[0]
+
+
+def receipt_header(row):
+    return dict(ref=f"receipt:{row['id']}:{row['revision']}", source="receipt",
+                name=visible_message_text(row["title"], "user"), status=row["delivery_status"],
+                time=datetime.fromtimestamp(row["delivered_at"] or row["updated_at"]).isoformat(" ", "seconds"),
+                basis="自主活动的投递状态，不代表对方已读或签收")

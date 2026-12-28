@@ -10,6 +10,7 @@ from pathlib import PureWindowsPath
 from typing import Any
 
 from .scope import MemoryScope
+from .sources import VISIBLE_TOOL
 
 
 MAX_REFS = 8
@@ -21,7 +22,7 @@ _REF = re.compile(r"(m[01]:)?([1-9][0-9]{0,18})")
 def artifact_snapshot_name(conn: sqlite3.Connection, session_id: str, ref: str) -> str:
     """Return only the filename of the exact artifact revision from this session."""
     row = conn.execute(
-        """SELECT name FROM artifacts WHERE id=? AND turn_id=? AND updated_at=? AND session_id=?""",
+        """SELECT name FROM artifact_revisions WHERE id=? AND turn_id=? AND updated_at=? AND session_id=?""",
         (*json.loads(ref), session_id),
     ).fetchone()
     return PureWindowsPath(str(row[0] or "")).name[:120] if row else ""
@@ -112,7 +113,7 @@ _SOURCES = f"""
     FROM ({_LINKS}) l
     LEFT JOIN messages m ON l.evidence_type IN ('message','context_message','tool_result')
         AND m.id = l.evidence_id AND CAST(m.id AS TEXT) = l.evidence_id
-    LEFT JOIN artifacts a ON l.evidence_type = 'artifact'
+    LEFT JOIN artifact_revisions a ON l.evidence_type = 'artifact'
         AND json_array_length(l.revision) = 3
         AND a.id = json_extract(l.revision, '$[0]')
         AND a.turn_id = json_extract(l.revision, '$[1]') AND a.turn_id <> ''
@@ -130,7 +131,7 @@ _SOURCES = f"""
                     m.role = 'user' OR (m.role = 'assistant' AND CASE WHEN json_valid(m.metadata)
                         THEN COALESCE(json_array_length(m.metadata, '$.tool_calls'), 0) = 0 END)
                 ))
-                OR (l.evidence_type = 'tool_result' AND m.role = 'tool')
+                OR (l.evidence_type = 'tool_result' AND m.role = 'tool' AND {VISIBLE_TOOL})
             )
         )
     )
@@ -218,14 +219,18 @@ def _excerpt(content: str, role: str, tool_name: str, limit: int) -> tuple[str, 
 def _project(row: sqlite3.Row, *, group: bool, person_id: str, limit: int) -> dict | None:
     stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["stamp"]))
     if row["evidence_type"] == "artifact":
-        return {"source": "artifact", "name": row["name"], "updated_at": stamp,
+        item = {"source": "artifact", "name": row["name"], "updated_at": stamp,
                 "artifact_id": row["artifact_id"]}
+        if row["source_id"]:
+            item["ref"] = f"source:{row['source_id']}"
+        return item
     role = row["role"]
     source = {"user": "person", "assistant": "agent", "tool": "tool_result"}[role]
     text, clipped = _excerpt(row["content"], role, row["tool_name"], limit)
     if not text.strip():
         return None
-    item = {"source": source, "time": stamp, "text": text}
+    prefix = "tool" if role == "tool" else "msg"
+    item = {"source": source, "time": stamp, "text": text, "ref": f"{prefix}:{row['mid']}"}
     if row["evidence_type"] == "context_message":
         item["purpose"] = "指代依据，非本次告知"
     if clipped:
@@ -304,7 +309,7 @@ def _collect(conn: sqlite3.Connection, params: dict, person_id: str, results: di
     # Rank identifiers first: don't sort/copy potentially large tool outputs.
     rows = conn.execute(f"""
         SELECT r.*, m.user_id, m.role, m.tool_name, substr(m.content,1,16384) AS content,
-               a.name, a.artifact_id, p.display_name AS speaker_name
+               a.name, a.artifact_id, a.source_id, p.display_name AS speaker_name
         FROM (
             SELECT l.ref, l.evidence_type, m.id AS mid, a.id AS aid,
                    COALESCE(m.created_at, a.updated_at) AS stamp,
@@ -314,7 +319,8 @@ def _collect(conn: sqlite3.Connection, params: dict, person_id: str, results: di
                    ) AS n
             {_SOURCES}
             GROUP BY l.ref, l.evidence_type, l.evidence_id
-        ) r LEFT JOIN messages m ON m.id = r.mid LEFT JOIN artifacts a ON a.id = r.aid
+        ) r LEFT JOIN messages m ON m.id = r.mid
+        LEFT JOIN artifact_revisions a ON a.id = r.aid AND a.updated_at = r.stamp
         LEFT JOIN persons p ON :group=0 AND m.role='user' AND p.person_id=m.user_id
         WHERE r.n <= :limit ORDER BY r.n
     """, {**params, "limit": _MAX_SOURCES + 1})
@@ -328,5 +334,13 @@ def _collect(conn: sqlite3.Connection, params: dict, person_id: str, results: di
         entry = _project(row, group=params["group"], person_id=person_id,
                          limit=min(_MAX_TEXT, remaining[ref]))
         if entry:
+            if row["role"] == "user":
+                files = conn.execute("""
+                    SELECT id,name FROM source_files WHERE message_id=? AND kind='attachment'
+                    ORDER BY id LIMIT 12
+                """, (row["mid"],)).fetchall()
+                if files:
+                    entry["attachments"] = [{"ref": f"source:{f['id']}", "name": f["name"]}
+                                            for f in files]
             remaining[ref] -= len(entry.get("text", ""))
             result["sources"].append(entry)

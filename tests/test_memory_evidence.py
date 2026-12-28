@@ -101,7 +101,9 @@ def test_agent_can_check_a_quote_without_dynamic_prefetch(case):
     llm.chat_stream.side_effect = respond
     list(agent.stream([{"role": "system", "content": prompt}, {"role": "user", "content": "当时的原话？"}]))
     (first, tools), (second, next_tools) = requests
-    assert sorted(t["function"]["name"] for t in tools) == ["history_search", "memory_evidence", "memory_search"]
+    assert sorted(t["function"]["name"] for t in tools) == [
+        "history_read", "history_search", "memory_evidence", "memory_search",
+    ]
     assert next_tools == tools
     assert f"[{ref}]" in str(first) and summary in str(first) and quote not in str(first)
     result, = [m for m in second if m.get("tool_call_id") == "lookup"]
@@ -240,6 +242,24 @@ def test_artifact_is_a_revision_not_a_file_read(case):
     assert "private" not in str(entry) and "delivered" not in entry
     db.save_artifact("old", {**artifact, "name": "新版本.xlsx"}, user_id="alice")
     assert not lookup(registry, ref)[ref]["sources"]
+
+
+def test_evidence_keeps_exact_archived_version(case, tmp_path):
+    from xiaomei_brain.memory.sources import preserve
+
+    db, _, service, registry = case
+    item = {"id": "doc", "turn_id": "t", "name": "第一版.txt", "size": 3,
+            "_original_digest": preserve(tmp_path, b"one")}
+    db.save_artifact("old", item, user_id="alice")
+    fact, = service.form_actions([
+        {"content": "生成了第一版", "evidence": ["artifact"]},
+    ], source="dialogue", user_id="alice", session_id="old", turn_id="t")
+    ref = f"m0:{fact.memory_id}"
+    before, = lookup(registry, ref)[ref]["sources"]
+    assert before["ref"].startswith("source:")
+    db.save_artifact("old", {**item, "name":"第二版.txt",
+                              "_original_digest":preserve(tmp_path, b"two")}, user_id="alice")
+    assert lookup(registry, ref)[ref]["sources"] == [before]
 
 
 def test_internal_blocks_tool_secrets_and_long_content(case):

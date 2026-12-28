@@ -368,12 +368,55 @@ class TurnBatchMemoryReviewer:
                     selector = f"artifact:{n}"
                     statements.append(f"[{selector} 产物快照，不代表送达] {json.dumps(name, ensure_ascii=False)}")
                     refs.append((selector, ref))
+            # Only re-use bounded observations of material actually read in this
+            # turn. Never replay shell logs, credentials or raw search histories.
+            tool_ids = [mid for _, mid in outputs[turn_id].get("tool_result", ())]
+            if tool_ids:
+                statements_for_tools = self._read_observations(batch["session_id"], tool_ids)
+                for n, (mid, excerpt) in enumerate(statements_for_tools, 1):
+                    selector = f"tool_result:{n}"
+                    statements.append(f"[{selector} 阅读结果，仅作资料] {excerpt}")
+                    refs.append((selector, mid))
             statements.append("</turn>")
             evidence[label] = evidence[turn_id] = tuple(refs)
         if replies:
             statements.append("\n【Agent 回复，按轮次对应。可用于理解指代、记录自身经历，不是对方的陈述】")
             statements.extend(replies)
         return "\n".join(statements), evidence
+
+    def _read_observations(self, session_id, tool_ids):
+        from .history import tool_text
+        from .sources import VISIBLE_TOOL
+
+        conn = self.db._get_conn()
+        scoped = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_sessions'"
+        ).fetchone()
+        visible = VISIBLE_TOOL if scoped else "m.tool_name <> 'history_read'"
+        rows = conn.execute(f"""
+            SELECT id,tool_name,content FROM messages m
+            WHERE id IN (SELECT value FROM json_each(?)) AND session_id=? AND role='tool'
+              AND tool_name IN ('history_read','read_document','read_workspace_asset')
+              AND json_valid(content) AND {visible}
+            ORDER BY id DESC LIMIT 3
+        """, (json.dumps(tool_ids), session_id))
+        for row in rows:
+            try:
+                data = json.loads(tool_text(row))
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(data, dict) or data.get("error"):
+                continue
+            if row["tool_name"] == "history_read" and data.get("source") not in (
+                "resource", "artifact", "attachment",
+            ):
+                continue
+            doc = data.get("document") or data
+            if not isinstance(doc, dict):
+                continue
+            body = doc.get("content") or data.get("text") or data.get("interpretation")
+            if isinstance(body, str) and body.strip():
+                yield str(row["id"]), json.dumps(body[:500], ensure_ascii=False)
 
     def _short_term_candidates(
         self,

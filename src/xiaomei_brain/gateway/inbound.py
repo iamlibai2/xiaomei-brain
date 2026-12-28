@@ -632,6 +632,9 @@ class Gateway:
                 ]
         public_attachments = public_attachment_metadata(raw.attachments)
         if public_attachments:
+            for item, prepared in zip(public_attachments, raw.attachments):
+                if prepared.get("_original_digest"):
+                    item["_original_digest"] = prepared["_original_digest"]
             metadata["attachments"] = public_attachments
         elif raw.images:
             metadata["images"] = raw.images

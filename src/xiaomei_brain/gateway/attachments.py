@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ..memory.sources import preserve
+
 
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
 MAX_TOTAL_BYTES = 8 * 1024 * 1024
@@ -72,6 +74,11 @@ def attachment_fingerprint(attachments: list[Any]) -> str:
     return digest.hexdigest()
 
 
+def _agent_root(agent_id: str) -> Path:
+    safe_agent = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id or "default")
+    return Path.home() / ".xiaomei-brain" / safe_agent
+
+
 def prepare_attachments(
     agent_id: str,
     session_id: str,
@@ -101,10 +108,10 @@ def prepare_attachments(
         else max_total_bytes
     )
 
-    safe_agent = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id or "default")
     session_key = hashlib.sha256((session_id or "main").encode("utf-8")).hexdigest()[:16]
+    root = _agent_root(agent_id)
     target_dir = (
-        Path.home() / ".xiaomei-brain" / safe_agent / "workspace"
+        root / "workspace"
         / "inputs" / "attachments" / session_key
     )
 
@@ -173,7 +180,8 @@ def prepare_attachments(
                 "size": len(data),
                 "kind": kind,
             }
-            prepared_item = {**public, "local_path": str(local_path)}
+            prepared_item = {**public, "local_path": str(local_path),
+                             "_original_digest": preserve(root, data)}
             if text_content is not None:
                 prepared_item["text_content"] = text_content
             elif kind == "image":
@@ -374,6 +382,7 @@ def restore_attachment_refs(
         item = {
             **public_attachment_metadata([stored])[0],
             "local_path": str(local_path),
+            "_original_digest": preserve(_agent_root(agent_id), data),
         }
         if kind == "image":
             image_paths.append(str(local_path))
@@ -394,11 +403,10 @@ def _stored_attachment_path(
     attachment_id: str,
     suffix: str,
 ) -> Path:
-    safe_agent = re.sub(r"[^A-Za-z0-9_.-]", "_", agent_id or "default")
     session_key = hashlib.sha256((session_id or "main").encode("utf-8")).hexdigest()[:16]
     file_key = hashlib.sha256(attachment_id.encode("utf-8")).hexdigest()[:24]
     return (
-        Path.home() / ".xiaomei-brain" / safe_agent / "workspace"
+        _agent_root(agent_id) / "workspace"
         / "inputs" / "attachments" / session_key / f"{file_key}{suffix}"
     )
 

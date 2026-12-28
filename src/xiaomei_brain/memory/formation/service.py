@@ -805,12 +805,12 @@ class MemoryFormationService:
                 not isinstance(t, str) or t not in evidence_by_turn for t in turns
             ):
                 return ()
-            if len(turns) != 1 and any(s.startswith("artifact:") for s in (requested or ())):
+            if len(turns) != 1 and any(s.startswith(("artifact:", "tool_result:")) for s in (requested or ())):
                 return ()
             sources = {}
             for turn in turns:
                 for speaker, mid in evidence_by_turn[turn]:
-                    kind = "artifact" if speaker.startswith("artifact:") else "message"
+                    kind = speaker.partition(":")[0] if speaker.startswith(("artifact:", "tool_result:")) else "message"
                     sources.setdefault(speaker, []).append((kind, mid))
         if requested is None:
             # Legacy actions: dialogue provenance only, never all tools or files.
