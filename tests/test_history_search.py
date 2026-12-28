@@ -33,9 +33,9 @@ def case(tmp_path):
         people.close()
 
 
-def lookup(registry, *, person="alice", session="new", **args):
+def lookup(registry, *, person="alice", session="new", turn="now", **args):
     with bind_tool_execution(tool_call_id="c", tool_name="history_search", arguments=args,
-                             artifact_callback=None, person_id=person, session_id=session, turn_id="now"):
+                             artifact_callback=None, person_id=person, session_id=session, turn_id=turn):
         return json.loads(registry.execute("history_search", **args))
 
 
@@ -54,12 +54,12 @@ def test_find_unextracted_message_and_correction_only_in_original_session(case):
     match, = lookup(reg, query="补发")["messages"]
     assert match["ref"] == f"msg:{hit}" and match["speaker"] == "小周"
     assert match["attachments"] == ["回单.pdf"] and "secret" not in str(match)
-    context = lookup(reg, around=match["ref"])["messages"]
+    context = lookup(reg, around=match["ref"], source="both")["messages"]
     assert [m["text"] for m in context] == [
         "我们说的是北库。", "补发 18 米。", "记下来了。", "等等，实际是 16 米。",
     ]
     assert context[2]["source"] == "agent"
-    assert not lookup(reg, query="隐藏")["messages"]
+    assert not lookup(reg, query="隐藏", source="agent")["messages"]
     assert db._get_conn().total_changes == before
 
 
@@ -75,7 +75,7 @@ def test_time_only_and_literal_search_have_stable_pages(case):
     assert [m["text"] for m in page["messages"]] == ["50%_A", "50xxA"]
     rest = lookup(reg, **day, offset=page["next_offset"])
     assert [m["text"] for m in rest["messages"]] == ["之后"] and not rest["has_more"]
-    matches = lookup(reg, query="%_a", start=day["start"], end="2026-03-02 00:00:01")
+    matches = lookup(reg, query="%_a", start=day["start"], end="2026-03-02 00:00:01", turn="next")
     assert [m["text"] for m in matches["messages"]] == ["50%_A"]
 
 
@@ -113,9 +113,10 @@ def test_group_chatter_and_mentions_are_scoped_and_not_counted_twice(case):
     ref = hits[0]["ref"]
     assert not lookup(reg, around=ref)["messages"]
     assert not lookup(reg, session="other", around=ref)["messages"]
-    context = lookup(reg, session="group", person="conversation:group", around=ref)["messages"]
+    context = lookup(reg, session="group", person="conversation:group", around=ref, source="both")["messages"]
     assert [m["text"] for m in context] == ["出发", "出发，收到吗？", "收到。"]
     assert "error" in lookup(reg, session="group", person="conversation:other", query="出发")
+    assert [m["source"] for m in lookup(reg, session="group", query="收到", source="agent")["messages"]] == ["agent"]
 
 
 def test_long_message_can_be_read_through_to_its_final_correction(case):
@@ -142,3 +143,45 @@ def test_missing_identity_and_invalid_filters_fail_closed(case):
     for args in ({}, {"start": "昨天"}, {"start": "2026-04-02", "end": "2026-04-01"},
                  {"query": "找", "around": "msg:2"}, {"around": "m1:2"}):
         assert "error" in lookup(reg, **args)
+
+
+def test_any_keyword_matches_once_per_message_before_paging(case):
+    db, _, reg = case
+    first = db.log("old", "user", "茶歇，改到周二", "alice")
+    db.log("old", "assistant", "茶歇，改到周三", "alice")
+    second = db.log("old", "user", "茶歇，改到周二", "alice")
+    db.log("private", "user", "周二", "bob")
+    db.log("old", "user", "周二的会议不变", "alice")
+    args = dict(query=["周二", "茶歇", "茶歇"], limit=2)
+    page = lookup(reg, **args)
+    assert [m["ref"] for m in page["messages"]] == [f"msg:{first}", f"msg:{second}"]
+    tail = lookup(reg, **args, offset=page["next_offset"])
+    assert not tail["has_more"] and tail["messages"][0]["text"] == "周二的会议不变"
+    answer, = lookup(reg, source="agent", query="茶歇")["messages"]
+    assert answer["source"] == "agent" and "周三" in answer["text"]
+    assert not lookup(reg, around=answer["ref"])["messages"]
+    assert lookup(reg, source="agent", around=answer["ref"])["messages"] == [answer]
+    for bad in ({"query": []}, {"query": ["词", 12]}, {"query": ["a"] * 13},
+                {"source": "invalid", "query": "词"}):
+        assert reg.execute("history_search", **bad).startswith("Error:")
+    assert "error" in lookup(reg, query=["   "])
+
+
+def test_seen_is_per_turn_and_session_with_explicit_reread(case):
+    db, people, reg = case
+    db.log("old", "user", "原定周三", "alice")
+    db.log("old", "assistant", "好的", "alice")
+    db.log("old", "user", "现改周四", "alice")
+    first, = lookup(reg, query="原定")["messages"]
+    ref = first["ref"]
+    repeated = {"ref": ref, "seen": True}
+    assert lookup(reg, query="周三", source="both")["messages"] == [repeated]
+    context = lookup(reg, around=ref)["messages"]
+    assert context[0] == first and context[1]["text"] == "现改周四"
+    assert lookup(reg, around=context[1]["ref"])["messages"] == [repeated, context[1]]
+    for kwargs in ({"turn": "later"}, {"session": "old"}, {"turn": ""}, {"turn": ""}):
+        assert lookup(reg, query="周三", **kwargs)["messages"] == [first]
+    assert lookup(reg, query="周三")["messages"] == [repeated]
+    people.delete_session("old", "person", "alice")
+    assert not lookup(reg, query="周三")["messages"]
+    assert not lookup(reg, around=ref)["messages"]

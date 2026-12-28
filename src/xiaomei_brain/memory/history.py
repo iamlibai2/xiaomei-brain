@@ -12,6 +12,7 @@ from sys import maxsize
 from .evidence import history_owner, visible_message_text
 
 MAX_PAGE = 20
+MAX_TERMS = 12
 _TEXT_LIMIT = 1200
 
 # All lookups (including a ref supplied by the model) start from this same scope.
@@ -23,7 +24,8 @@ _DIALOGUE = """
     LEFT JOIN persons p ON :scope='person' AND m.role='user' AND p.person_id=m.user_id
     WHERE s.deleted_at IS NULL AND s.scope_type=:scope AND s.scope_id=:owner
       AND (:scope='conversation' OR m.user_id=:owner)
-      AND m.role IN ('user','assistant') AND m.tool_call_id IS NULL
+      AND m.role IN ('user','assistant') AND (:role='' OR m.role=:role)
+      AND m.tool_call_id IS NULL
       AND CASE WHEN json_valid(m.metadata) THEN
             (m.role='user' OR coalesce(json_array_length(m.metadata,'$.tool_calls'),0)=0)
             AND (:turn='' OR m.session_id<>:current OR
@@ -72,12 +74,26 @@ def _attachment_names(metadata: str) -> list[str]:
             if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"]][:12]
 
 
-def _message(row: sqlite3.Row, person_id: str, query: str = "", text_offset: int = 0) -> dict | None:
+def _search_terms(query: str | list[str]) -> tuple[str, ...]:
+    if isinstance(query, str):
+        return (query.strip(),) if query.strip() else ()
+    if not isinstance(query, list) or not 1 <= len(query) <= MAX_TERMS or not all(
+        isinstance(term, str) and term.strip() for term in query
+    ):
+        raise ValueError(f"query 应为原文字词，或 1 至 {MAX_TERMS} 个非空字词组成的数组。")
+    return tuple(dict.fromkeys(term.strip() for term in query))
+
+
+def _message(row: sqlite3.Row, person_id: str, terms: tuple[str, ...] = (),
+             text_offset: int = 0) -> dict | None:
     text = visible_message_text(row["content"], row["role"])
     # Do not let matches in a redacted credential or hidden reasoning leak through.
-    pos = text.lower().find(query.lower())
-    if pos < 0:
-        return None
+    pos = 0
+    if terms:
+        lower = text.lower()
+        pos = min((i for term in terms if (i := lower.find(term.lower())) >= 0), default=-1)
+        if pos < 0:
+            return None
     names = _attachment_names(row["metadata"])
     if not text.strip() and not names:
         return None
@@ -130,18 +146,20 @@ def _around(conn: sqlite3.Connection, sql: str, params: dict, ref: str, text_off
 
 
 def search_history(conn: sqlite3.Connection, *, person_id: str, session_id: str, turn_id: str,
-                   query: str = "", start: str = "", end: str = "", around: str = "",
-                   offset: int = 0, limit: int = 8, text_offset: int = 0) -> dict:
+                   query: str | list[str] = "", start: str = "", end: str = "", around: str = "",
+                   offset: int = 0, limit: int = 8, text_offset: int = 0, source: str = "person") -> dict:
     """Return chronological pages or only the neighbors in an authorized anchor's session."""
-    if not all(isinstance(value, str) for value in (query, start, end, around)):
-        raise ValueError("关键词、起止时间和消息编号应为字符串。")
-    query = query.strip()
-    if not (query or start or end or around):
+    if not all(isinstance(value, str) for value in (start, end, around)):
+        raise ValueError("起止时间和消息编号应为字符串。")
+    if source not in ("person", "agent", "both"):
+        raise ValueError("source 只能是 person、agent 或 both。")
+    terms = _search_terms(query)
+    if not (terms or start or end or around):
         raise ValueError("请提供关键词 query、起止时间 start/end 或消息编号 around。")
     if (type(limit) is not int or not 1 <= limit <= MAX_PAGE
             or type(offset) is not int or not 0 <= offset < maxsize - limit):
         raise ValueError(f"limit 应为 1 至 {MAX_PAGE} 的整数，offset 应为非负整数。")
-    if around and (query or start or end or offset):
+    if around and (terms or start or end or offset):
         raise ValueError("查看前后文时只需传 around，不要附带检索条件。")
     if type(text_offset) is not int or text_offset < 0 or (text_offset and not around):
         raise ValueError("续读长消息时，请同时传 around 和非负整数 text_offset。")
@@ -150,16 +168,20 @@ def search_history(conn: sqlite3.Connection, *, person_id: str, session_id: str,
         return {"error": "当前会话未绑定有效身份，无法回查。"}
     group = owner.startswith("conversation:")
     params = dict(person=person_id, current=session_id, turn=turn_id,
+                  role={"person": "user", "agent": "assistant", "both": ""}[source],
                   scope="conversation" if group else "person",
                   owner=owner.removeprefix("conversation:"))
-    sql = "WITH visible AS NOT MATERIALIZED (" + _DIALOGUE + (_GROUP if group else "") + ")"
+    observations = _GROUP if group and source != "agent" else ""
+    sql = "WITH visible AS NOT MATERIALIZED (" + _DIALOGUE + observations + ")"
     if around:
         return {"messages": _around(conn, sql, params, around, text_offset), "around": around}
 
     filters = []
-    if query:
-        filters.append("instr(lower(content),lower(:query)) > 0")
-        params["query"] = query
+    if terms:
+        # OR predicates keep a single row per message before ordering/paging.
+        keys = {f"q{i}": term for i, term in enumerate(terms)}
+        filters.append("(" + " OR ".join(f"instr(lower(content),lower(:{key})) > 0" for key in keys) + ")")
+        params.update(keys)
     try:
         if start:
             filters.append("created_at>=:start")
@@ -175,7 +197,7 @@ def search_history(conn: sqlite3.Connection, *, person_id: str, session_id: str,
                         + " ORDER BY created_at, kind, id", params)
     # Count only visible hits. Hidden reasoning and redacted secrets must not
     # change page boundaries or signal another match through next_offset.
-    visible = (item for row in rows if (item := _message(row, person_id, query)))
+    visible = (item for row in rows if (item := _message(row, person_id, terms)))
     page = list(islice(visible, offset, offset + limit + 1))
     result = {"messages": page[:limit], "has_more": len(page) > limit}
     if result["has_more"]:
