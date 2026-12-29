@@ -138,6 +138,47 @@ _SOURCES = f"""
 """
 
 
+def shared_messages(conn, owner, refs, now):
+    """Only direct evidence, not turns cited to resolve a reference."""
+    if not refs:
+        return []
+    rows = conn.execute(f"""
+        SELECT DISTINCT evidence_id FROM ({_LINKS})
+        WHERE evidence_type='message' ORDER BY CAST(evidence_id AS INTEGER) DESC LIMIT 16
+    """, dict(refs=json.dumps(refs), owner=owner.id, now=now))
+    return [r[0] for r in rows]
+
+
+def memories_from_messages(conn, owner, ids):
+    """Reverse direct citations. A promoted memory keeps its original short links.
+
+    Return historical IDs too: they prevent treating a retracted statement as
+    unprocessed. Only live beliefs can be expanded by the recall window.
+    """
+    return conn.execute("""
+        WITH requested(mid) AS (SELECT CAST(value AS TEXT) FROM json_each(:ids))
+        SELECT i.mid, 'm0', m.id FROM requested i
+        JOIN memory_evidence_links l ON l.memory_layer='short_term'
+            AND l.evidence_type='message' AND l.evidence_id=i.mid
+        JOIN memories0 m ON m.id=l.memory_id AND m.scope_type='person' AND m.scope_id=:owner
+        UNION
+        SELECT i.mid, 'm1', m.id FROM requested i
+        JOIN memory_evidence_links l ON l.memory_layer='long_term'
+            AND l.evidence_type='message' AND l.evidence_id=i.mid
+        JOIN memories m ON m.id=l.memory_id AND m.scope_type='person' AND m.scope_id=:owner
+        UNION
+        SELECT i.mid, 'm1', p.memory_id FROM requested i
+        JOIN memory_evidence_links l ON l.memory_layer='short_term'
+            AND l.evidence_type='message' AND l.evidence_id=i.mid
+        JOIN memories0 s ON s.id=l.memory_id AND s.status='consolidated'
+            AND s.scope_type='person' AND s.scope_id=:owner
+        JOIN memory_evidence_links p ON p.memory_layer='long_term'
+            AND p.evidence_type='short_term_memory' AND p.evidence_id=CAST(s.id AS TEXT)
+            AND p.memory_id=s.consolidated_memory_id
+        JOIN memories m ON m.id=p.memory_id AND m.scope_type=s.scope_type AND m.scope_id=s.scope_id
+    """, dict(ids=json.dumps(list(ids)), owner=owner.id))
+
+
 def episode_sources(conn, owner: MemoryScope, ref: str) -> list[sqlite3.Row]:
     """Direct and contextual citations of an already scoped episode, including promotion."""
     layer, mid = ("short_term" if ref.startswith("m0:") else "long_term"), int(ref[3:])

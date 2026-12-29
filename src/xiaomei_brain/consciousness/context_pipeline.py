@@ -389,6 +389,8 @@ def _build_context_impl(
             session_id=session_id,
             user_id=memory_scope_id,
             user_input=user_input,
+            message_id=user_msg_id,
+            turn_id=turn_id if isinstance(turn_id, str) else "",
             dag_max_tokens=max_tokens // 5,
             exp_stream=getattr(agent, "exp_stream", None),
             # Raw dialogue from another Person must never enter the active

@@ -20,7 +20,7 @@ import logging
 from typing import Any
 
 from ...memory.evidence import memory_ref
-from ...memory.recall import ordered_memories
+from ...memory.recall import clue_lines, ordered_memories
 from ...memory.scope import conversation_owner
 from ...memory.subjects import label
 from ..base import Tool, tool
@@ -31,7 +31,7 @@ from .memory_evidence import create_memory_evidence_tool
 logger = logging.getLogger(__name__)
 
 
-def _search_window(longterm, short, query, user_id, top_k, subject_ref):
+def _search_window(longterm, short, query, user_id, top_k, subject_ref, **discovery):
     """Use the same scoped projection as chat, even without a long-term hit."""
     if subject_ref:
         # No vector fallback: an invalid or foreign object must not open a
@@ -52,7 +52,7 @@ def _search_window(longterm, short, query, user_id, top_k, subject_ref):
                           include_calculated=True)
     recent = [m for m in recent if m.get("semantic_match", 0) > 0 or m.get("text_match", 0) > 0]
     return short.complete_window(recent, seeds, query, person_id=user_id, query_vector=vector,
-                                 include_calculated=True)
+                                 include_calculated=True, **discovery)
 
 
 def create_memory_search_tools(agent: Any = None) -> list[Tool]:
@@ -108,8 +108,11 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
         logger.info("[MemorySearch] query='%s' user_id=%s top_k=%d", query, user_id, top_k)
 
         # ── 1. 语义召回种子记忆 ──────────────────────────
-        recent, seeds = _search_window(longterm, short, query, user_id, top_k, subject_ref)
-        if not seeds and not recent:
+        clues = []
+        discovery = dict(session_id=execution.session_id, turn_id=execution.turn_id,
+                         clues=clues) if execution and execution.session_id else {}
+        recent, seeds = _search_window(longterm, short, query, user_id, top_k, subject_ref, **discovery)
+        if not seeds and not recent and not clues:
             logger.info("[MemorySearch] No seed memories found")
             return f"没有找到与「{query}」相关的记忆。"
 
@@ -129,7 +132,7 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
                         seen.add(mid)
                         rows.append(dict(rel, id=mid, memory_layer="long_term"))
         rows = [m for m in rows if str(m.get("content") or "").strip()]
-        if not rows:
+        if not rows and not clues:
             return f"没有找到与「{query}」相关的记忆。"
 
         import time as _time
@@ -175,6 +178,8 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
                     lines.append(f"  [{old_ref}] 历史认知（已失效 → {ref}）：{old['content']}")
         if offset + len(page) < len(rows):
             lines.append(f"仅展示部分结果。保持查询条件，下一页传 offset={offset + len(page)}。")
+        if not offset and clues:
+            lines.extend(clue_lines(clues, budget=1200))
         return "\n".join(lines)
 
     return [memory_search, create_memory_evidence_tool(agent), create_history_search_tool(agent),

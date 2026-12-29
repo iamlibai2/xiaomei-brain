@@ -174,6 +174,8 @@ def refresh_memory_window(
     session_id: str | None = None,
     user_id: str = "global",
     user_input: str | None = None,
+    message_id: int | None = None,
+    turn_id: str = "",
     dag_max_tokens: int = 2000,
     exp_stream: Any = None,
     allow_cross_user_dialog: bool = True,
@@ -205,6 +207,7 @@ def refresh_memory_window(
     important_memories: list[dict] = []
     recalled_memories: list[dict] = []
     short_term_memories: list[dict] = []
+    recall_clues: list[dict] = []
     relation_chains: list[dict] = []
     procedures: list[dict] = []
     recent_dialog: list[dict] = []
@@ -353,6 +356,8 @@ def refresh_memory_window(
                 short_term_memories, recalled_memories = short_term.complete_window(
                     short_term_memories, recalled_memories, user_input or attention_query,
                     person_id=user_id, query_vector=semantic.get("query_vector"),
+                    session_id=session_id or "", turn_id=turn_id, before_id=message_id,
+                    clues=recall_clues if user_input else None,
                 )
                 if any("window_rank" in m for m in short_term_memories + recalled_memories):
                     # Important seeds were already considered by the object view.
@@ -544,6 +549,7 @@ def refresh_memory_window(
             "important_memories": important_memories,
             "recalled_memories": recalled_memories,
             "short_term_memories": short_term_memories,
+            "recall_clues": recall_clues,
             "relation_chains": relation_chains,
             "procedures": procedures,
             "recent_dialog": recent_dialog,

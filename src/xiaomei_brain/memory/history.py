@@ -147,14 +147,43 @@ def _around(conn: sqlite3.Connection, sql: str, params: dict, ref: str, text_off
     return [*reversed(neighbors(True)), center, *neighbors(False)]
 
 
-def access(conn, person_id, session_id, turn_id, source="both"):
+def access(conn, person_id, session_id, turn_id, source="both", *, expected_owner=None):
     owner = history_owner(conn, person_id, session_id)
-    if not owner:
+    if not owner or (expected_owner is not None and owner != expected_owner):
         raise ValueError("当前会话未绑定有效身份，无法回查。")
     return dict(person=person_id, current=session_id, turn=turn_id,
                 role={"person": "user", "agent": "assistant", "both": ""}[source],
                 scope="conversation" if owner.startswith("conversation:") else "person",
                 owner=owner.removeprefix("conversation:"))
+
+
+def recall_messages(conn, params, names, shared_ids, before_id=None):
+    """Locate visible person statements, never replay their text into a new chat.
+
+    Shared sources are point lookups even if old. Bound the *input* to the
+    automatic name search; explicit history_search still covers the full past.
+    """
+    params = dict(params, before=before_id, ids=json.dumps(shared_ids))
+    base = _DIALOGUE + " AND (:before IS NULL OR m.id < :before)"
+    matches = {}
+    if shared_ids:
+        for row in conn.execute(base + " AND m.id IN (SELECT value FROM json_each(:ids))", params):
+            if _message(row, params["person"]):
+                matches[row["id"]] = "共同证据"
+    if names:
+        terms = tuple(dict.fromkeys(names))[:MAX_TERMS]
+        rows = conn.execute(f"""
+            WITH recent AS ({base} ORDER BY m.id DESC LIMIT 512)
+            SELECT * FROM recent
+            WHERE EXISTS (SELECT 1 FROM json_each(:terms)
+                          WHERE instr(lower(content), lower(value)) OR instr(lower(metadata), lower(value)))
+            ORDER BY id DESC LIMIT 32
+        """, dict(params, terms=json.dumps(terms)))
+        for row in rows:
+            # A match in hidden metadata or a redacted secret isn't a clue.
+            if _message(row, params["person"], terms):
+                matches.setdefault(row["id"], "相关原话")
+    return matches
 
 
 def search_history(conn: sqlite3.Connection, *, person_id: str, session_id: str, turn_id: str,

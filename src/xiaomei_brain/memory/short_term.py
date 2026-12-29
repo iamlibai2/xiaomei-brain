@@ -725,7 +725,7 @@ class ShortTermMemoryStore(SQLiteStore):
         return other[:size - len(episodes)] + episodes
 
     def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None, subject_ref="",
-                        include_calculated=False):
+                        include_calculated=False, session_id="", turn_id="", before_id=None, clues=None):
         def score_facets(items):
             vectors = self._cached_vectors(items)
             for item in items:
@@ -734,6 +734,7 @@ class ShortTermMemoryStore(SQLiteStore):
 
         return complete_window(self._get_conn(), recent, permanent, query, person_id=person_id,
                                subject_ref=subject_ref, include_calculated=include_calculated,
+                               session_id=session_id, turn_id=turn_id, before_id=before_id, clues=clues,
                                rank_extra=score_facets if query_vector is not None else None)
 
     @staticmethod

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 import unicodedata
 from collections import defaultdict
 
+from . import evidence, history as source_history, subjects
 from .evolution import search_text
-from . import subjects
 from .scope import MemoryScope, WORLD
+
+logger = logging.getLogger(__name__)
 
 
 def _compact(text: str) -> str:
@@ -442,9 +445,59 @@ def _window_candidates(items, *, roots, neighbours, query, prior, ambiguous, dir
     return picked
 
 
+def _evidence_clues(conn, owner, ids, selected, query, now, params, before_id):
+    """One reverse lookup from the original roots; never walk from a new clue."""
+    roots = {f"s:{sid}" for sid in ids}
+    refs = [evidence.memory_ref(m["id"], short=m["memory_layer"] == "short_term")
+            for m in selected if (m["scope_type"], m["scope_id"]) == owner
+            and any(s["id"] in roots for s in m.get("subjects", ()))]
+    shared = evidence.shared_messages(conn, owner, refs[:20], now)
+    objects = subjects.identities(conn, owner, ids)
+    terms = [o["name"] for o in objects] + [a for o in objects for a in o["aliases"]]
+    names = [term for term in list(dict.fromkeys(terms))[:source_history.MAX_TERMS]
+             if len(subjects.subject_ids(conn, owner, term)) == 1]
+    messages = source_history.recall_messages(conn, params, names, shared, before_id)
+    if not messages:
+        return []
+    linked = set()
+    matches = {"m0": {}, "m1": {}}
+    for source, layer, mid in evidence.memories_from_messages(conn, owner, messages):
+        source = int(source)
+        linked.add(source)
+        matches[layer].setdefault(mid, []).append(source)
+    seen = {m.get("memory_uid") for m in selected}
+    rows = []
+    for layer, origins in matches.items():
+        for m in _fetch_beliefs(conn, layer, origins, now):
+            if (m["scope_type"], m["scope_id"]) != owner or not m["memory_uid"] or m["memory_uid"] in seen:
+                continue
+            if m["basis"] == "calculated" or m["state"] not in ("current", "pending"):
+                continue
+            source = min(origins[m["id"]], key=lambda n: (messages[n] != "共同证据", -n))
+            seen.add(m["memory_uid"])
+            rows.append(dict(m, memory_layer="short_term" if layer == "m0" else "long_term",
+                             discovered_via=messages[source], origin_ref=f"msg:{source}"))
+    subjects.describe(conn, rows)
+    follow_beliefs(conn, rows, now=now)
+    rows = [m for m in rows if subjects.primary_ref(m)]
+    # Shared evidence is a way to find candidates, not a reason to merge their facts.
+    # Use existing retrieval scores for detail vs directory, never to write a binding.
+    for m in rows:
+        m["score"] = relevance(query, m)
+        m["directory_only"] = not m["score"] or m.get("disputed") or any(
+            s.get("role") == "related" for s in m["subjects"])
+    rows.sort(key=lambda m: (not m["directory_only"], m["score"], m["created_at"]), reverse=True)
+    # Missing citations indicate a possible omission, not evidence of a fact.
+    raw = [dict(origin_ref=f"msg:{mid}") for mid in sorted(messages.keys() - linked, reverse=True)]
+    return rows[:24] + raw[:3]
+
+
 def complete_window(conn, recent: list[dict], permanent: list[dict], query: str, *,
-                    person_id=None, rank_extra=None, subject_ref="", include_calculated=False):
+                    person_id=None, rank_extra=None, subject_ref="", include_calculated=False,
+                    session_id="", turn_id="", before_id=None, clues=None):
     """A hit and its conclusion may now be in different stores. Keep IDs separate."""
+    if clues is not None:
+        clues.clear()
     if not include_calculated:
         recent = [m for m in recent if m.get("basis") != "calculated"]
         permanent = [m for m in permanent if m.get("basis") != "calculated"]
@@ -532,20 +585,104 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
             prior[old["replaced_by"]].append(old)
         kwargs = dict(roots=roots, neighbours=neighbours, query=query, prior=prior, owner=owner,
                       ambiguous=ambiguous, directed=bool(subject_ref))
-        selected = _window_candidates(
-            [dict(m, memory_layer="short_term") for m in recent]
-            + [dict(m, memory_layer="long_term") for m in permanent], **kwargs)
+        candidates = [dict(m, memory_layer="short_term") for m in recent]
+        candidates.extend(dict(m, memory_layer="long_term") for m in permanent)
+        selected = _window_candidates(candidates, **kwargs)
         if truncated:
             for item in selected:
                 item.setdefault("window_notice", "partial")
         if neighbours:
             _hint_branches(conn, owner, selected, roots, neighbours, now)
+        if (clues is not None and session_id and owner.kind == "person" and ids
+                and not ambiguous and not subject_ref):
+            try:
+                params = source_history.access(conn, owner.id, session_id, turn_id, source="person",
+                                               expected_owner=owner.id)
+                clues.extend(_evidence_clues(conn, owner, ids, selected, query, now, params, before_id))
+            except ValueError:
+                pass  # No active session matching the current memory owner.
+            except sqlite3.Error:
+                logger.warning("Evidence lookup unavailable; retaining the original window", exc_info=True)
+            else:
+                # Preserve overflow branches and strong semantic seeds as pointers only.
+                seen = {m.get("memory_uid") for m in selected + clues}
+                for m in candidates:
+                    sid = m.get("via_relation") or subjects.primary_ref(m)
+                    if (not sid or m.get("memory_uid") in seen or m.get("nature") != "belief"
+                            or (m["scope_type"], m["scope_id"]) != owner
+                            or m.get("basis") == "calculated"
+                            or (sid not in neighbours and m.get("semantic_match", 0) < 0.75)):
+                        continue
+                    seen.add(m["memory_uid"])
+                    clues.append(dict(m, directory_only=True, directory_ref=sid))
         recent = [m for m in selected if m["memory_layer"] == "short_term"]
         permanent = [m for m in selected if m["memory_layer"] == "long_term"]
     for m in recent:
         if isinstance(m.get("structured_value"), str):
             m["structured_value"] = json.loads(m["structured_value"] or "{}")
     return recent, permanent
+
+
+def clue_lines(clues, *, budget, omitted=(), shown=None):
+    """Shared by automatic and explicit recall; directory entries are not shown facts."""
+    from ..base.message_utils import estimate_tokens
+
+    lines = []
+    index = defaultdict(list)
+    originals = []
+    facts = []
+    for row in clues:
+        if not row.get("memory_uid"):
+            originals.append(row["origin_ref"])
+        else:
+            facts.append(row)
+
+    def add(line):
+        nonlocal budget
+        cost = estimate_tokens(line) + 2
+        if cost > budget:
+            return False
+        budget -= cost
+        lines.append(line)
+        return True
+
+    def note(m):
+        sid = m.get("directory_ref") or subjects.primary_ref(m)
+        if not sid:
+            return
+        name = next(s["name"] for s in m["subjects"] if s["id"] == sid)
+        index[(sid, name)].append(m["aspect"])
+
+    for m in omitted:
+        note(m)
+    # Leave room for at least one actionable pointer when the details overflow.
+    reserve = min(120, budget // 3)
+    budget -= reserve
+    header = "【相关线索】同一原话可涉及不同对象，不能据此认定归属。"
+    for m in facts:
+        if m.get("directory_only"):
+            note(m)
+            continue
+        ref = evidence.memory_ref(m["id"], short=m["memory_layer"] == "short_term")
+        state = "待核实" if m.get("disputed") or m["state"] == "pending" or m["basis"] == "inferred" else "相关认知"
+        line = (f'- [{ref}] {subjects.label(m)} · {m["aspect"]}（{state}；'
+                f'{m["discovered_via"]} {m["origin_ref"]}）{m["content"]}')
+        if not add((header + "\n" if not lines else "") + line):
+            note(m)
+        elif shown is not None:
+            shown.append(m)
+    budget += reserve
+    heading = "【未展开，归属需核实】memory_search 传 subject_ref：\n"
+    details = [f'- {sid} {name}：{"、".join(dict.fromkeys(aspects))}' for (sid, name), aspects in index.items()]
+    if details and estimate_tokens(heading + "\n".join(details)) + 2 * len(details) > budget:
+        heading = "待查 subject_ref："
+        details = [f"{sid} {name}" for sid, name in index]
+    for detail in details:
+        if add(heading + detail):
+            heading = ""
+    if originals:
+        add("未见直接记忆的原话（history_read）：" + "、".join(originals))
+    return lines
 
 
 def ordered_memories(recent, permanent, *, include_calculated=False):

@@ -804,7 +804,7 @@ _MEMORY_VIEW_TOKENS = 1800
 def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY_VIEW_TOKENS):
     """Compose one ephemeral, evidence-addressable view. Never rewrite stored facts."""
     from xiaomei_brain.base.message_utils import estimate_tokens
-    from xiaomei_brain.memory.recall import ordered_memories
+    from xiaomei_brain.memory.recall import clue_lines, ordered_memories
     from xiaomei_brain.memory.subjects import primary_ref
 
     mem = si.memory
@@ -815,7 +815,10 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
             permanent.extend(m for m in (getattr(mem, field, None) or [])
                              if m.get("type") != "pattern" and "pattern" not in (m.get("tags") or []))
     items = ordered_memories(recent, permanent)
-    if not items:
+    clues = [m for m in getattr(mem, "recall_clues", []) or []
+             if (short and long) or (short and m.get("memory_layer") == "short_term")
+             or (long and m.get("memory_layer") == "long_term")]
+    if not items and not clues:
         return []
     title = "对象记忆" if short and long else ("短期记忆" if short else "长期记忆")
     prefix = [f"\n<{title}>", "以下为摘要，经历不等于现状，未决事项不可定论。用 memory_evidence 按 m0/m1 编号核实原话。"]
@@ -830,6 +833,9 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
     selected = {}
     omitted = False
     history = []
+    skipped = []
+    reserve = min(145, remaining // 4) if clues else 0
+    remaining -= reserve
 
     def add(block, heading, line, row):
         nonlocal remaining, omitted
@@ -872,6 +878,7 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
         when = _format_memory_time(item)
         line = f"- {ref}[{state} · {detail(item)}；{when}] {item['content']}"
         if not add(key, heading, line, item):
+            skipped.append(item)
             continue
         for old in item.get("previous", ()):
             if not (short if old["layer"] == "m0" else long):
@@ -882,6 +889,13 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
 
     for line, row in history:
         add("history", "【历史认知（已失效）】", line, row)
+    remaining += reserve
+    extra = []
+    hints = clue_lines(clues, budget=remaining, omitted=skipped, shown=extra)
+    if hints:
+        remaining -= estimate_tokens("\n".join(hints)) + 2
+        blocks["clues"] = ("", [(line, None) for line in hints])
+        selected.update((m["memory_uid"], m["content"]) for m in extra)
     for item in items:
         if item.get("nature") == "belief":
             continue
@@ -899,12 +913,14 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
     lines = prefix + notices
     if omitted and not notices:
         lines.append(partial)
-    for heading, entries in blocks.values():
+    for key, (heading, entries) in blocks.items():
         if heading:
             lines.append(heading)
+        if key == "clues" and shown is not None:
+            shown.extend(extra)
         for line, row in entries:
             lines.append(line)
-            if shown is not None:
+            if row is not None and shown is not None:
                 shown.append(row)
     return lines + [suffix]
 

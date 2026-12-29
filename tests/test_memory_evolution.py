@@ -446,6 +446,98 @@ def test_replay_new_relation_wrong_name_and_rebinding_keep_direction(case):
     assert order["subject"] == "春展"  # original wording remains auditable
 
 
+def test_reverse_discovery_is_scoped_transient_and_follows_promotions(case):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+    from xiaomei_brain.tools.execution_context import bind_tool_execution
+    from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
+    db, service, _ = case
+    conn = db._get_conn()
+    store = service.short_term
+    conn.execute("INSERT INTO conversation_sessions(session_id,scope_type,scope_id,created_at,updated_at) "
+                 "VALUES ('new','person','alice',1,1)")
+    conn.commit()
+    reviewed_turn(case, "one", "冬展也叫冰节，计划周五开放。北馆开幕式定在11点。", [
+        dict(BELIEF, subject="冬展", aspect="开放", content="冬展周五开放。"),
+        dict(BELIEF, subject="北馆开幕式", aspect="时间", content="北馆开幕式11点开始。"),
+    ], subject_links=[dict(operation="alias", subject="冬展", alias="冰节", quote="冬展也叫冰节")])
+    reviewed_turn(case, "two", "冰节首场放出72张票，票价没定。另一个夏展有93人。", [
+        dict(BELIEF, subject="冬展首场", aspect="名额", content="冬展首场发放72张票。", importance=.95),
+        dict(BELIEF, subject="冬展首场", aspect="票价", state="pending", content="冬展首场票价未知。"),
+        dict(BELIEF, subject="夏展", aspect="人数", content="夏展有93人。"),
+    ])
+    assert service.consolidate_for_dream()["created"] == 1
+    raw = db.log("a", "user", "冰节还有一个新安排。", "alice")
+    db.log("g", "user", "冰节的群内信息", "alice")
+    db.log("b", "user", "冰节的另一位发言人", "bob")
+    now = db.log("new", "user", "冬展首场？", "alice", metadata={"turn_id": "now"})
+    query = "冬展情况怎样？"
+    clues = []
+    recent, long = store.complete_window([], [], query, person_id="alice", session_id="new",
+                                         before_id=now, clues=clues)
+    assert [m["id"] for m in recent] == [1] and not long
+    assert [c["origin_ref"] for c in clues if "id" not in c] == [f"msg:{raw}"]
+    facts = {c["aspect"]: c for c in clues if "aspect" in c}
+    assert facts["时间"]["discovered_via"] == "共同证据"
+    assert facts["名额"]["discovered_via"] == "相关原话"
+    assert facts["名额"]["memory_layer"] == "long_term"
+    si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=recent, recall_clues=clues))
+    shown = []
+    prompt = "\n".join(_render_memory_view(si, shown=shown))
+    assert "72张票" in prompt and "待核实" in prompt and "93人" not in prompt
+    assert "夏展" in prompt and "未展开" in prompt
+    assert "新安排" not in prompt and f"msg:{raw}" in prompt
+    assert not any(m["subject"] == "夏展" for m in shown)
+    assert "72张票" not in "\n".join(_render_memory_view(si, long=False))
+    assert not _render_memory_view(si, short=False, long=False)
+    agent = SimpleNamespace(short_term_memory=store, longterm_memory=service.long_term)
+    search = create_memory_search_tools(agent)[0]
+    with bind_tool_execution(tool_call_id="c", tool_name="memory_search", arguments={}, artifact_callback=None,
+                             person_id="alice", session_id="new", turn_id="now"):
+        result = search.execute(query=query)
+        assert "72张票" in result and f"msg:{now}" not in result
+        focused = search.execute(query=query, subject_ref="s:1")
+        assert "72张票" not in focused and "夏展" not in focused
+    assert not conn.execute("SELECT 1 FROM memory_subjects WHERE role='related'").fetchone()
+    for sid in ("g", "b"):
+        store.complete_window([], [], query, person_id="alice", session_id=sid, clues=clues)
+        assert not clues
+
+
+def test_reverse_discovery_does_not_revive_old_or_unavailable_facts(case):
+    from xiaomei_brain.base.message_utils import estimate_tokens
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+    db, service, _ = case
+    store = service.short_term
+    first = dict(BELIEF, subject="白塔首班", aspect="发车", content="白塔首班原定8点。")
+    reviewed_turn(case, "one", "白塔发车，白塔首班原定8点。", [
+        dict(BELIEF, subject="白塔", aspect="位置", content="白塔站在西边。"), first])
+    reviewed_turn(case, "two", "白塔首班改为9点。", [
+        dict(first, content="白塔首班改为9点。", corrects=["m0:2"])])
+    clues = []
+    query = "白塔"
+    args = dict(person_id="alice", session_id="a", clues=clues)
+    rows, _ = store.complete_window([], [], query, **args)
+    assert [m["id"] for m in clues] == [3]
+    si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=rows, recall_clues=clues))
+    prompt = "\n".join(_render_memory_view(si))
+    assert "9点" in prompt and "8点" not in prompt
+    conn = db._get_conn()
+    conn.execute("UPDATE memories0 SET valid_until=1 WHERE id=3")
+    conn.commit()
+    store.complete_window([], [], query, **args)
+    assert not clues
+    mid = db.log("a", "user", "白塔有额外安排。", "alice")
+    store.complete_window([], [], query, **args)
+    assert clues == [dict(origin_ref=f"msg:{mid}")]
+    si.memory.short_term_memories = []
+    prompt = "\n".join(_render_memory_view(si, budget=320))
+    assert f"msg:{mid}" in prompt and "额外安排" not in prompt and estimate_tokens(prompt) <= 320
+    conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='a'")
+    conn.commit()
+    store.complete_window([], [], query, **args)
+    assert not clues
+
+
 def test_alias_window_balances_two_orders_without_vectors_or_a_second_hop(case):
     from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import (
         _render_short_term_memories, _render_longterm_memories,
@@ -958,7 +1050,10 @@ def test_ambiguous_alias_and_rebinding_keep_original_evidence(case):
     assert result.updated == 2
     conn = db._get_conn()
     assert set(subjects.named(conn, ALICE, "老张来了")) == {1, 2}
-    candidates, _ = service.short_term.complete_window([], [], "老张来了", person_id="alice")
+    clues = []
+    candidates, _ = service.short_term.complete_window([], [], "老张来了", person_id="alice",
+                                                       session_id="a", clues=clues)
+    assert not clues
     assert candidates[0]["window_notice"] == "ambiguous"
     assert {m["subject"] for m in candidates} == {"张建国", "张志平"}
     turn(db, "2", "老张要了两箱。")

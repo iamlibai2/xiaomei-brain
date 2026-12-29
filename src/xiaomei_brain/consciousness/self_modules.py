@@ -620,6 +620,8 @@ class SelfMemory:
     important_memories: list[dict] = field(default_factory=list)
     short_term_memories: list[dict] = field(default_factory=list)
     recalled_memories: list[dict] = field(default_factory=list)
+    # Execution-local discovery only: not part of to_dict() or long-term state.
+    recall_clues: list[dict] = field(default_factory=list)
     relation_chains: list[dict] = field(default_factory=list)
     procedures: list[dict] = field(default_factory=list)
     recent_dialog: list[dict] = field(default_factory=list)
