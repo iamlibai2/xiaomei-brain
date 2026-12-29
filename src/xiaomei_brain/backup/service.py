@@ -15,6 +15,7 @@ from typing import Callable, Iterable
 from uuid import uuid4
 
 logger = logging.getLogger(__name__)
+_SCHEDULED_RETRY_SECONDS = 60 * 60
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,7 @@ class AgentBackupService:
         )
         self.retention = max(1, retention)
         self._clock = clock
+        self._retry_at: float | None = None
 
     def backup_if_due(
         self,
@@ -50,11 +52,19 @@ class AgentBackupService:
         max_age_seconds: float = 24 * 60 * 60,
         reason: str = "scheduled",
     ) -> BackupSnapshot | None:
-        latest = self._read_latest()
         now = self._clock()
+        # The scheduler only advances its timer on success. Keep a failed
+        # scheduled attempt from copying the databases again on every tick.
+        if self._retry_at is not None and now < self._retry_at:
+            return None
+        latest = self._read_latest()
         if latest is not None and now - latest.created_at < max_age_seconds:
             return None
-        return self.backup_now(reason=reason, now=now)
+        try:
+            return self.backup_now(reason=reason, now=now)
+        except Exception:
+            self._retry_at = self._clock() + _SCHEDULED_RETRY_SECONDS
+            raise
 
     def backup_now(
         self,
@@ -76,7 +86,7 @@ class AgentBackupService:
                     continue
                 target = snapshot_dir / source.name
                 self._backup_sqlite(source, target)
-                originals += self._backup_originals(target)
+                originals += self._backup_originals(source, target)
                 copied.append(source.name)
             manifest = {
                 "created_at": created_at,
@@ -93,6 +103,7 @@ class AgentBackupService:
         except Exception:
             shutil.rmtree(snapshot_dir, ignore_errors=True)
             raise
+        self._retry_at = None
         self._prune()
         logger.info(
             "[Backup] Agent snapshot created: %s (%s)", snapshot_dir, reason,
@@ -114,10 +125,14 @@ class AgentBackupService:
             target_conn.close()
             source_conn.close()
 
-    def _backup_originals(self, database: Path) -> int:
-        from ..memory.sources import blob_path
+    @staticmethod
+    def _backup_originals(source_db: Path, snapshot_db: Path) -> int:
+        from ..memory.sources import blob_path, root_for
 
-        conn = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+        # The copied database fixes the list of originals; the live database
+        # path locates their archive, which can be outside the memory folder.
+        source_root = root_for(source_db)
+        conn = sqlite3.connect(snapshot_db.as_uri() + "?mode=ro", uri=True)
         count = 0
         try:
             if not conn.execute(
@@ -127,8 +142,8 @@ class AgentBackupService:
             for digest, size in conn.execute(
                 "SELECT DISTINCT digest,size FROM source_files WHERE digest IS NOT NULL"
             ):
-                source = blob_path(self.agent_root, digest)
-                target = blob_path(database.parent, digest)
+                source = blob_path(source_root, digest)
+                target = blob_path(snapshot_db.parent, digest)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
                 with target.open("rb") as saved:
