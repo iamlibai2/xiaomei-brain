@@ -9,14 +9,14 @@
 存储：复用 LongTermMemory 的 memories 表 + LanceDB 向量索引。
 新增 experience_type 和 project_id 列（自动迁移，不影响现有数据）。
 
-InnerVoice 识别到重要经验时触发提取，一次轻量 LLM 调用格式化。
-每次 task 模式上下文组装时按语义召回。
+Dream1 从可回查的工作材料中提炼经验。经验流只记录活动，不充当验证结果。
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -24,6 +24,14 @@ from typing import Any, Optional
 from .scope import MemoryScope, visible_sql
 
 logger = logging.getLogger(__name__)
+
+_ORIGINS = {
+    "success": "成功经历",
+    "failure": "失败经历",
+    "correction": "纠错经历",
+    "taught": "对方传授（尚未实践）",
+    "reflection": "自主反思（待验证）",
+}
 
 
 # ── Experience 数据结构 ────────────────────────────────────────────────
@@ -42,12 +50,18 @@ class Experience:
     tags: list[str] = field(default_factory=list)  # 标签：技术栈、问题类型
     created_at: float = field(default_factory=time.time)
     memory_id: int = 0            # 对应 memories 表的 ID
+    origin: str = ""              # 旧经验无来源标记，不推断其验证状态
+    conditions: str = ""          # 适用条件与例外
 
     # ── 格式化 ──────────────────────────────────────────────────
 
     def to_text(self) -> str:
         """格式化为可嵌入的文本（用于语义搜索）。"""
         parts = []
+        if self.origin in _ORIGINS:
+            parts.append(f"来源：{_ORIGINS[self.origin]}")
+        if self.conditions:
+            parts.append(f"适用条件：{self.conditions}")
         if self.context:
             parts.append(f"情境：{self.context}")
         if self.project_id:
@@ -59,6 +73,15 @@ class Experience:
         if self.lesson:
             parts.append(f"教训：{self.lesson}")
         return "\n".join(parts)
+
+    def method_hint(self) -> str:
+        """Project a method, not the outcome or facts of the preceding job."""
+        if not self.lesson.strip():
+            return ""
+        source = _ORIGINS.get(self.origin, "历史经验（来源未标注）")
+        conditions = self.conditions or self.context
+        boundary = f"适用条件：{conditions}；" if conditions else ""
+        return f"{source}｜{boundary}建议：{self.lesson}"
 
     def to_dict(self) -> dict:
         return {
@@ -72,6 +95,8 @@ class Experience:
             "tags": self.tags,
             "created_at": self.created_at,
             "memory_id": self.memory_id,
+            "origin": self.origin,
+            "conditions": self.conditions,
         }
 
     @classmethod
@@ -87,6 +112,8 @@ class Experience:
             tags=data.get("tags", []),
             created_at=data.get("created_at", time.time()),
             memory_id=data.get("memory_id", 0),
+            origin=data.get("origin", ""),
+            conditions=data.get("conditions", ""),
         )
 
 
@@ -133,7 +160,10 @@ class ExperienceMemory:
 
     # ── 存储 ──────────────────────────────────────────────────────
 
-    def store_experience(self, exp: Experience, *, user_id: str = "global") -> int:
+    def store_experience(
+        self, exp: Experience, *, user_id: str = "global",
+        evidence_refs: tuple[tuple[str, str], ...] = (),
+    ) -> int:
         """存储一条经验记忆。
 
         Returns:
@@ -146,6 +176,8 @@ class ExperienceMemory:
             tags.append(f"project:{exp.project_id}")
         if exp.outcome_type:
             tags.append(f"outcome:{exp.outcome_type}")
+        if exp.origin:
+            tags.append(f"experience_origin:{exp.origin}")
 
         memory_id = self._ltm.store(
             content=text,
@@ -153,6 +185,7 @@ class ExperienceMemory:
             user_id=user_id,
             tags=tags,
             importance=self._calc_importance(exp),
+            evidence_refs=evidence_refs,
         )
 
         # 写入 experience 专用字段
@@ -165,9 +198,8 @@ class ExperienceMemory:
 
         exp.memory_id = memory_id
         logger.info(
-            "[Experience] 存储 #%d [%s] [%s]: %s",
-            memory_id, exp.outcome_type, exp.project_id or "通用",
-            exp.lesson[:60],
+            "[Experience] 存储 #%d [%s] [%s]",
+            memory_id, exp.outcome_type, exp.origin or "legacy",
         )
         return memory_id
 
@@ -195,6 +227,8 @@ class ExperienceMemory:
         top_k: int = 5,
         min_success_rate: float | None = None,
         *, user_id: str = "global",
+        query_vector: list[float] | None = None,
+        min_similarity: float | None = None,
     ) -> list[Experience]:
         """语义召回经验记忆。
 
@@ -205,6 +239,8 @@ class ExperienceMemory:
             outcome_type: 按结果类型过滤（"good"/"bad"/"mixed"）
             top_k: 返回数量
             min_success_rate: 最小成功率阈值（0.0-1.0），过滤掉以 bad 为主的经验
+            query_vector: 当前查询已有的向量，和普通记忆共用
+            min_similarity: 余弦相似度下限，不使用重要度替代相关度
 
         Returns:
             经验列表，按语义相似度排序
@@ -215,12 +251,26 @@ class ExperienceMemory:
             user_id=user_id,
             top_k=top_k * 2,  # 多取一些，后面再过滤
             sources=["experience"],
+            **({"_query_vector": query_vector} if query_vector is not None else {}),
         )
 
         # 转换为 Experience 对象并过滤
         experiences: list[Experience] = []
         for r in results:
             exp = self._row_to_experience(r)
+            if min_similarity is not None:
+                if not exp.lesson.strip() or not query.strip():
+                    continue
+                similarity = r.get("semantic_match")
+                # Only a literal method match can stand in for a missing vector.
+                if similarity is not None:
+                    if not math.isfinite(similarity) or similarity < min_similarity:
+                        continue
+                elif not any(
+                    query.strip().casefold() in value.casefold()
+                    for value in (exp.context, exp.conditions, exp.lesson)
+                ):
+                    continue
 
             # 按项目过滤
             if project_id and exp.project_id and exp.project_id != project_id:
@@ -267,6 +317,12 @@ class ExperienceMemory:
             created_at=row.get("created_at", time.time()),
         )
 
+        for tag in exp.tags:
+            if tag.startswith("experience_origin:"):
+                exp.origin = tag.removeprefix("experience_origin:")
+            elif tag.startswith("outcome:") and not row.get("experience_type"):
+                exp.outcome_type = tag.removeprefix("outcome:")
+
         # 尝试从 content 解析结构化字段
         if content:
             exp = self._parse_content_fields(content, exp)
@@ -279,6 +335,8 @@ class ExperienceMemory:
             line = line.strip()
             if line.startswith("情境："):
                 exp.context = line[3:]
+            elif line.startswith("适用条件："):
+                exp.conditions = line[5:]
             elif line.startswith("决策："):
                 exp.decision = line[3:]
             elif line.startswith("结果："):
@@ -303,6 +361,17 @@ class ExperienceMemory:
         return []
 
     # ── 查询 ──────────────────────────────────────────────────────
+
+    def recent_methods(self, owner: MemoryScope) -> list[Experience]:
+        """Dream comparison stays within this exact owner, not shared knowledge."""
+        rows = self._ltm._get_conn().execute(
+            """SELECT id, content, experience_type, project_id, created_at
+               FROM memories WHERE source='experience' AND status='active'
+                 AND scope_type=? AND scope_id=? AND (valid_until IS NULL OR valid_until>?)
+               ORDER BY id DESC LIMIT 8""", (*owner.checked(), time.time()),
+        ).fetchall()
+        tags = self._ltm._get_tags_batch([r["id"] for r in rows])
+        return [self._row_to_experience(dict(r, tags=tags.get(r["id"], []))) for r in rows]
 
     def get_by_project(
         self, project_id: str, limit: int = 20, *, user_id: str = "global",

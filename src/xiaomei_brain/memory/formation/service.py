@@ -108,6 +108,9 @@ class MemoryFormationService:
                     messages.append(message)
         person_text = {("message", str(m["id"])): m["content"] or ""
                        for m in messages if m["role"] == "user"}
+        # The dream reader resolves scoped document excerpts, never free model text.
+        documents = {("tool_result", str(m["id"])): m["content"] or ""
+                     for m in messages if source == "dream_review" and m["role"] == "tool"}
         # Independent aliases may be the only information in a turn. Resolve them
         # before claims so a new name and its alias refer to the same identity.
         deferred = []
@@ -184,11 +187,12 @@ class MemoryFormationService:
                 quote = raw["quote"]
                 if not isinstance(quote, str) or not quote.strip():
                     continue
-                matches = {ref for ref in evidence if quote.strip() in person_text.get(ref, "")}
+                texts = documents if documents else person_text
+                matches = {ref for ref in evidence if quote.strip() in texts.get(ref, "")}
                 if len(matches) != 1:
-                    logger.warning("[MemoryFormation] quote has no unique person source")
+                    logger.warning("[MemoryFormation] quote has no unique source")
                     continue
-                evidence = tuple(r for r in evidence if r not in person_text or r in matches)
+                evidence = tuple(r for r in evidence if r not in texts or r in matches)
             if raw.get("nature") == "event":
                 selectors = raw.get("evidence")
                 if isinstance(selectors, list) and "person" in selectors and selectors != ["person"]:
@@ -257,10 +261,12 @@ class MemoryFormationService:
                         continue
                     candidate = replace(candidate, valid_until=until)
                 if meaning.related_subject:
-                    if (meaning.basis != "stated" or len(original) != 1 or owner.kind != "person"
-                            or not self._has_relation_evidence(
-                                raw, owner, original[0][1], allowed_support_refs)):
-                        logger.warning("[MemoryFormation] relation needs direct person evidence")
+                    stated = (meaning.basis == "stated" and len(original) == 1
+                              and self._has_relation_evidence(raw, owner, original[0][1], allowed_support_refs))
+                    observed = (meaning.basis == "observed" and "quote" in raw
+                                and len(evidence) == 1 and evidence[0] in documents)
+                    if owner.kind != "person" or not (stated or observed):
+                        logger.warning("[MemoryFormation] relation needs direct evidence")
                         continue
                 if len(original) == 1:
                     candidate = replace(candidate, meaning=replace(
@@ -431,7 +437,8 @@ class MemoryFormationService:
                 old = local[old]["ref"]
             elif candidates is not None and old not in candidates:
                 raise subjects.InvalidBinding("previous belief outside review candidates")
-            result.append(Revision(old, change.get("relation"), change.get("same_aspect_reason", "")))
+            result.append(Revision(old, change.get("relation"), change.get("same_aspect_reason", ""),
+                                   change.get("reason", "")))
         return tuple(result)
 
     def _resolve_subjects(self, raw, local, candidates, owner, review_subject_ids=None):

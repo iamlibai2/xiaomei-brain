@@ -10,6 +10,7 @@ from typing import Any
 
 from .dream0 import Dream0Report, DreamStageResult
 from .emotion_processor import EmotionProcessor
+from .experience import DreamExperience
 from .review import DreamReview
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,7 @@ class Dream1Report:
     emotion_changes: dict[str, float] = field(default_factory=dict)
     followup_signal: dict[str, Any] = field(default_factory=dict)
     patterns_extracted: int = 0
+    experiences_extracted: int = 0
     stages: list[DreamStageResult] = field(default_factory=list)
 
     @property
@@ -53,22 +55,46 @@ class Dream1:
 
     def run(self, dream0: Dream0Report) -> Dream1Report:
         report = Dream1Report()
-        if dream0.followup:
+        if dream0.followup or dream0.can_reflect:
+            stage, title = ("explore", "关联回溯") if dream0.followup else ("reflection", "旧材料反思")
             try:
-                metrics = self.review.explore(dream0.cutoff, *dream0.followup)
+                metrics = (self.review.explore(dream0.cutoff, *dream0.followup)
+                           if dream0.followup else self.review.reflect(dream0.cutoff))
                 report.stages.append(DreamStageResult(
-                    "explore", "关联回溯", "completed" if metrics["messages"] else "skipped",
+                    stage, title, "completed" if metrics["messages"] else "skipped",
                     self.review.summary(metrics) if metrics["messages"] else "未找到额外原话，不重复复盘",
                     metrics=metrics,
                 ))
             except Exception as exc:
                 logger.exception("[Dream1] evidence exploration failed")
                 report.stages.append(DreamStageResult(
-                    "explore", "关联回溯", "failed", "本轮关联回溯未完成", error=type(exc).__name__,
+                    stage, title, "failed", f"本轮{title}未完成", error=type(exc).__name__,
                 ))
+        self._extract_experiences(report, dream0.cutoff)
         self._synthesise(report, dream0)
         self._extract_patterns(report)
         return report
+
+    def _extract_experiences(self, report: Dream1Report, cutoff: float) -> None:
+        if self.ltm is None or self.review.db is None or self.review.llm is None:
+            return
+        try:
+            metrics = DreamExperience(self.review, self.ltm, self.exp_stream).run(cutoff)
+            if not metrics:
+                report.stages.append(DreamStageResult("experience", "经验提炼", "skipped", "没有新材料"))
+                return
+            report.experiences_extracted = metrics["written"]
+            report.stages.append(DreamStageResult(
+                "experience", "经验提炼",
+                summary=(f"提炼 {metrics['written']} 条经验，其中自主反思 {metrics['reflections']} 条，"
+                         f"重复 {metrics['duplicates']} 条，未采纳 {metrics['rejected']} 条"),
+                metrics=metrics,
+            ))
+        except Exception as exc:
+            logger.warning("[Dream1] experience reflection failed: %s", type(exc).__name__)
+            report.stages.append(DreamStageResult(
+                "experience", "经验提炼", "failed", "经验提炼未完成", error=type(exc).__name__,
+            ))
 
     def _synthesise(self, report: Dream1Report, dream0: Dream0Report) -> None:
         title = "自由梦境"

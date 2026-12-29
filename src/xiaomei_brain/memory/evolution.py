@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
-from .evidence import episode_sources, person_evidence_time
+from .evidence import episode_sources, evidence_time, person_evidence_time
 from .scope import MemoryScope
 from . import subjects
 
@@ -109,9 +109,12 @@ def ensure_evolution_schema(conn: sqlite3.Connection, table: str) -> None:
         target_uid TEXT NOT NULL,
         relation TEXT NOT NULL CHECK(relation IN ('supports','supersedes','corrects','conflicts')),
         created_at REAL NOT NULL,
+        reason TEXT,
         CHECK(source_uid <> target_uid),
         PRIMARY KEY(source_uid, target_uid, relation)
     )""")
+    if not any(r[1] == "reason" for r in conn.execute("PRAGMA table_info(memory_links)")):
+        conn.execute("ALTER TABLE memory_links ADD COLUMN reason TEXT")
     conn.execute("""CREATE INDEX IF NOT EXISTS idx_memory_links_target
                     ON memory_links(target_uid, relation)""")
 
@@ -169,7 +172,7 @@ def _belief(conn: sqlite3.Connection, owner: MemoryScope, ref: str, now: float) 
     live = ("AND (scope_type='person' OR scope_verified=1)"
             if layer == "m0" else "")
     return conn.execute(f"""
-        SELECT id, memory_uid, basis, aspect, state, content, event_time_end, event_time, created_at,
+        SELECT id, memory_uid, basis, aspect, state, content, event_time_end, event_time, created_at, valid_until,
                COALESCE(valid_from, event_time_end, event_time, created_at) AS since
         FROM {table}
         WHERE id=:id AND scope_type=:scope AND scope_id=:owner
@@ -183,18 +186,23 @@ class Revision:
     old: str
     relation: str
     same_aspect_reason: str = ""
+    reason: str = ""
 
 
 def revise_belief(conn: sqlite3.Connection, owner: MemoryScope, new: str,
-                  revisions: tuple[Revision, ...], person_messages: set[str]) -> None:
+                  revisions: tuple[Revision, ...], person_messages: set[str], *,
+                  dream_source: tuple[str, str] | None = None) -> None:
     """Apply one judgment in the caller's transaction, or reject all its changes."""
     now = time.time()
     after = _belief(conn, owner, new, now)
     if owner.kind != "person" or not after or after["basis"] == "inferred":
         raise subjects.InvalidBinding("new belief unavailable")
-    stamp = person_evidence_time(conn, owner.id, new, person_messages)
+    if dream_source and dream_source[0] == "tool_result" and after["basis"] == "observed":
+        stamp = evidence_time(conn, owner.id, new, {dream_source[1]}, tool=True)
+    else:
+        stamp = person_evidence_time(conn, owner.id, new, person_messages)
     if not stamp:
-        raise subjects.InvalidBinding("no authorized person evidence for revision")
+        raise subjects.InvalidBinding("no authorized evidence for revision")
     for revision in revisions:
         old, relation = revision.old, revision.relation
         if relation not in ("supersedes", "corrects", "conflicts"):
@@ -214,14 +222,23 @@ def revise_belief(conn: sqlite3.Connection, owner: MemoryScope, new: str,
         #         subjects.endpoints(conn, after["memory_uid"])[1]):
         #     raise subjects.InvalidBinding("relationship and scalar are not interchangeable")
         previous = before["event_time_end"] or before["event_time"] or before["created_at"]
+        reason = revision.reason.strip() if isinstance(revision.reason, str) else ""
+        # A reinterpretation changes what we know now, not when the event occurred.
+        # Only a fresh version grounded in the very same direct source qualifies.
         if stamp <= previous:
-            raise subjects.InvalidBinding("revision needs newer evidence")
-        # A joint source can include the later reply. Only the person's statement
-        # establishes ordering, but the version starts once both sources exist.
-        effective_at = max(stamp, after["since"])
+            if not (dream_source and relation == "corrects" and reason
+                    and stamp == previous and len(revisions) == 1
+                    and [tuple(r) for r in episode_sources(conn, owner, old)] == [dream_source]):
+                raise subjects.InvalidBinding("revision needs newer evidence")
+            effective_at = now
+            conn.execute("UPDATE memories0 SET valid_from=?,valid_until=? WHERE memory_uid=?",
+                         (now, before["valid_until"], after["memory_uid"]))
+        else:
+            effective_at = max(stamp, after["since"], before["since"])
         linked = conn.execute(
-            """INSERT OR IGNORE INTO memory_links(source_uid,target_uid,relation,created_at)
-               VALUES (?,?,?,?)""", (after["memory_uid"], before["memory_uid"], relation, now),
+            """INSERT OR IGNORE INTO memory_links(source_uid,target_uid,relation,created_at,reason)
+               VALUES (?,?,?,?,?)""", (after["memory_uid"], before["memory_uid"], relation, now,
+                                      reason[:500] if reason else None),
         )
         if linked.rowcount != 1:
             raise subjects.InvalidBinding("change already applied")

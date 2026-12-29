@@ -151,7 +151,7 @@ def shared_messages(conn, owner, refs, now):
     return [r[0] for r in rows]
 
 
-def memories_from_messages(conn, owner, ids):
+def memories_from_messages(conn, owner, ids, *, kind="message"):
     """Reverse direct citations. A promoted memory keeps its original short links.
 
     Return historical IDs too: they prevent treating a retracted statement as
@@ -161,24 +161,24 @@ def memories_from_messages(conn, owner, ids):
         WITH requested(mid) AS (SELECT CAST(value AS TEXT) FROM json_each(:ids))
         SELECT i.mid, 'm0', m.id FROM requested i
         JOIN memory_evidence_links l ON l.memory_layer='short_term'
-            AND l.evidence_type='message' AND l.evidence_id=i.mid
+            AND l.evidence_type=:kind AND l.evidence_id=i.mid
         JOIN memories0 m ON m.id=l.memory_id AND m.scope_type='person' AND m.scope_id=:owner
         UNION
         SELECT i.mid, 'm1', m.id FROM requested i
         JOIN memory_evidence_links l ON l.memory_layer='long_term'
-            AND l.evidence_type='message' AND l.evidence_id=i.mid
+            AND l.evidence_type=:kind AND l.evidence_id=i.mid
         JOIN memories m ON m.id=l.memory_id AND m.scope_type='person' AND m.scope_id=:owner
         UNION
         SELECT i.mid, 'm1', p.memory_id FROM requested i
         JOIN memory_evidence_links l ON l.memory_layer='short_term'
-            AND l.evidence_type='message' AND l.evidence_id=i.mid
+            AND l.evidence_type=:kind AND l.evidence_id=i.mid
         JOIN memories0 s ON s.id=l.memory_id AND s.status='consolidated'
             AND s.scope_type='person' AND s.scope_id=:owner
         JOIN memory_evidence_links p ON p.memory_layer='long_term'
             AND p.evidence_type='short_term_memory' AND p.evidence_id=CAST(s.id AS TEXT)
             AND p.memory_id=s.consolidated_memory_id
         JOIN memories m ON m.id=p.memory_id AND m.scope_type=s.scope_type AND m.scope_id=s.scope_id
-    """, dict(ids=json.dumps(list(ids)), owner=owner.id))
+    """, dict(ids=json.dumps(list(ids)), owner=owner.id, kind=kind))
 
 
 def episode_sources(conn, owner: MemoryScope, ref: str) -> list[sqlite3.Row]:
@@ -220,11 +220,17 @@ def prior_statements(conn, owner: MemoryScope, refs: list[str], before: int) -> 
 def person_evidence_time(conn: sqlite3.Connection, owner: str, ref: str,
                          message_ids: set[str]) -> float | None:
     """An update must be grounded in a live, scoped statement in this batch."""
+    return evidence_time(conn, owner, ref, message_ids, tool=False)
+
+
+def evidence_time(conn, owner, ref, message_ids, *, tool):
+    """Resolve the source again inside the version write transaction."""
+    kind, role = ("tool_result", "tool") if tool else ("message", "user")
     return conn.execute(f"""
         SELECT MAX(m.created_at) {_SOURCES}
-        AND l.evidence_type='message' AND m.role='user'
+        AND l.evidence_type=:kind AND m.role=:role
         AND l.evidence_id IN (SELECT value FROM json_each(:messages))
-    """, dict(owner=owner, group=owner.startswith("conversation:"), now=time.time(),
+    """, dict(owner=owner, group=owner.startswith("conversation:"), now=time.time(), kind=kind, role=role,
               refs=json.dumps([ref]), messages=json.dumps(sorted(message_ids)))).fetchone()[0]
 
 
@@ -312,8 +318,10 @@ def read_evidence(conn: sqlite3.Connection, person_id: str, session_id: str, ref
     if owner:
         ids = {int(s["ref"][4:]) for item in results.values() for s in item["sources"]
                if s["source"] == "person" and "purpose" not in s}
+        tools = {int(s["ref"][5:]) for item in results.values() for s in item["sources"]
+                 if s["source"] == "tool_result"}
         evolution = statement_evolution(conn, MemoryScope.from_key(owner), ids,
-                                        params["now"], person_id=person_id)
+                                        params["now"], person_id=person_id, tool_ids=tools)
         if evolution:
             response["evolution"] = evolution
     return response
@@ -330,7 +338,7 @@ _VERSIONS = f"""
 """
 
 
-def _statement_versions(conn, owner, ids, now):
+def _statement_versions(conn, owner, ids, now, tool_ids):
     """Seed from every belief citing the statement, including historical ones.
 
     Follow only recorded forward revisions. A shared message does not make
@@ -338,6 +346,9 @@ def _statement_versions(conn, owner, ids, now):
     """
     seeds = [(int(mid), f"{tier}:{key}") for mid, tier, key in
              memories_from_messages(conn, owner, ids)]
+    if tool_ids:
+        seeds.extend((int(mid), f"{tier}:{key}") for mid, tier, key in
+                     memories_from_messages(conn, owner, tool_ids, kind="tool_result"))
     if not seeds:
         return []
     return conn.execute(f"""
@@ -368,15 +379,15 @@ def _statement_versions(conn, owner, ids, now):
     """, dict(owner=owner.id, now=now, seeds=json.dumps(seeds))).fetchall()
 
 
-def statement_evolution(conn, owner: MemoryScope, ids, now, *, person_id="") -> dict:
+def statement_evolution(conn, owner: MemoryScope, ids, now, *, person_id="", tool_ids=()) -> dict:
     """A read-only projection for already visible original statements.
 
     Verify each later statement separately. Do not turn a deleted source,
     a pointer used for pronoun resolution or a reply into new evidence.
     """
-    if not ids or owner.kind != "person":
+    if (not ids and not tool_ids) or owner.kind != "person":
         return {}
-    rows = _statement_versions(conn, owner, ids, now)
+    rows = _statement_versions(conn, owner, ids, now, tool_ids)
     if not rows:
         return {}
     partial = len(rows) > _MAX_VERSION_ROWS
@@ -387,9 +398,12 @@ def statement_evolution(conn, owner: MemoryScope, ids, now, *, person_id="") -> 
         SELECT l.ref,m.id AS mid,m.user_id,m.role,m.tool_name,m.created_at AS stamp,
                substr(m.content,1,16384) AS content,l.evidence_type,
                (SELECT display_name FROM persons WHERE person_id=m.user_id) AS speaker_name
-        {_SOURCES} AND l.evidence_type='message' AND m.role='user' AND m.created_at<=:now
-          AND CASE WHEN json_valid(m.metadata)
-              THEN COALESCE(json_extract(m.metadata,'$.status'),'completed')='completed' END
+        {_SOURCES} AND m.created_at<=:now AND (
+            (l.evidence_type='message' AND m.role='user' AND CASE WHEN json_valid(m.metadata)
+                THEN COALESCE(json_extract(m.metadata,'$.status'),'completed')='completed' END)
+            OR (l.evidence_type='tool_result' AND m.role='tool'
+                AND m.tool_name IN ('read_document','history_read','read_workspace_asset'))
+        )
         GROUP BY l.ref,m.id ORDER BY m.id DESC
     """, dict(owner=owner.id, group=group, now=now, refs=json.dumps(refs)))
     by_ref = {}
@@ -414,14 +428,16 @@ def statement_evolution(conn, owner: MemoryScope, ids, now, *, person_id="") -> 
         if row["previous"] in by_ref:
             item.setdefault("replaces", {})[row["previous"]] = row["relation"]
         if mid is not None:
-            key = f"msg:{mid}"
+            prefix = "tool" if visible[mid]["role"] == "tool" else "msg"
+            key = f"{prefix}:{mid}"
             if key not in item["sources"]:
                 item["sources"].append(key)
         elif not item["sources"]:
             source = next(iter(visible.values()))
-            key = f"msg:{source['mid']}"
+            prefix = "tool" if source["role"] == "tool" else "msg"
+            key = f"{prefix}:{source['mid']}"
             item["sources"].append(key)
-            if key not in later and source["mid"] not in ids:
+            if key not in later and source["mid"] not in ids and source["mid"] not in tool_ids:
                 if len(later) >= _MAX_SOURCES:
                     partial = True
                     continue
@@ -442,7 +458,7 @@ def _collect_changes(conn: sqlite3.Connection, params: dict, results: dict) -> N
     """One hop, by stable identity. Return references, never copy a related message."""
     rows = conn.execute(f"""
         WITH versions AS NOT MATERIALIZED ({_VERSIONS})
-        SELECT v.ref, v.nature, v.state, v.basis, l.relation, n.ref AS other, v.uid=l.source_uid AS is_new
+        SELECT v.ref, v.nature, v.state, v.basis, l.relation, l.reason, n.ref AS other, v.uid=l.source_uid AS is_new
         FROM json_each(:refs) q JOIN versions v ON v.id=substr(q.value,4) AND v.ref=q.value
         LEFT JOIN memory_links l ON (l.source_uid=v.uid OR l.target_uid=v.uid)
              AND l.relation IN ('supersedes','corrects','conflicts')
@@ -464,7 +480,10 @@ def _collect_changes(conn: sqlite3.Connection, params: dict, results: dict) -> N
             item["note"] = "历史计算，仅供回查；回答现状时需按有效依据重算。"
         if row["other"] and len(item.get("changes", [])) < MAX_REFS:
             side = "old" if row["is_new"] else "new"
-            item.setdefault("changes", []).append({"relation": row["relation"], side: row["other"]})
+            change = {"relation": row["relation"], side: row["other"]}
+            if row["reason"]:
+                change["reason"] = row["reason"]
+            item.setdefault("changes", []).append(change)
 
 
 def _collect(conn: sqlite3.Connection, params: dict, person_id: str, results: dict) -> None:

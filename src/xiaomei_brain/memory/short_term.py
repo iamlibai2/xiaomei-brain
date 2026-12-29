@@ -198,7 +198,10 @@ class ShortTermMemoryStore(SQLiteStore):
                     correct_episode(conn, owner, memory_id, candidate.revisions[0])
                 else:
                     revise_belief(conn, owner, f"m0:{memory_id}", candidate.revisions,
-                                  {mid for kind, mid in candidate.evidence_refs if kind == "message"})
+                                  {mid for kind, mid in candidate.evidence_refs if kind == "message"},
+                                  dream_source=(candidate.evidence_refs[0] if created
+                                                and candidate.formation_source == "dream_review"
+                                                and len(candidate.evidence_refs) == 1 else None))
         if created:
             meaning = candidate.meaning
             content = candidate.content.strip()

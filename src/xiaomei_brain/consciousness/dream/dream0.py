@@ -51,6 +51,7 @@ class Dream0Report:
     material: list[str] = field(default_factory=list)
     # Per-cycle handoff only. Never include private evidence in prompt_material.
     followup: tuple[str, list[int], list[int]] | None = field(default=None, repr=False)
+    can_reflect: bool = field(default=False, repr=False)
 
     @property
     def errors(self) -> int:
@@ -114,6 +115,7 @@ class Dream0:
         report = Dream0Report(cutoff=float(cutoff or time.time()))
         try:
             metrics, report.followup = self.review.check(report.cutoff)
+            report.can_reflect = metrics is None and self.review.db is not None and self.review.llm is not None
             if metrics:
                 report.stages.append(DreamStageResult(
                     "evidence_review", "原话核对", summary=self.review.summary(metrics), metrics=metrics,

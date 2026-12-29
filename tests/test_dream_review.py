@@ -8,13 +8,17 @@ from unittest.mock import Mock
 import pytest
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
-from xiaomei_brain.consciousness.dream.dream0 import Dream0
+from xiaomei_brain.consciousness.dream.dream0 import Dream0, Dream0Report
 from xiaomei_brain.consciousness.dream.dream1 import Dream1
 from xiaomei_brain.consciousness.dream.review import DreamReview
 from xiaomei_brain.memory.conversation_db import ConversationDB
 from xiaomei_brain.memory.evidence import read_evidence
+from xiaomei_brain.memory.experience import ExperienceMemory
+from xiaomei_brain.memory.experience_stream import ExperienceStream
 from xiaomei_brain.memory.formation import MemoryFormationService
 from xiaomei_brain.memory.longterm import LongTermMemory
+from xiaomei_brain.memory.review import MemoryReviewProtocolError
+from xiaomei_brain.memory.scope import MemoryScope
 from xiaomei_brain.memory.short_term import ShortTermMemoryStore
 from xiaomei_brain.people.store import PeopleStore
 
@@ -52,6 +56,99 @@ def case(tmp_path):
 
 def reply(actions=(), explore=()):
     return SimpleNamespace(content=json.dumps(dict(actions=actions, explore=explore)))
+
+
+def test_reflection_corrects_same_source_once_after_promotion(case):
+    db, extractor = case
+    conn = db._get_conn()
+    conn.execute("UPDATE memories0 SET content='设备R7在东区，收到通知后再移交'")
+    conn.commit()
+    llm = Mock()
+    change = dict(subject_id="s:1", aspect="位置", content="设备R7位于东区",
+                  message_id=1, quote="设备R7位于东区", reason="对方没有提出移交条件")
+    llm.chat.side_effect = [reply(), reply([
+        dict(change, supersedes="m1:1"),              # no later evidence
+        dict(change, corrects="m1:1", reason=""),     # no explanation
+        dict(change, corrects="m1:1"),
+    ])]
+    first = Dream0(consciousness=None, ltm=None, extractor=extractor, llm=llm)
+    second = Dream1(consciousness=None, drive=None, ltm=None, extractor=extractor, llm=llm)
+    second._synthesise = Mock()
+    initial = first.run()
+    assert initial.memories_consolidated == 1 and not initial.can_reflect
+    second.run(initial)
+    stage = second.run(first.run()).stages[0]
+    assert stage.name == "reflection" and stage.metrics["revised"] == 1
+    assert stage.metrics["rejected"] == 2
+    old = conn.execute("SELECT * FROM memories WHERE id=1").fetchone()
+    new = conn.execute("SELECT * FROM memories0 WHERE status='active'").fetchone()
+    assert old["state"] == "corrected" and "移交" in old["content"]
+    assert new["event_time"] == old["event_time"] and new["valid_from"] == old["valid_until"]
+    ref = f"m0:{new['id']}"
+    a, b = read_evidence(conn, "alice", "a", ["m1:1", ref])["memories"]
+    assert a["sources"][0]["ref"] == b["sources"][0]["ref"] == "msg:1"
+    assert b["changes"] == [{"relation": "corrects", "old": "m1:1", "reason": change["reason"]}]
+    assert not read_evidence(conn, "bob", "c", [ref])["memories"][0]["sources"]
+    assert second.run(first.run()).stages[0].status == "skipped"
+    assert llm.chat.call_count == 2
+
+
+def test_document_can_replace_provisional_statement_but_agent_cannot(case):
+    db, extractor = case
+    args = dict(user_id="alice", metadata={"turn_id": "one"})
+    mid = db.log("b", "user", "收到了现场单", **args)
+    tool = db.log("b", "tool", '{"content":"现场单：设备R7已移到西区"}', tool_name="read_document", **args)
+    agent = db.log("b", "assistant", "我猜在南区", **args)
+    db.log("b", "tool", '{"content":"未授权读取"}', tool_name="bash", **args)
+    llm = Mock()
+    proposal = dict(subject_id="s:1", aspect="位置", content="设备R7已移到西区",
+                    tool_ref=f"tool:{tool}", quote="设备R7已移到西区", supersedes="m0:1",
+                    reason="现场单记录了后来发生的移动")
+    llm.chat.side_effect = [reply([
+        dict(proposal, tool_ref=f"msg:{agent}", quote="我猜在南区"),
+        dict(proposal, message_id=mid),
+        dict(proposal, quote="我猜在南区"),
+        proposal,
+    ]), reply()]
+    review = DreamReview(llm, extractor.formation_service)
+    metrics, _ = review.check(time.time())
+    assert metrics["rejected"] == 3 and metrics["revised"] == 1
+    data = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+    assert [m["source"] for m in data["原话"]] == ["person", "person"]
+    assert {m["source"] for m in data["同轮材料"]} == {"agent", "tool_result"}
+    assert "未授权读取" not in str(data)
+    conn = db._get_conn()
+    assert conn.execute("SELECT state FROM memories0 WHERE id=1").fetchone()[0] == "superseded"
+    row = conn.execute("SELECT id,basis FROM memories0 WHERE status='active'").fetchone()
+    assert row["basis"] == "observed"
+    ref = f"m0:{row['id']}"
+    saved = read_evidence(conn, "alice", "a", [ref])["memories"][0]
+    assert saved["sources"][0]["ref"] == f"tool:{tool}"
+    history = read_evidence(conn, "alice", "a", ["m0:1"])["evolution"]
+    assert history["beliefs"][ref]["replaces"] == {"m0:1": "supersedes"}
+    assert history["later_statements"][0]["ref"] == f"tool:{tool}"
+    review.reflect(time.time())
+    data = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+    assert data["已有经历和认知"][ref]["sources"] == [f"tool:{tool}"]
+    conn.execute("UPDATE conversation_sessions SET deleted_at=? WHERE session_id='b'", (time.time(),))
+    conn.commit()
+    history = read_evidence(conn, "alice", "a", ["m0:1", ref])
+    assert not history["memories"][1]["sources"]
+    assert ref not in history["evolution"]["beliefs"]
+    assert "later_statements" not in history["evolution"]
+
+
+def test_failed_reflection_does_not_skip_evidence(case):
+    db, extractor = case
+    llm = Mock()
+    llm.chat.side_effect = [reply(), SimpleNamespace(content="invalid"), reply()]
+    review = DreamReview(llm, extractor.formation_service)
+    review.check(time.time())
+    with pytest.raises(MemoryReviewProtocolError):
+        review.reflect(time.time())
+    assert review.reflect(time.time())["messages"] == 1
+    assert review.reflect(time.time())["messages"] == 0
+    assert not db.get_memory_review_checkpoint("alice", "a")["last_message_id"]
 
 
 def test_review_corrects_before_promotion_and_does_not_repeat(case):
@@ -155,3 +252,139 @@ def test_shared_statement_follows_revisions_outside_focus_without_expanding_auth
     after = read_evidence(conn, "alice", "a", ["m0:2"])["evolution"]
     assert "m0:4" not in after["beliefs"] and "later_statements" not in after
     assert after["beliefs"]["m0:3"]["state"] == "superseded"
+
+
+def _reflector(extractor, llm, stream=None):
+    dream = Dream1(consciousness=None, drive=None, ltm=extractor.formation_service.long_term,
+                   extractor=extractor, llm=llm, exp_stream=stream)
+    dream._synthesise = Mock()
+    dream._extract_patterns = Mock()
+    return dream
+
+
+def _method(origin, key, quote, **fields):
+    return dict(origin=origin, evidence=[key], basis=dict(ref=key, quote=quote),
+                context="安排检修", conditions="多个地点", lesson="先核验地点，避免派错人",
+                decision="已派人", outcome="成功", **fields)
+
+
+def _lessons(*items):
+    return SimpleNamespace(content=json.dumps({"experiences": items}, ensure_ascii=False))
+
+
+def test_experience_reflection_is_scoped_untried_and_incremental(case):
+    db, extractor = case
+    llm = Mock()
+    db.log("c", "user", "别人的反馈", "bob")
+    mid = db.log("b", "user", "请安排检修", "alice", metadata={"turn_id": "t"})
+    aid = db.log("b", "assistant", "<think>隐藏思考</think>我派人了", "alice", metadata={"turn_id": "t"})
+    thought = _method("reflection", f"msg:{mid}", "安排检修", user_id="global")
+    thought["evidence"].append(f"msg:{aid}")
+    llm.chat.side_effect = [reply(), _lessons(thought, thought,
+        _method("success", f"msg:{aid}", "我派人了"))]
+    report = Dream0(consciousness=None, ltm=None, extractor=extractor, llm=llm).run()
+    dream = _reflector(extractor, llm)
+    assert not report.followup
+    result = dream.run(report)
+    assert result.experiences_extracted == 1
+    assert result.stages[0].metrics == dict(messages=2, written=1, duplicates=1, reflections=1, rejected=1)
+    data = llm.chat.call_args.kwargs["messages"][1]["content"]
+    assert "隐藏思考" not in data and "别人的反馈" not in data and "我派人了" in data
+    assert "多个地点" not in str(result.stages)
+    store = ExperienceMemory(extractor.formation_service.long_term)
+    exp, = store.get_by_project("", user_id="alice")
+    assert not store.get_by_project("", user_id="bob") and not store.get_by_project("")
+    assert exp.origin == "reflection" and exp.conditions == "多个地点"
+    assert "待验证" in exp.to_text() and exp.outcome_type == "neutral"
+    assert not exp.outcome and not exp.decision
+    evidence = read_evidence(db._get_conn(), "alice", "a", [f"m1:{exp.memory_id}"])
+    assert "请安排检修" in str(evidence) and "我派人了" in str(evidence)
+    assert dream.run(report).stages[0].status == "skipped"
+    assert llm.chat.call_count == 2
+
+    # A later observation of the same method must not erase or duplicate the idea.
+    feedback = db.log("b", "user", "核对了地点，派工正确", "alice")
+    db.advance_memory_review_checkpoint("alice", "b", last_message_id=feedback,
+                                        reviewed_turn_count=1, review_type="dream0")
+    llm.chat.side_effect = [_lessons(_method("success", f"msg:{feedback}", "派工正确"))]
+    assert dream.run(Dream0Report(cutoff=time.time())).experiences_extracted == 1
+    assert [e.origin for e in store.recent_methods(MemoryScope.from_key("alice"))] == [
+        "success", "reflection"]
+
+
+def test_experience_uses_only_stream_pointers_and_real_feedback(case):
+    db, extractor = case
+    stream = ExperienceStream(db.db_path)
+    stream.log("user_msg", "时间线不是证据", session_id="a", user_id="alice", related_id="1")
+    stream.log("internal_thought", "梦中推测", session_id="a", user_id="alice")
+    llm = Mock()
+    llm.chat.side_effect = [reply(), _lessons()]
+    r0 = Dream0(consciousness=None, ltm=None, extractor=extractor, llm=llm).run()
+    dream = _reflector(extractor, llm, stream)
+    dream.run(r0)
+    outsider = db.log("c", "user", "外部材料", "bob")
+    stream.log("user_msg", "错误指针", session_id="c", user_id="alice", related_id=str(outsider))
+    mid = db.log("b", "user", "核对铭牌后发现派错地点", "alice")
+    correction = _method("correction", f"msg:{mid}", "派错地点")
+    correction.update(outcome="派错地点", evidence=["msg:1", f"msg:{mid}"])
+    # Only Alice's statements have gone through fact review so far.
+    db.advance_memory_review_checkpoint("alice", "b", last_message_id=mid,
+                                        reviewed_turn_count=1, review_type="dream0")
+    llm.chat.side_effect = [_lessons(correction,
+        _method("taught", "msg:1", "位于东区"), _method("failure", f"msg:{mid}", "编造的引文"))]
+    result = dream.run(Dream0Report(cutoff=time.time()))
+    data = llm.chat.call_args.kwargs["messages"][1]["content"]
+    assert "设备R7位于东区" in data
+    assert not any(text in data for text in ("时间线不是证据", "梦中推测", "外部材料"))
+    assert result.stages[0].metrics["rejected"] == 2
+    exp, = ExperienceMemory(extractor.formation_service.long_term).get_by_project("", user_id="alice")
+    assert exp.origin == "correction" and exp.outcome == "派错地点"
+    assert len(stream.get_recent()) == 3
+    stream.close()
+
+
+def test_experience_group_survives_interruption_and_rejects_foreign_evidence(case):
+    db, extractor = case
+    mid = db.log("g", "user", "建议每次核实地点", "alice")
+    db.advance_memory_review_checkpoint("conversation:room", "g", last_message_id=mid,
+                                        reviewed_turn_count=1, review_type="dream0")
+    llm = Mock()
+    llm.chat.side_effect = [TimeoutError(), _lessons(
+        _method("taught", f"msg:{mid}", "核实地点"), _method("success", "msg:1", "位于东区"))]
+    dream = _reflector(extractor, llm)
+    r0 = Dream0Report(cutoff=time.time())
+    assert dream.run(r0).errors == 1
+    assert dream._synthesise.called and dream._extract_patterns.called
+    result = dream.run(r0)
+    assert result.stages[0].metrics["rejected"] == 1
+    assert "设备R7" not in llm.chat.call_args.kwargs["messages"][1]["content"]
+    store = ExperienceMemory(extractor.formation_service.long_term)
+    assert not store.get_by_project("", user_id="alice")
+    exp, = store.get_by_project("", user_id="conversation:room")
+    assert exp.origin == "taught" and "尚未实践" in exp.to_text()
+    assert not exp.outcome and exp.outcome_type == "neutral"
+
+
+def test_experience_pins_artifact_and_document_and_excludes_late_or_hidden_results(case):
+    db, extractor = case
+    args = dict(user_id="alice", metadata={"turn_id": "one"})
+    mid = db.log("a", "user", "请核对地点", **args)
+    tid = db.log("a", "tool", '{"content":"核对通过"}', tool_name="read_document", **args)
+    db.log("a", "tool", '{"content":"命令输出"}', tool_name="bash", **args)
+    artifact = dict(id="note", name="现场单.txt", turn_id="one")
+    db.save_artifact("a", artifact, user_id="alice")
+    cutoff = artifact["updated_at"]
+    db.log("a", "assistant", "睡着之后", **args)
+    llm = Mock()
+    method = _method("success", f"tool:{tid}", "核对通过")
+    method.update(evidence=[f"msg:{mid}", f"tool:{tid}", "artifact:1"])
+    llm.chat.side_effect = [reply(), _lessons(method)]
+    report = Dream0(consciousness=None, ltm=None, extractor=extractor, llm=llm).run(cutoff=cutoff)
+    result = _reflector(extractor, llm).run(report)
+    data = llm.chat.call_args.kwargs["messages"][1]["content"]
+    assert "现场单.txt" in data and "命令输出" not in data and "睡着之后" not in data
+    assert result.experiences_extracted == 1
+    exp, = ExperienceMemory(extractor.formation_service.long_term).get_by_project("", user_id="alice")
+    assert exp.origin == "success" and exp.outcome_type == "good"
+    evidence = read_evidence(db._get_conn(), "alice", "a", [f"m1:{exp.memory_id}"])
+    assert "现场单.txt" in str(evidence) and "核对通过" in str(evidence)

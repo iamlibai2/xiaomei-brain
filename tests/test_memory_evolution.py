@@ -2005,7 +2005,7 @@ def test_corrupt_links_do_not_pull_other_owners_into_the_window(case, sid, perso
     service.form_actions([BELIEF], source="turn_batch_review", user_id=person, session_id=sid, turn_id="2")
     store = service.short_term
     conn = db._get_conn()
-    conn.execute("INSERT INTO memory_links VALUES (?,?,'supports',1)",
+    conn.execute("INSERT INTO memory_links(source_uid,target_uid,relation,created_at) VALUES (?,?,'supports',1)",
                  (store.get_active(1)["memory_uid"], store.get_active(2)["memory_uid"]))
     conn.commit()
     assert [m["id"] for m in store.recall("项目", person_id="alice")] == [1]
