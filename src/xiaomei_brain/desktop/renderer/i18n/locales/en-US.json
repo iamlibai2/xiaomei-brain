@@ -720,7 +720,7 @@
         "dag_summaries": { "title": "Conversation summaries", "description": "Compressed history summaries for the current conversation." },
         "narratives": { "title": "Narrative memory", "description": "Structured narratives formed from experience." },
         "internal_narratives": { "title": "Internal narratives", "description": "Internal records formed by the Agent's own activity." },
-        "experience": { "title": "Experience", "description": "Experience distilled from previous execution and events." },
+        "experience": { "title": "Experience memory", "description": "Experience distilled from previous execution and events." },
         "experience_timeline": { "title": "Experience timeline", "description": "Recent experience and milestones in chronological order." },
         "procedures": { "title": "Procedures", "description": "Stable ways of working and procedural knowledge." },
         "recent_dialog": { "title": "Current conversation", "description": "Recent raw messages in the current conversation." },

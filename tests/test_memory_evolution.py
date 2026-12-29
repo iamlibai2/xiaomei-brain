@@ -503,6 +503,92 @@ def test_reverse_discovery_is_scoped_transient_and_follows_promotions(case):
         assert not clues
 
 
+@pytest.mark.parametrize("promote", [False, True])
+def test_uncovered_episode_is_visible_before_review_without_a_semantic_hit(case, promote):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+    from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
+    from xiaomei_brain.tools.execution_context import bind_tool_execution
+
+    db, service, _ = case
+    store = service.short_term
+    reviewed_turn(case, "plan", "冬展也叫冰节，开幕地点待定。", [
+        dict(BELIEF, subject="冬展", aspect="地点", state="pending", content="开幕地点待定。"),
+    ], subject_links=[dict(operation="alias", subject="冬展", alias="冰节", quote="冬展也叫冰节")])
+    with closing(PeopleStore(db.db_path)) as people:
+        people.ensure_session("later", "person", "alice")
+    for tid, sid, person, text in [
+        ("new", "later", "alice", "冰节的开幕式改到北馆。"),
+        ("private", "b", "bob", "冰节的另一位联系人。"),
+        ("chat", "g", "alice", "冰节的群内通知。"),
+    ]:
+        turn(db, tid, text, sid, person)
+        service.form_actions([dict(EVENT, quote=text, content=text, importance=.95 if tid == "new" else .2)],
+                             source="immediate", user_id=person, session_id=sid, turn_id=tid)
+    if promote:
+        assert service.consolidate_for_dream()["created"] == 1
+    ref = "m1:1" if promote else "m0:2"
+    query = "冬展怎么样？"
+    clues = []
+    short, long = store.complete_window([], [], query, person_id="alice", session_id="a", clues=clues)
+    assert [x["origin_ref"] for x in clues] == ["msg:3"]
+    si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=short, recalled_memories=long, recall_clues=clues))
+    shown = []
+    view = "\n".join(_render_memory_view(si, shown=shown))
+    assert view.count("开幕式改到北馆") == 1 and f"[{ref}]" in view and "msg:3" in view
+    assert "尚未归纳" in view and "待定" in view and len(shown) == 2
+    assert "北馆" not in "\n".join(_render_memory_view(si, short=promote, long=not promote))
+    assert not subjects.endpoints(db._get_conn(), clues[0]["memory_uid"])[0]
+    agent = SimpleNamespace(short_term_memory=store, longterm_memory=service.long_term)
+    with bind_tool_execution(tool_call_id="c", tool_name="memory_search", arguments={}, artifact_callback=None,
+                             person_id="alice", session_id="a", turn_id="now"):
+        result = create_memory_search_tools(agent)[0].execute(query=query)
+        assert result.count("开幕式改到北馆") == 1 and f"[{ref}]" in result
+    store.complete_window([], [], query, person_id="alice", session_id="a", before_id=3, clues=clues)
+    assert not clues
+
+
+def test_same_message_can_support_a_belief_and_an_uncovered_episode(case):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+    db, service, _ = case
+    store = service.short_term
+    text = "云桥展会在周五开幕，门票改到北门领取。"
+    turn(db, "t", text)
+    service.form_actions([
+        dict(EVENT, content="主办方说周五开幕。", quote="周五开幕"),
+        dict(EVENT, id="e2", content="领票在北门。", quote="门票改到北门领取"),
+    ], source="immediate", user_id="alice", session_id="a", turn_id="t")
+    run_review(case, actions=[dict(BELIEF, subject="云桥展会", aspect="开幕日", content="开幕日周五。",
+                                   supported_by=["m0:1"], evidence_turn_ids=["T1"])])
+    assert supporting_events(db._get_conn(), ALICE, "m0:3") == ["m0:1"]
+    for seeds in ([], [dict(store.get_active(2), semantic_match=.99)]):
+        clues = []
+        items, _ = store.complete_window(seeds, [], "云桥展会", person_id="alice", session_id="a", clues=clues)
+        assert {m["id"] for m in clues} == (set() if seeds else {2})
+        si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=items, recall_clues=clues))
+        shown = []
+        view = "\n".join(_render_memory_view(si, shown=shown))
+        assert "开幕日周五" in view and view.count("领票在北门") == 1
+        assert [m["id"] for m in shown].count(2) == 1
+    assert link_support(db._get_conn(), ALICE, "m0:2", "m0:3")
+    store.complete_window([], [], "云桥展会", person_id="alice", session_id="a", clues=clues)
+    assert not clues
+
+
+def test_uncovered_episode_overflow_keeps_refs_out_of_shown_facts():
+    from xiaomei_brain.base.message_utils import estimate_tokens
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+
+    clues = [dict(nature="event", memory_layer="short_term", memory_uid=str(i), id=i,
+                  created_at=i, origin_ref=f"msg:{i}", content="临时调整。" * 22) for i in range(1, 10)]
+    si = SimpleNamespace(memory=SimpleNamespace(recall_clues=clues))
+    shown = []
+    view = "\n".join(_render_memory_view(si, shown=shown))
+    assert 0 < len(shown) < len(clues) and shown[0]["id"] == 9
+    assert "未展开经历（memory_evidence）" in view and estimate_tokens(view) <= 3000
+    assert view.count("[m0:") == len(shown)
+    assert all(f'[m0:{m["id"]}]' in view for m in shown)
+
+
 def test_reverse_discovery_does_not_revive_old_or_unavailable_facts(case):
     from xiaomei_brain.base.message_utils import estimate_tokens
     from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view

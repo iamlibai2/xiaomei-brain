@@ -195,7 +195,7 @@ def refresh_memory_window(
     - recent_dialog:       get_recent(n)
     - internal_narratives: get_narratives(limit=5)
     - project_map:         ProjectMentalModel.get_context()
-    - experience:          ExperienceMemory.recall(goal_desc, top_k=5)
+    - experience:          按当前输入召回适用经验；无输入时保留原有目标路径
     - experience_timeline: exp_stream.get_recent(limit=50) — 统一经验流
     - patterns:            search_by_tags(["pattern"]) — top-5 高置信度模式
     """
@@ -472,11 +472,16 @@ def refresh_memory_window(
     exp_mem = getattr(si, "_experience_memory", None)
     if exp_mem:
         try:
-            purpose = getattr(si.mind, "_purpose", None)
-            current_goal = purpose.get_current() if purpose else None
-            goal_desc = current_goal.description if current_goal else ""
-            if goal_desc:
-                experience = exp_mem.recall(goal_desc, top_k=5, user_id=user_id) or []
+            if user_input and user_input.strip():
+                experience = exp_mem.recall(
+                    user_input, top_k=5, user_id=user_id,
+                    query_vector=semantic.get("query_vector"), min_similarity=0.5,
+                ) or []
+            else:
+                purpose = getattr(si.mind, "_purpose", None)
+                current_goal = purpose.get_current() if purpose else None
+                if current_goal and current_goal.description:
+                    experience = exp_mem.recall(current_goal.description, top_k=5, user_id=user_id) or []
         except Exception as e:
             logger.warning("[MemoryWindow] 经验记忆获取失败: %s", e)
 

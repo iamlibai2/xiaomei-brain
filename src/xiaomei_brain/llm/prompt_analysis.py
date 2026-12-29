@@ -47,7 +47,7 @@ _SECTION_METADATA: dict[str, SectionMetadata] = {
     "过程记忆": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_procedures", "conditional", "当前任务召回了相关过程记忆。"),
     "叙事记忆": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_narratives", "conditional", "当前意识模式包含可用的叙事记忆。"),
     "内部叙事": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_internal_narratives", "conditional", "当前意识模式包含内部叙事。"),
-    "任务经验": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_experience", "conditional", "任务模式召回了相关任务经验。"),
+    "经验记忆": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_experience", "conditional", "本轮日常对话或任务召回了可供参考的经验。"),
     "经验流": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_experience_timeline", "conditional", "当前意识模式包含经验时间线。"),
     "最近对话": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_recent_dialog", "conditional", "主动或内部模式需要最近对话作为连续上下文。"),
     "与其他用户的互动": SectionMetadata(_CONSCIOUSNESS_SOURCE, "_render_cross_user_dialog", "conditional", "当前模式允许感知与其他人物的近期互动。"),
@@ -118,6 +118,9 @@ def _analyze_request(value: Any) -> dict[str, Any]:
     order: list[str] = []
     for text in system_texts:
         for key, section_text in _split_top_level_sections(text):
+            # Compare older traces under the same section without rewriting their text.
+            if key == "任务经验":
+                key = "经验记忆"
             if key not in grouped:
                 metadata = _metadata_for(key)
                 grouped[key] = {

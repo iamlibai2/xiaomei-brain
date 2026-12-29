@@ -1705,6 +1705,31 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
     ) -> list[dict[str, Any]]:
         """Semantic recall using LanceDB vector search."""
         recall_started = time.perf_counter()
+        owner = MemoryScope.from_key(user_id)
+        caller = self._safe_user_id(owner.key)
+        vector_filter = f"user_id IN ('{caller}', '{WORLD.key}')"
+        # Source is SQLite metadata, not a Lance column. Restrict the search
+        # before taking nearest neighbours; ordinary rows must not exhaust a
+        # dedicated source's candidate budget. Recheck visibility after search.
+        eligible = f"status = '{STATUS_ACTIVE}' AND {visible_sql()}"
+        bindings = list(owner)
+        if not include_calculated:
+            eligible += " AND basis IS NOT 'calculated'"
+        if mem_type:
+            eligible += " AND type = ?"
+            bindings.append(mem_type)
+        if sources:
+            eligible += f" AND source IN ({','.join('?' for _ in sources)})"
+            bindings.extend(sources)
+            ids = self._get_conn().execute(
+                f"SELECT id FROM memories WHERE {eligible} AND (valid_until IS NULL OR valid_until>?)",
+                (*bindings, time.time()),
+            )
+            allowed = ",".join(str(int(row[0])) for row in ids)
+            if not allowed:
+                return []
+            vector_filter += f" AND id IN ({allowed})"
+
         query_vector = (
             query_vector
             if query_vector is not None
@@ -1712,10 +1737,9 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         )
         table = self._get_lance_table()
 
-        caller = self._safe_user_id(MemoryScope.from_key(user_id).key)
         results = table.search(query_vector) \
             .metric("cosine") \
-            .where(f"user_id IN ('{caller}', '{WORLD.key}')") \
+            .where(vector_filter) \
             .limit(top_k * 3) \
             .to_list()
         search_elapsed_ms = round((time.perf_counter() - recall_started) * 1000)
@@ -1733,19 +1757,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
 
         # SQLite, not cached vector metadata, is authoritative for ownership.
         placeholders = ",".join("?" * len(mem_ids))
-        sql = f"""SELECT * FROM memories WHERE id IN ({placeholders})
-                  AND status = '{STATUS_ACTIVE}' AND {visible_sql()}"""
-        params = [*mem_ids, *MemoryScope.from_key(user_id)]
-        if not include_calculated:
-            sql += " AND basis IS NOT 'calculated'"
-        if mem_type:
-            sql += " AND type = ?"
-            params.append(mem_type)
-        if sources:
-            src_placeholders = ",".join("?" * len(sources))
-            sql += f" AND source IN ({src_placeholders})"
-            params.extend(sources)
-        rows = conn.execute(sql, params).fetchall()
+        sql = f"SELECT * FROM memories WHERE id IN ({placeholders}) AND {eligible}"
+        rows = conn.execute(sql, [*mem_ids, *bindings]).fetchall()
 
         if not rows:
             return []

@@ -720,7 +720,7 @@
         "dag_summaries": { "title": "会话摘要", "description": "当前会话经压缩形成的历史摘要。" },
         "narratives": { "title": "叙事记忆", "description": "由经历形成的结构化叙事。" },
         "internal_narratives": { "title": "内部叙事", "description": "Agent 自身活动形成的内部记录。" },
-        "experience": { "title": "经验", "description": "从过往执行和事件中总结出的经验。" },
+        "experience": { "title": "经验记忆", "description": "从过往执行和事件中总结出的经验。" },
         "experience_timeline": { "title": "经验时间线", "description": "近期经验和里程碑的时间顺序。" },
         "procedures": { "title": "行为程序", "description": "逐渐形成的稳定做事方式和程序性知识。" },
         "recent_dialog": { "title": "当前会话", "description": "当前会话中尚未压缩的近期原始消息。" },

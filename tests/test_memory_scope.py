@@ -26,17 +26,19 @@ def test_memory_window_propagates_the_caller(monkeypatch, caller):
     from xiaomei_brain.consciousness import memory_window
 
     si = MagicMock()
-    si.mind._purpose.get_current.return_value.description = "结算"
+    si.mind._purpose.get_current.return_value.description = "另一项目"
     long = MagicMock()
     long.get_important.return_value = []
     long.get_relation_chain.return_value = []
     long.search_by_tags.return_value = []
     monkeypatch.setattr(memory_window, "select_attention", lambda **kw: ("", None))
     monkeypatch.setattr(memory_window, "_semantic_memory_channels",
-                        lambda *a, **kw: {"user": [{"id": 31, "content": "结算"}]})
+                        lambda *a, **kw: {"user": [{"id": 31, "content": "结算"}],
+                                         "query_vector": [1.0, 0.0]})
     memory_window.refresh_memory_window(si, longterm=long, user_input="结算", user_id=caller)
     long.get_relation_chain.assert_called_once_with(31, depth=2, user_id=caller)
-    si._experience_memory.recall.assert_called_once_with("结算", top_k=5, user_id=caller)
+    si._experience_memory.recall.assert_called_once_with(
+        "结算", top_k=5, user_id=caller, query_vector=[1.0, 0.0], min_similarity=0.5)
     long.search_by_tags.assert_called_once_with(["pattern"], user_id=caller)
 
 
@@ -291,6 +293,102 @@ def test_lance_hits_are_only_candidates_and_sql_owns_visibility(stores, tmp_path
         long.search_by_tags(["结算"], user_id="alice", match_all=True),
     ):
         assert {r["user_id"] for r in rows} == {"alice", WORLD.key}
+
+
+def test_experience_search_ranks_within_its_source(stores, tmp_path):
+    """A relevant method can be below every result of the general-memory search."""
+    import lancedb
+    from xiaomei_brain.memory.experience import Experience, ExperienceMemory
+
+    _, _, long, _ = stores
+    records = []
+    for i in range(50):
+        mid = long.store(f"设备交接 {i}", user_id="alice", mem_type="common")
+        records.append({"id": mid, "user_id": "alice", "vector": [1.0, 0.0]})
+    methods = ExperienceMemory(long)
+    for owner in ("bob", "conversation:room", "alice"):
+        mid = methods.store_experience(
+            Experience(origin="correction", conditions="交接设备", lesson="核对铭牌"), user_id=owner)
+        # Stale metadata must not grant a caller access to another owner.
+        records.append({"id": mid, "user_id": "alice", "vector": [0.8, 0.6]})
+    table = lancedb.connect(str(tmp_path / "methods")).create_table("memories", data=records)
+    long._get_lance_table = lambda: table
+    long._embed = MagicMock(side_effect=AssertionError("must reuse query vector"))
+    found = methods.recall("交接设备前要做什么", user_id="alice", top_k=5,
+                           query_vector=[1.0, 0.0], min_similarity=0.5)
+    assert [exp.memory_id for exp in found] == [mid]
+    assert not methods.recall("不相关", user_id="alice", query_vector=[-1.0, 0.0], min_similarity=0.5)
+    long._embed.assert_not_called()
+
+
+def test_experience_reaches_daily_and_task_without_goal(stores, monkeypatch):
+    from xiaomei_brain.consciousness import memory_window
+    from xiaomei_brain.consciousness.self_image_proxy import SelfImage
+    from xiaomei_brain.consciousness.workspace.inject_consciousness_v3 import inject_consciousness
+    from xiaomei_brain.memory.experience import Experience, ExperienceMemory
+    from xiaomei_brain.memory.observability import build_memory_references
+
+    _, _, long, _ = stores
+    si = SelfImage()
+    si._experience_memory = ExperienceMemory(long)
+    # Literal fallback uses the real memory store with no vector service.
+    long._get_lance_table = MagicMock(side_effect=RuntimeError("offline"))
+    monkeypatch.setattr(memory_window, "select_attention", lambda **kw: ("", None))
+    monkeypatch.setattr(memory_window, "_semantic_memory_channels",
+                        lambda *a, **kw: {"query_vector": [1.0, 0.0]})
+    mid = si._experience_memory.store_experience(Experience(
+        origin="reflection", context="旧客户项目", conditions="同日分批交货",
+        lesson="按凭证逐批核对", outcome="过往金额1234"), user_id="alice")
+    memory_window.refresh_memory_window(si, longterm=long, user_input="分批交货", user_id="alice")
+    for mode in ("daily", "task"):
+        shown = []
+        prompt = inject_consciousness(si, mode=mode, memory_rows=shown)
+        assert "<经验记忆>" in prompt and "</经验记忆>" in prompt
+        assert prompt.count("按凭证逐批核对") == 1
+        assert f"[m1:{mid}]" in prompt and "同日分批交货" in prompt and "待验证" in prompt
+        assert "过往金额1234" not in prompt and "旧客户项目" not in prompt
+        ref, = build_memory_references(shown)
+        assert ref["id"] == f"m1:{mid}" and ref["summary"] in prompt
+    si._context_config = SimpleNamespace(prompt_sections={"experience": False})
+    shown = []
+    assert "按凭证逐批核对" not in inject_consciousness(si, memory_rows=shown)
+    assert shown == []
+    si._context_config = None
+    memory_window.refresh_memory_window(si, longterm=long, user_input="天气", user_id="alice")
+    assert "<经验记忆>" not in inject_consciousness(si)
+
+
+def test_experience_budget_keeps_whole_conditions_and_visible_references():
+    from xiaomei_brain.base.message_utils import estimate_tokens
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_experience
+    from xiaomei_brain.memory.experience import Experience
+
+    first = Experience(memory_id=1, origin="taught", conditions="不同版本", lesson="先比对版本")
+    methods = [Experience(memory_id=5, conditions="过长" * 300, lesson="不应单独显示"),
+               first, first, *[Experience(memory_id=i, origin="correction", conditions="多人接手",
+                                          lesson=f"核对方式{i}") for i in (2, 3, 4)]]
+    si = SimpleNamespace(memory=SimpleNamespace(experience=methods))
+    shown = []
+    text = "\n".join(_render_experience(si, shown=shown, budget=480))
+    assert estimate_tokens(text) <= 480 and "不应单独显示" not in text
+    assert text.count("先比对版本") == 1 and "尚未实践" in text and "不同版本" in text
+    assert [m["id"] for m in shown] == [1, 2, 3]
+    assert _render_experience(si, budget=10) == []
+
+
+def test_experience_default_budget_fits_three_detailed_methods():
+    from xiaomei_brain.base.message_utils import estimate_tokens
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_experience
+    from xiaomei_brain.memory.experience import Experience
+
+    methods = [Experience(memory_id=i, origin="reflection", conditions="适用条件" * 16,
+                          lesson=f"方法{i}：" + "完整做法" * 30) for i in range(1, 6)]
+    si = SimpleNamespace(memory=SimpleNamespace(experience=methods))
+    shown = []
+    text = "\n".join(_render_experience(si, shown=shown))
+    assert 480 < estimate_tokens(text) <= 1200
+    assert [row["id"] for row in shown] == [1, 2, 3]
+    assert all(method.method_hint() in text for method in methods[:3])
 
 
 def test_search_tool_uses_bound_group_not_speakers_private_history(stores):

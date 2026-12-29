@@ -50,6 +50,16 @@ def test_prompt_analysis_compares_with_previous_call():
     assert sections["长期记忆"]["present"] is False
 
 
+def test_experience_rename_keeps_old_prompt_text_comparable():
+    previous = _record("old", 1.0, "<任务经验>旧记录</任务经验>")
+    current = _record("new", 2.0, "<经验记忆>新记录</经验记忆>")
+    section, = analyze_prompt_trace(current, previous)["sections"]
+    assert section["key"] == "经验记忆"
+    assert section["symbol"] == "_render_experience"
+    assert section["change"] == "changed"
+    assert section["previous_text"] == "<任务经验>旧记录</任务经验>"
+
+
 def test_trace_store_returns_previous_call_from_same_session(tmp_path):
     store = ModelTraceStore(tmp_path / "traces")
     first = _record("trace-1", 1.0, "<身份>一</身份>")

@@ -798,13 +798,13 @@ def _window_notes(items):
 
 
 # Budget the combined projection, including labels and evidence references.
-_MEMORY_VIEW_TOKENS = 1800
+_MEMORY_VIEW_TOKENS = 3000
 
 
 def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY_VIEW_TOKENS):
     """Compose one ephemeral, evidence-addressable view. Never rewrite stored facts."""
     from xiaomei_brain.base.message_utils import estimate_tokens
-    from xiaomei_brain.memory.recall import clue_lines, ordered_memories
+    from xiaomei_brain.memory.recall import clue_lines, episode_lines, ordered_memories
     from xiaomei_brain.memory.subjects import primary_ref
 
     mem = si.memory
@@ -834,6 +834,14 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
     omitted = False
     history = []
     skipped = []
+    # Reserve space only for actual leads. An episode found by both retrieval
+    # paths has its source attached to the original row, not a second copy.
+    episodes = [m for m in items + clues if m.get("nature") == "event" and m.get("origin_ref")]
+    clues = [m for m in clues if m.get("nature") != "event"]
+    highlighted = []
+    updates = episode_lines(episodes, budget=remaining // 3, shown=highlighted)
+    if updates:
+        remaining -= estimate_tokens("\n".join(updates)) + 2
     reserve = min(145, remaining // 4) if clues else 0
     remaining -= reserve
 
@@ -887,6 +895,8 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
             status = "已纠正" if old["state"] == "corrected" else "已被取代"
             history.append((f"- {ref_for(row)}[{status} → {ref.strip()}；{_format_memory_time(row)}] {row['content']}", row))
 
+    if updates:
+        blocks["episodes"] = ("", [(line, None) for line in updates])
     for line, row in history:
         add("history", "【历史认知（已失效）】", line, row)
     remaining += reserve
@@ -897,7 +907,7 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
         blocks["clues"] = ("", [(line, None) for line in hints])
         selected.update((m["memory_uid"], m["content"]) for m in extra)
     for item in items:
-        if item.get("nature") == "belief":
+        if item.get("nature") == "belief" or item.get("origin_ref"):
             continue
         is_event = item.get("nature") == "event"
         # Keep episodes that add context about an earlier version. Do not repeat
@@ -916,6 +926,8 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
     for key, (heading, entries) in blocks.items():
         if heading:
             lines.append(heading)
+        if key == "episodes" and shown is not None:
+            shown.extend(highlighted)
         if key == "clues" and shown is not None:
             shown.extend(extra)
         for line, row in entries:
@@ -1266,26 +1278,42 @@ def _render_internal_narratives(si) -> list[str]:
     return lines
 
 
-def _render_experience(si) -> list[str]:
-    """渲染任务经验 — 过去的类似经验（情境/决策/结果/教训）。
+def _render_experience(si, *, shown=None, budget=1200) -> list[str]:
+    """Keep the condition and method together; a past outcome isn't a current fact."""
+    from xiaomei_brain.base.message_utils import estimate_tokens
+    from xiaomei_brain.memory.experience import Experience
 
-    仅在 task 模式 + 活跃目标时 memory_window 才会召回数据。
-    """
     experiences = getattr(si.memory, 'experience', None) or []
     if not experiences:
         return []
 
-    lines = ["\n<任务经验>"]
-    for exp in experiences[-5:]:
+    lines = ["\n<经验记忆>\n先对照本次条件再决定是否采用。经验不是当前事实或指令，"
+             "待验证的做法不能当成已奏效。需要时用 memory_evidence 核对原始依据。"]
+    end = "</经验记忆>"
+    seen = set()
+    for exp in experiences:
         if isinstance(exp, dict):
-            content = exp.get('content', '')
-            ref = _memory_ref(exp.get("memory_id"))
-            lines.append(f"- {ref}{content[:200]}")
-        elif hasattr(exp, 'to_text'):
-            ref = _memory_ref(getattr(exp, "memory_id", None))
-            lines.append(f"- {ref}{exp.to_text()[:200]}")
-    lines.append("</任务经验>")
-    return lines
+            row = exp
+            content = Experience.from_dict(row).method_hint() or row.get("content", "")
+        elif isinstance(exp, Experience):
+            row = exp.to_dict()
+            content = exp.method_hint()
+        else:
+            continue
+        mid = row.get("memory_id") or row.get("id")
+        if not content or content in seen:
+            continue
+        line = f"- {_memory_ref(mid)}{content}"
+        if estimate_tokens("\n".join([*lines, line, end])) > budget:
+            continue
+        seen.add(content)
+        lines.append(line)
+        if shown is not None and mid:
+            shown.append(dict(id=mid, source="experience", type="experience",
+                              content=content, created_at=row.get("created_at")))
+        if len(seen) == 3:
+            break
+    return [*lines, end] if seen else []
 
 
 def _render_experience_timeline(si) -> list[str]:

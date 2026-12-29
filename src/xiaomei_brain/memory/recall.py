@@ -152,16 +152,20 @@ def _connections(conn: sqlite3.Connection, seeds: list[dict], now: float):
     ])))
 
 
-def _fetch_beliefs(conn, layer, ids, now):
+def _fetch_memories(conn, layer, ids, now, *, include_uncovered_events=False):
     if not ids:
         return []
     table = "memories0" if layer == "m0" else "memories"
     verified = "AND (scope_type='person' OR scope_verified=1)" if layer == "m0" else ""
+    # An event that supported a now-superseded belief is not a new lead.
     items = [dict(row) for row in conn.execute(f"""
-        SELECT * FROM {table} WHERE id IN (SELECT value FROM json_each(:ids))
-        AND nature='belief' AND status='active' AND (valid_until IS NULL OR valid_until>:now)
+        SELECT * FROM {table} m WHERE id IN (SELECT value FROM json_each(:ids))
+        AND (nature='belief' OR (:episodes AND nature='event' AND NOT EXISTS (
+            SELECT 1 FROM memory_links l WHERE l.source_uid=m.memory_uid AND l.relation='supports'
+        )))
+        AND status='active' AND (valid_until IS NULL OR valid_until>:now)
         {verified}
-    """, dict(ids=json.dumps(sorted(ids)), now=now))]
+    """, dict(ids=json.dumps(sorted(ids)), now=now, episodes=include_uncovered_events))]
     excluded = reply_only(conn, items, short=layer == "m0")
     return [m for m in items if m["id"] not in excluded]
 
@@ -179,7 +183,7 @@ def follow_beliefs(conn, items, *, now=None):
             missing[layer].add(mid)
         if peer and peer not in known:
             missing[peer_layer].add(peer_id)
-    extra = [_fetch_beliefs(conn, layer, ids, now) for layer, ids in missing.items()]
+    extra = [_fetch_memories(conn, layer, ids, now) for layer, ids in missing.items()]
     known.update((m["memory_uid"], m) for group in extra for m in group)
     for seed, uid, layer, mid, peer, peer_layer, peer_id in links:
         if uid not in known:
@@ -382,7 +386,7 @@ def _history(conn, owner, anchors, recent, permanent, now, *, include_calculated
         previous = [dict(r, nature="belief", memory_uid=r["uid"]) for r in rows if r["layer"] == layer]
         excluded = reply_only(conn, previous, short=layer == "m0")
         missing = {r["new_id"] for r in rows if r["new_layer"] == layer and r["replaced_by"] not in current}
-        for new in _fetch_beliefs(conn, layer, missing, now):
+        for new in _fetch_memories(conn, layer, missing, now):
             if (new["scope_type"], new["scope_id"]) == owner:
                 items.append(new)
                 current[new["memory_uid"]] = new
@@ -474,18 +478,29 @@ def _evidence_clues(conn, owner, ids, selected, query, now, params, before_id):
         source = int(source)
         linked.add(source)
         matches[layer].setdefault(mid, []).append(source)
-    seen = {m.get("memory_uid") for m in selected}
+    visible = {m.get("memory_uid"): m for m in selected}
+    episodes = []
     rows = []
     for layer, origins in matches.items():
-        for m in _fetch_beliefs(conn, layer, origins, now):
-            if (m["scope_type"], m["scope_id"]) != owner or not m["memory_uid"] or m["memory_uid"] in seen:
+        for m in _fetch_memories(conn, layer, origins, now, include_uncovered_events=True):
+            uid = m["memory_uid"]
+            if (m["scope_type"], m["scope_id"]) != owner or not uid or m["basis"] == "calculated":
                 continue
-            if m["basis"] == "calculated" or m["state"] not in ("current", "pending"):
+            if m["nature"] == "belief" and (uid in visible or m["state"] not in ("current", "pending")):
                 continue
             source = min(origins[m["id"]], key=lambda n: (messages[n] != "共同证据", -n))
-            seen.add(m["memory_uid"])
-            rows.append(dict(m, memory_layer="short_term" if layer == "m0" else "long_term",
-                             discovered_via=messages[source], origin_ref=f"msg:{source}"))
+            # A citation is not a conclusion. Keep each unabsorbed episode separate,
+            # even when another episode from the same message supports a belief.
+            if uid in visible:
+                visible[uid]["origin_ref"] = f"msg:{source}"
+                continue
+            m.update(memory_layer="short_term" if layer == "m0" else "long_term",
+                     discovered_via=messages[source], origin_ref=f"msg:{source}")
+            visible[uid] = m
+            if m["nature"] == "event":
+                episodes.append(m)
+            else:
+                rows.append(m)
     subjects.describe(conn, rows)
     follow_beliefs(conn, rows, now=now)
     rows = [m for m in rows if subjects.primary_ref(m)]
@@ -498,7 +513,7 @@ def _evidence_clues(conn, owner, ids, selected, query, now, params, before_id):
     rows.sort(key=lambda m: (not m["directory_only"], m["score"], m["created_at"]), reverse=True)
     # Missing citations indicate a possible omission, not evidence of a fact.
     raw = [dict(origin_ref=f"msg:{mid}") for mid in sorted(messages.keys() - linked, reverse=True)]
-    return rows[:24] + raw[:3]
+    return episodes + rows[:24] + raw[:3]
 
 
 def complete_window(conn, recent: list[dict], permanent: list[dict], query: str, *,
@@ -636,18 +651,60 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
     return recent, permanent
 
 
+def episode_lines(episodes, *, budget, shown=None):
+    """Uncovered evidence is a lead, never an automatic change to an object."""
+    from ..base.message_utils import estimate_tokens
+
+    if not episodes:
+        return []
+    lines = ["【尚未归纳的相关经历】可能补充或修正上面的认知；同一原话不代表同一对象。"]
+    pointer = "未展开经历（memory_evidence）："
+    remaining = budget - estimate_tokens(lines[0]) - 2
+    pending = []
+    latest = sorted(episodes, key=lambda e: (e["created_at"], e["id"]), reverse=True)
+    for i, m in enumerate(latest):
+        ref = evidence.memory_ref(m["id"], short=m["memory_layer"] == "short_term")
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m["created_at"]))
+        line = f'- [{ref}] 记录于 {stamp} · {m["origin_ref"]}：{m["content"]}'
+        cost = estimate_tokens(line) + 2
+        # Keep at least one usable reference when another episode may not fit.
+        reserve = estimate_tokens(pointer + (pending[0] if pending else ref)) + 2
+        if cost > remaining or ((pending or i + 1 < len(latest)) and cost + reserve > remaining):
+            pending.append(ref)
+            continue
+        remaining -= cost
+        lines.append(line)
+        if shown is not None:
+            shown.append(m)
+    if len(lines) == 1:
+        lines = []
+        remaining = budget
+    if pending:
+        refs = pending[:evidence.MAX_REFS]
+        while refs:
+            hint = pointer + "、".join(refs)
+            if estimate_tokens(hint) + 2 <= remaining:
+                lines.append(hint)
+                break
+            refs.pop()
+    return lines
+
+
 def clue_lines(clues, *, budget, omitted=(), shown=None):
     """Shared by automatic and explicit recall; directory entries are not shown facts."""
     from ..base.message_utils import estimate_tokens
 
-    lines = []
+    episodes = [row for row in clues if row.get("nature") == "event"]
+    lines = episode_lines(episodes, budget=budget // 2, shown=shown)
+    if lines:
+        budget -= estimate_tokens("\n".join(lines)) + 2
     index = defaultdict(list)
     originals = []
     facts = []
     for row in clues:
         if not row.get("memory_uid"):
             originals.append(row["origin_ref"])
-        else:
+        elif row.get("nature") != "event":
             facts.append(row)
 
     def add(line):
@@ -680,10 +737,12 @@ def clue_lines(clues, *, budget, omitted=(), shown=None):
         state = "待核实" if m.get("disputed") or m["state"] == "pending" or m["basis"] == "inferred" else "相关认知"
         line = (f'- [{ref}] {subjects.label(m)} · {m["aspect"]}（{state}；'
                 f'{m["discovered_via"]} {m["origin_ref"]}）{m["content"]}')
-        if not add((header + "\n" if not lines else "") + line):
+        if not add((header + "\n" if header else "") + line):
             note(m)
-        elif shown is not None:
-            shown.append(m)
+        else:
+            header = ""
+            if shown is not None:
+                shown.append(m)
     budget += reserve
     heading = "【未展开，归属需核实】memory_search 传 subject_ref：\n"
     details = [f'- {sid} {name}：{"、".join(dict.fromkeys(aspects))}' for (sid, name), aspects in index.items()]

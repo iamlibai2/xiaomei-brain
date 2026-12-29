@@ -74,7 +74,10 @@ def _join_sections(si, *sections, memory_rows=None) -> str:
             continue
         if policy.get(name, True) is False:
             continue
-        rendered.extend(render(si))
+        if name == "experience":
+            rendered.extend(render(si, shown=memory_rows))
+        else:
+            rendered.extend(render(si))
     return "\n".join(rendered)
 
 
@@ -103,6 +106,7 @@ def _assemble_daily(si, *, memory_rows=None) -> str:
         ("body", _render_body),
         ("observed", _render_observed),
         ("procedures", _render_procedures),
+        ("experience", _render_experience),
         ("memory_view", _render_memory_view),
         ("relation_chains", _render_relation_chains),
         ("dag_summaries", _render_dag_summaries),
