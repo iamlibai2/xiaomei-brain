@@ -1,9 +1,4 @@
-"""Dream0: deterministic sleep maintenance.
-
-Dream0 owns repeatable data maintenance.  It never asks an LLM what should be
-stored and it never creates an outward intent.  Its structured result becomes
-the factual material consumed by Dream1.
-"""
+"""Dream0: check current beliefs against evidence before sleep maintenance."""
 
 from __future__ import annotations
 
@@ -15,6 +10,7 @@ from typing import Any
 from .memory_jobs import ReinforceJob, RelationReinforceJob
 from .narrative_jobs import NarrativeConsolidationJob
 from .procedure_jobs import ProcedureConsolidationJob
+from .review import DreamReview
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +29,7 @@ class DreamStageResult:
 
 @dataclass
 class Dream0Report:
-    """Facts produced by deterministic sleep maintenance."""
+    """Only aggregate review data is safe for the free dream."""
 
     cutoff: float
     stages: list[DreamStageResult] = field(default_factory=list)
@@ -53,6 +49,8 @@ class Dream0Report:
     narratives_archived: int = 0
     narratives_consolidated: int = 0
     material: list[str] = field(default_factory=list)
+    # Per-cycle handoff only. Never include private evidence in prompt_material.
+    followup: tuple[str, list[int], list[int]] | None = field(default=None, repr=False)
 
     @property
     def errors(self) -> int:
@@ -63,6 +61,7 @@ class Dream0Report:
         return any(
             (
                 self.memories_consolidated,
+                any(s.metrics.get("written") for s in self.stages),
                 self.memories_expired,
                 self.memories_reinforced,
                 self.memories_faded,
@@ -80,6 +79,8 @@ class Dream0Report:
     def prompt_material(self) -> str:
         lines = ["【Dream0 确定性整理结果】"]
         for stage in self.stages:
+            if stage.name == "evidence_review":
+                continue  # Private review results are not free-dream material.
             if stage.status == "completed" and stage.summary:
                 lines.append(f"- {stage.title}：{stage.summary}")
             elif stage.status == "failed":
@@ -91,7 +92,7 @@ class Dream0Report:
 
 
 class Dream0:
-    """Run deterministic maintenance once against a frozen cutoff."""
+    """Review a bounded batch; maintenance still runs if the model fails."""
 
     def __init__(
         self,
@@ -100,14 +101,25 @@ class Dream0:
         ltm: Any | None,
         extractor: Any | None,
         procedure_memory: Any | None = None,
+        llm: Any | None = None,
     ) -> None:
         self.consciousness = consciousness
         self.ltm = ltm
         self.extractor = extractor
         self.procedure_memory = procedure_memory
+        self.review = DreamReview(llm or getattr(getattr(consciousness, "agent", None), "llm", None),
+                                  getattr(extractor, "formation_service", None))
 
     def run(self, *, cutoff: float | None = None) -> Dream0Report:
         report = Dream0Report(cutoff=float(cutoff or time.time()))
+        try:
+            metrics, report.followup = self.review.check(report.cutoff)
+            if metrics:
+                report.stages.append(DreamStageResult(
+                    "evidence_review", "原话核对", summary=self.review.summary(metrics), metrics=metrics,
+                ))
+        except Exception as exc:
+            report.stages.append(self._failed("evidence_review", "原话核对", exc))
         self._consolidate_short_term(report)
         self._maintain_long_term(report)
         self._maintain_relations(report)

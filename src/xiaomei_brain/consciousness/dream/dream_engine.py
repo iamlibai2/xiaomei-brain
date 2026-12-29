@@ -77,12 +77,14 @@ class DreamEngine:
         self.exp_stream = exp_stream
         self.dream0 = Dream0(
             consciousness=consciousness,
+            llm=llm,
             ltm=ltm,
             extractor=extractor,
             procedure_memory=procedure_memory,
         )
         self.dream1 = Dream1(
             consciousness=consciousness,
+            llm=llm,
             drive=drive,
             ltm=ltm,
             extractor=extractor,

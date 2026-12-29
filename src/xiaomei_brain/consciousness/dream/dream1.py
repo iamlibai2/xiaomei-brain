@@ -10,6 +10,7 @@ from typing import Any
 
 from .dream0 import Dream0Report, DreamStageResult
 from .emotion_processor import EmotionProcessor
+from .review import DreamReview
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class Dream1:
         ltm: Any | None,
         extractor: Any | None,
         exp_stream: Any | None = None,
+        llm: Any | None = None,
     ) -> None:
         self.cs = consciousness
         self.drive = drive
@@ -46,9 +48,24 @@ class Dream1:
         self.extractor = extractor
         self.exp_stream = exp_stream
         self.emotion_processor = EmotionProcessor()
+        self.review = DreamReview(llm or getattr(getattr(consciousness, "agent", None), "llm", None),
+                                  getattr(extractor, "formation_service", None))
 
     def run(self, dream0: Dream0Report) -> Dream1Report:
         report = Dream1Report()
+        if dream0.followup:
+            try:
+                metrics = self.review.explore(dream0.cutoff, *dream0.followup)
+                report.stages.append(DreamStageResult(
+                    "explore", "关联回溯", "completed" if metrics["messages"] else "skipped",
+                    self.review.summary(metrics) if metrics["messages"] else "未找到额外原话，不重复复盘",
+                    metrics=metrics,
+                ))
+            except Exception as exc:
+                logger.exception("[Dream1] evidence exploration failed")
+                report.stages.append(DreamStageResult(
+                    "explore", "关联回溯", "failed", "本轮关联回溯未完成", error=type(exc).__name__,
+                ))
         self._synthesise(report, dream0)
         self._extract_patterns(report)
         return report
