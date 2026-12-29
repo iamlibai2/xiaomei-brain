@@ -9,7 +9,7 @@ import logging
 from collections import defaultdict
 
 from ...memory import subjects
-from ...memory.evidence import prior_statements, visible_message_text
+from ...memory.evidence import prior_statements, statement_evolution, visible_message_text
 from ...memory.evolution import search_text
 from ...memory.review import TurnBatchMemoryReviewer
 from ...memory.scope import MemoryScope
@@ -25,6 +25,9 @@ _CHECK = """睡前核对：把同一归属下跨会话的原话与已有认知�
 
 _EXPLORE = """自主回溯：你选出的对象已展开。结合本次新翻到的旧原话，沿不同会话重新理解它们，
 只提出因这次回溯才发现的关系、遗漏或需要修正的认识，不要换一个对象重复记录已有事实。
+对照「原话的认知演化」逐项理解：sources 是各自依据，replaces 指向被取代或纠正的旧认识。
+同一句话的不同事项可能有不同变化。已纠正、已取代的说法不可换个对象当成现状重新写入；
+仍有效的部分不受牵连。后续原话仅用于核对，未展开或有疑点不等于仍然有效。
 没有充分依据时宁可不改，不把联想或梦中想象当作事实。无需再选择对象。"""
 
 _PROTOCOL = """
@@ -122,14 +125,15 @@ class DreamReview:
         """, dict(cutoff=cutoff, owner=owner.id, ids=json.dumps(ids)))]
         if not any(m["id"] in older_ids for m in messages):
             return self._empty_metrics()
-        metrics, _ = self._review(owner, messages, candidates, _EXPLORE, cutoff, focus)
+        metrics, _ = self._review(owner, messages, candidates, _EXPLORE, cutoff, focus,
+                                  older_ids=older_ids)
         return metrics
 
     @staticmethod
     def _empty_metrics():
         return dict(messages=0, written=0, revised=0, rejected=0, renamed=0)
 
-    def _review(self, owner, messages, candidates, instruction, cutoff, focus=()):
+    def _review(self, owner, messages, candidates, instruction, cutoff, focus=(), *, older_ids=()):
         # Cap both dimensions. Only numbered items actually sent may be cited.
         candidates = {r: m for r, m in list(candidates.items())[:96]
                       if m["nature"] in ("belief", "event") and m["basis"] != "calculated"}
@@ -148,6 +152,20 @@ class DreamReview:
         data = {"原话": [{"id": m["id"], "time": TurnBatchMemoryReviewer._format_timestamp(m["created_at"]),
                          "text": m["content"]} for m in originals.values()],
                 "对象": objects, "已有经历和认知": facts}
+        if older_ids:
+            # Read-only context: neither new write targets nor additional citable messages.
+            evolution = statement_evolution(conn, owner, originals.keys() & set(older_ids), cutoff)
+            if evolution:
+                for ref in facts.keys() & evolution["beliefs"].keys():
+                    belief = evolution["beliefs"].pop(ref)
+                    facts[ref]["sources"] = belief["sources"]
+                    if "replaces" in belief:
+                        facts[ref]["replaces"] = belief["replaces"]
+                if "later_statements" in evolution:
+                    evolution["later_statements"] = [s for s in evolution["later_statements"]
+                                                     if int(s["ref"][4:]) not in originals]
+                if evolution["beliefs"] or evolution.get("later_statements") or evolution.get("truncated"):
+                    data["原话的认知演化"] = evolution
         metrics = self._empty_metrics()
         metrics["messages"] = len(messages)
         if not originals:

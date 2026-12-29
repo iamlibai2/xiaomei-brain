@@ -16,6 +16,8 @@ from .sources import VISIBLE_TOOL
 MAX_REFS = 8
 _MAX_SOURCES = 8
 _MAX_TEXT = 1600
+_MAX_VERSION_ROWS = 64
+_MAX_BELIEFS = 24
 _REF = re.compile(r"(m[01]:)?([1-9][0-9]{0,18})")
 
 
@@ -306,21 +308,140 @@ def read_evidence(conn: sqlite3.Connection, person_id: str, session_id: str, ref
     for item in results.values():
         if not item["sources"]:
             item["note"] = "未找到可回查的原始证据，不能据此确认原话。"
-    return {"memories": list(results.values())}
+    response = {"memories": list(results.values())}
+    if owner:
+        ids = {int(s["ref"][4:]) for item in results.values() for s in item["sources"]
+               if s["source"] == "person" and "purpose" not in s}
+        evolution = statement_evolution(conn, MemoryScope.from_key(owner), ids,
+                                        params["now"], person_id=person_id)
+        if evolution:
+            response["evolution"] = evolution
+    return response
+
+
+_VERSIONS = f"""
+    SELECT id, 'm0:' || id AS ref, memory_uid AS uid, state, basis, nature, content, aspect
+    FROM memories0 WHERE scope_type='person' AND scope_id=:owner
+      AND nature IN ('belief','event') AND {_SHORT}
+    UNION ALL
+    SELECT id, 'm1:' || id, memory_uid, state, basis, nature, content, aspect
+    FROM memories WHERE scope_type='person' AND scope_id=:owner
+      AND nature IN ('belief','event') AND {_LONG}
+"""
+
+
+def _statement_versions(conn, owner, ids, now):
+    """Seed from every belief citing the statement, including historical ones.
+
+    Follow only recorded forward revisions. A shared message does not make
+    two claims equivalent, nor does it grant access to a different owner.
+    """
+    seeds = [(int(mid), f"{tier}:{key}") for mid, tier, key in
+             memories_from_messages(conn, owner, ids)]
+    if not seeds:
+        return []
+    return conn.execute(f"""
+        WITH RECURSIVE versions AS NOT MATERIALIZED ({_VERSIONS}),
+        roots AS (
+            SELECT json_extract(i.value,'$[0]') AS mid, v.uid
+            FROM json_each(:seeds) i JOIN versions v
+              ON v.id=substr(json_extract(i.value,'$[1]'),4)
+             AND v.ref=json_extract(i.value,'$[1]')
+            WHERE v.nature='belief' AND v.basis IS NOT 'calculated'
+        ), walk(uid) AS (
+            SELECT uid FROM roots
+            UNION
+            SELECT n.uid FROM walk w JOIN memory_links l ON l.target_uid=w.uid
+            JOIN versions n ON n.uid=l.source_uid
+            WHERE l.relation IN ('corrects','supersedes')
+              AND n.nature='belief' AND n.basis IS NOT 'calculated'
+        )
+        SELECT v.ref,v.state,v.basis,v.aspect,v.content,r.mid,p.ref AS previous,l.relation
+        FROM walk w JOIN versions v ON v.uid=w.uid
+        LEFT JOIN roots r ON r.uid=v.uid
+        LEFT JOIN memory_links l ON l.source_uid=v.uid
+          AND l.relation IN ('corrects','supersedes') AND l.target_uid IN (SELECT uid FROM walk)
+        LEFT JOIN versions p ON p.uid=l.target_uid
+        ORDER BY l.relation IS NULL AND v.state NOT IN ('corrected','superseded'),
+                 r.mid, v.ref
+        LIMIT {_MAX_VERSION_ROWS + 1}
+    """, dict(owner=owner.id, now=now, seeds=json.dumps(seeds))).fetchall()
+
+
+def statement_evolution(conn, owner: MemoryScope, ids, now, *, person_id="") -> dict:
+    """A read-only projection for already visible original statements.
+
+    Verify each later statement separately. Do not turn a deleted source,
+    a pointer used for pronoun resolution or a reply into new evidence.
+    """
+    if not ids or owner.kind != "person":
+        return {}
+    rows = _statement_versions(conn, owner, ids, now)
+    if not rows:
+        return {}
+    partial = len(rows) > _MAX_VERSION_ROWS
+    rows = rows[:_MAX_VERSION_ROWS]
+    refs = list(dict.fromkeys(r["ref"] for r in rows))
+    group = owner.id.startswith("conversation:")
+    sources = conn.execute(f"""
+        SELECT l.ref,m.id AS mid,m.user_id,m.role,m.tool_name,m.created_at AS stamp,
+               substr(m.content,1,16384) AS content,l.evidence_type,
+               (SELECT display_name FROM persons WHERE person_id=m.user_id) AS speaker_name
+        {_SOURCES} AND l.evidence_type='message' AND m.role='user' AND m.created_at<=:now
+          AND CASE WHEN json_valid(m.metadata)
+              THEN COALESCE(json_extract(m.metadata,'$.status'),'completed')='completed' END
+        GROUP BY l.ref,m.id ORDER BY m.id DESC
+    """, dict(owner=owner.id, group=group, now=now, refs=json.dumps(refs)))
+    by_ref = {}
+    for source in sources:
+        by_ref.setdefault(source["ref"], {})[source["mid"]] = source
+
+    beliefs, later = {}, {}
+    for row in rows:
+        ref, mid = row["ref"], row["mid"]
+        visible = by_ref.get(ref, {})
+        if not visible or (mid is not None and mid not in visible):
+            continue
+        if ref not in beliefs:
+            if len(beliefs) >= _MAX_BELIEFS:
+                partial = True
+                break
+            text = visible_message_text(row["content"], "user")
+            beliefs[ref] = dict(state=row["state"], basis=row["basis"], aspect=row["aspect"],
+                                content=text[:300], sources=[])
+            partial |= len(text) > 300
+        item = beliefs[ref]
+        if row["previous"] in by_ref:
+            item.setdefault("replaces", {})[row["previous"]] = row["relation"]
+        if mid is not None:
+            key = f"msg:{mid}"
+            if key not in item["sources"]:
+                item["sources"].append(key)
+        elif not item["sources"]:
+            source = next(iter(visible.values()))
+            key = f"msg:{source['mid']}"
+            item["sources"].append(key)
+            if key not in later and source["mid"] not in ids:
+                if len(later) >= _MAX_SOURCES:
+                    partial = True
+                    continue
+                entry = _project(source, group=group, person_id=person_id, limit=600)
+                if entry:
+                    later[key] = entry
+    if not beliefs:
+        return {}
+    result = {"beliefs": beliefs}
+    if later:
+        result["later_statements"] = list(later.values())
+    if partial:
+        result["truncated"] = True
+    return result
 
 
 def _collect_changes(conn: sqlite3.Connection, params: dict, results: dict) -> None:
     """One hop, by stable identity. Return references, never copy a related message."""
     rows = conn.execute(f"""
-        WITH versions AS NOT MATERIALIZED (
-            SELECT id, 'm0:' || id AS ref, memory_uid AS uid, state, basis, nature
-            FROM memories0 WHERE scope_type='person' AND scope_id=:owner
-              AND nature IN ('belief','event') AND {_SHORT}
-            UNION ALL
-            SELECT id, 'm1:' || id, memory_uid, state, basis, nature
-            FROM memories WHERE scope_type='person' AND scope_id=:owner
-              AND nature IN ('belief','event') AND {_LONG}
-        )
+        WITH versions AS NOT MATERIALIZED ({_VERSIONS})
         SELECT v.ref, v.nature, v.state, v.basis, l.relation, n.ref AS other, v.uid=l.source_uid AS is_new
         FROM json_each(:refs) q JOIN versions v ON v.id=substr(q.value,4) AND v.ref=q.value
         LEFT JOIN memory_links l ON (l.source_uid=v.uid OR l.target_uid=v.uid)

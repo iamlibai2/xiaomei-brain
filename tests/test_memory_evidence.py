@@ -49,6 +49,35 @@ def lookup(registry, *refs, person="alice", session="new"):
     return {m["ref"]: m for m in json.loads(output)["memories"]}
 
 
+def test_evidence_follows_multiple_revisions_across_promotion(case):
+    db, _, service, registry = case
+    service.long_term._embed_batch = Mock(return_value=[])
+    for i, (text, relation) in enumerate([("约周一", ""), ("更正为周二", "corrects"),
+                                          ("改期到周五", "supersedes")], 1):
+        mid = db.log("old", "user", text, "alice")
+        previous = service.short_term.get_active(i - 1) if i > 1 else None
+        action = dict(id="v", nature="belief", basis="stated", aspect="日期", subject="复诊",
+                      content=f"复诊{text}", evidence=["person"], evidence_turn_ids=["t"],
+                      quote=text, importance=0.9)
+        ref = f"m0:{i-1}"
+        assert service.form_actions(
+            [action], source="turn_batch_review", user_id="alice", session_id="old",
+            review_messages=[db.get_user_message(mid, "old")],
+            evidence_by_turn={"t": (("person", str(mid)),)},
+            review_candidates={ref: previous} if previous else {},
+            changes=[dict(old=ref, new="v", relation=relation)] if previous else [])
+    assert service.consolidate_for_dream()["created"] == 1
+    with bind_tool_execution(tool_call_id="c", tool_name="memory_evidence", arguments={},
+                             artifact_callback=None, person_id="alice", session_id="new"):
+        result = json.loads(registry.execute("memory_evidence", refs=["m0:1"]))
+    versions = result["evolution"]["beliefs"]
+    assert versions["m0:1"]["state"] == "corrected"
+    assert versions["m0:2"]["replaces"] == {"m0:1": "corrects"}
+    assert versions["m1:1"]["replaces"] == {"m0:2": "supersedes"}
+    assert versions["m1:1"]["state"] == "current"
+    assert {s["text"] for s in result["evolution"]["later_statements"]} == {"更正为周二", "改期到周五"}
+
+
 def test_private_speaker_follows_original_message_not_the_subject(case):
     db, people, service, registry = case
     quote = "小林说他已经确认了，我刚跟场馆复核。"

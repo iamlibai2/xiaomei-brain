@@ -10,7 +10,9 @@ import pytest
 from xiaomei_brain.base.sqlite_store import SQLiteStore
 from xiaomei_brain.consciousness.dream.dream0 import Dream0
 from xiaomei_brain.consciousness.dream.dream1 import Dream1
+from xiaomei_brain.consciousness.dream.review import DreamReview
 from xiaomei_brain.memory.conversation_db import ConversationDB
+from xiaomei_brain.memory.evidence import read_evidence
 from xiaomei_brain.memory.formation import MemoryFormationService
 from xiaomei_brain.memory.longterm import LongTermMemory
 from xiaomei_brain.memory.short_term import ShortTermMemoryStore
@@ -113,3 +115,43 @@ def test_failed_review_does_not_consume_cursor_or_prevent_maintenance(case):
     report = dream.run(cutoff=time.time())
     assert report.errors == 1 and report.memories_consolidated == 1
     assert db.get_memory_review_checkpoint("alice", "a", review_type="dream0")["last_message_id"] == 0
+
+
+def test_shared_statement_follows_revisions_outside_focus_without_expanding_authority(case):
+    db, extractor = case
+    formation = extractor.formation_service
+    conn = db._get_conn()
+    original = db.log("a", "user", "R7配专用箱，检修约周一。", "alice")
+    args = dict(nature="belief", basis="stated", evidence=["person"], evidence_turn_ids=["a"])
+    formation.form_actions([
+        dict(args, subject_id="s:1", subject="东区设备R7", aspect="包装", content="R7配专用箱"),
+        dict(args, subject="检修", aspect="时间", content="检修约周一"),
+    ], source="turn_batch_review", session_id="a", user_id="alice",
+        evidence_by_turn={"a": (("person", str(original)),)},
+        review_messages=[db.get_user_message(original, "a")])
+    update = db.log("b", "user", "检修改到周三。", "alice")
+    llm = Mock()
+    review = DreamReview(llm, formation)
+    change = dict(subject_id="s:2", aspect="时间", supersedes="m0:3", content="检修改到周三",
+                  message_id=update, quote="检修改到周三")
+    llm.chat.return_value = reply([change])
+    assert review.check(time.time())[0]["revised"] == 1
+    recent = db.log("a", "user", "帮我看看R7的包装。", "alice")
+    llm.chat.return_value = reply([dict(change, subject_id="s:1", supersedes=None)])
+    result = review.explore(time.time(), "alice", [1], [recent])
+    data = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+    assert result["rejected"] == 1 and result["written"] == 0
+    assert update not in {m["id"] for m in data["原话"]}
+    assert data["已有经历和认知"]["m0:2"]["state"] == "current"
+    dream = data["原话的认知演化"]
+    assert dream["beliefs"]["m0:3"]["state"] == "superseded"
+    assert dream["beliefs"]["m0:4"]["replaces"] == {"m0:3": "supersedes"}
+    assert [s["text"] for s in dream["later_statements"]] == ["检修改到周三。"]
+    lookup = read_evidence(conn, "alice", "a", ["m0:2"])
+    assert lookup["evolution"]["beliefs"]["m0:2"]["state"] == "current"
+    assert lookup["evolution"]["beliefs"]["m0:4"] == dream["beliefs"]["m0:4"]
+    assert "evolution" not in read_evidence(conn, "bob", "c", ["m0:2"])
+    conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='b'")
+    after = read_evidence(conn, "alice", "a", ["m0:2"])["evolution"]
+    assert "m0:4" not in after["beliefs"] and "later_statements" not in after
+    assert after["beliefs"]["m0:3"]["state"] == "superseded"
