@@ -140,6 +140,25 @@ _SOURCES = f"""
 """
 
 
+def document_backed_refs(conn, owner: MemoryScope, refs, now) -> set[str]:
+    """Verify direct document citations, including those retained after promotion."""
+    if not refs or owner.kind != "person":
+        return set()
+    rows = conn.execute(f"""
+        SELECT DISTINCT l.ref {_SOURCES}
+        AND l.evidence_type='tool_result' AND m.created_at<=:now
+        AND m.tool_name IN ('read_document','history_read','read_workspace_asset')
+        AND CASE WHEN json_valid(m.content) THEN
+            coalesce(json_extract(m.content,'$.error'),'') IN ('',0)
+            AND coalesce(json_extract(m.content,'$.success'),1) <> 0
+            AND (m.tool_name <> 'history_read' OR
+                 json_extract(m.content,'$.source') IN ('resource','artifact','attachment'))
+        END
+    """, dict(owner=owner.id, group=owner.id.startswith("conversation:"), now=now,
+              refs=json.dumps(list(refs))))
+    return {r[0] for r in rows}
+
+
 def shared_messages(conn, owner, refs, now):
     """Only direct evidence, not turns cited to resolve a reference."""
     if not refs:

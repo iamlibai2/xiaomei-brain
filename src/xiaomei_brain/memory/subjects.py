@@ -425,8 +425,20 @@ def ids_for(items: list[dict], owner: MemoryScope) -> list[int]:
     ))
 
 
+def detached_relations(conn, items) -> set[str]:
+    """A retired endpoint must not turn a seeded relationship into a scalar fact."""
+    ids = [m["memory_uid"] for m in items if m.get("memory_uid") and m.get("nature") == "belief"]
+    if not ids:
+        return set()
+    return {row[0] for row in conn.execute("""
+        SELECT memory_uid FROM memory_subjects
+        WHERE role='related' AND memory_uid IN (SELECT value FROM json_each(?))
+        GROUP BY memory_uid HAVING count(*)=count(retired_at)
+    """, (json.dumps(ids),))}
+
+
 def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float,
-            events: bool = False, facets_only: bool = False, bounded: bool = True,
+            events: bool = False, owned_edges=None, bounded: bool = True,
             include_calculated: bool = False) -> list[dict]:
     """Fetch bounded live candidates by object, not by vector rank or current tier."""
     if not ids:
@@ -442,11 +454,11 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
         UNION SELECT l.source_uid, b.sid FROM bound b
               JOIN memory_links l ON l.target_uid=b.uid AND l.relation='supports'
     """ if events else ""
-    # Even after detachment, the old relationship text is not a scalar facet.
-    facets = """AND NOT EXISTS (
-        SELECT 1 FROM memory_subjects r WHERE r.memory_uid=ms.memory_uid
-        AND r.role='related'
-    )""" if facets_only else ""
+    # With a one-hop limit, keep the neighbour's own verified relationships,
+    # not incoming links from other objects or text from a detached relation.
+    facets = """AND (ms.memory_uid IN (SELECT value FROM json_each(:edges)) OR ms.memory_uid NOT IN (
+        SELECT memory_uid FROM memory_subjects WHERE role='related'
+    ))""" if owned_edges is not None else ""
     rows = conn.execute(f"""
         WITH bound(uid,sid) AS (
             SELECT ms.memory_uid,s.id FROM json_each(:ids) i JOIN subjects s ON s.id=i.value
@@ -467,7 +479,8 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
             FROM ranked WHERE NOT :bounded OR pos<=32 GROUP BY id
         ) r ON r.id=m.id
     """, dict(scope=owner.kind, owner=owner.id, ids=json.dumps(ids),
-              now=now, events=events, bounded=bounded, include_calculated=include_calculated))
+              edges=json.dumps(list(owned_edges or ())), now=now, events=events,
+              bounded=bounded, include_calculated=include_calculated))
     return [dict(r) for r in rows]
 
 

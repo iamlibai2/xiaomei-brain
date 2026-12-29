@@ -567,17 +567,17 @@ def test_alias_window_balances_two_orders_without_vectors_or_a_second_hop(case):
     service.long_term._embed_batch.reset_mock()
     query = "阿槐两单的数量和单价分别多少，152米怎么回事？"
     short, long = store.complete_window([], [], query, person_id="alice")
-    assert len(short) == 14  # eligible candidates; token budgeting is done at render time
+    assert len(short) == 15  # includes the carrier relationship, not the carrier's address
     assert {1, 4, 6, 9} <= {m["id"] for m in short}
     assert {m["id"] for m in long} == {1, 2}
     si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=short, recalled_memories=long))
     current, old = "\n".join(_render_short_term_memories(si)).split("【历史认知（已失效）】")
     assert "152米" not in current and "149米" in current and "85米" in current
     assert "m0:3" in old and "已纠正" in old and "152米" in old and "m0:9" in old
-    assert "运输队" not in current
-    assert current.count("未展开关联：承运方") == 1
+    assert current.count("南仓屋面板由运输队承运。") == 1
+    assert "未展开关联：承运方" not in current and "运输队地址" not in current
     pivot = f's:{subjects.subject_ids(db._get_conn(), ALICE, "南仓屋面板")[0]}'
-    assert f"subject_ref={pivot}" in current
+    assert pivot in current
     from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
     agent = SimpleNamespace(short_term_memory=store, longterm_memory=service.long_term, user_id="alice")
     lookup = create_memory_search_tools(agent)[0]
@@ -595,10 +595,48 @@ def test_alias_window_balances_two_orders_without_vectors_or_a_second_hop(case):
     candidates = store.recall(query, person_id="alice", session_id="fresh", query_vector=[1., 0.])
     warm, _ = store.complete_window(candidates, [], query, person_id="alice", query_vector=[1., 0.])
     assert {1, 4, 6, 9} <= {m["id"] for m in warm}
-    assert not {7, 8}.intersection(m["id"] for m in warm)
+    assert 7 in {m["id"] for m in warm} and 8 not in {m["id"] for m in warm}
     assert store.complete_window(short, long, query, person_id="bob") == ([], [])
     assert store.complete_window([], [], query, person_id="conversation:room") == ([], [])
     service.long_term._embed_batch.assert_not_called()
+
+
+def test_document_relationship_is_visible_without_traversing_past_its_owner(case):
+    db, service, _ = case
+    store = service.short_term
+    reviewed_turn(case, "show", "开幕展由林岚策划。展馆在东街。", [
+        dict(BELIEF, subject="开幕展", aspect="策划人", related_subject="林岚",
+             quote="开幕展由林岚策划", content="开幕展由林岚策划。"),
+        dict(BELIEF, subject="展馆", aspect="地址", content="展馆在东街。"),
+    ])
+    text = "开幕展在展馆举行。"
+    body = json.dumps({"content": text}, ensure_ascii=False)
+    mid = str(db.log("a", "tool", body, "alice", tool_name="read_document"))
+    selector = f"tool_result:{mid}"
+    result = service.form_actions([
+        dict(BELIEF, subject="开幕展", aspect="场地", related_subject="展馆", basis="observed",
+             importance=0.9, quote=text, content=text, evidence=[selector], evidence_turn_ids=["doc"]),
+    ], source="dream_review", user_id="alice", session_id="a",
+        review_messages=[dict(id=mid, role="tool", content=body)],
+        evidence_by_turn={"doc": ((selector, mid),)})
+    assert len(result) == 1
+
+    def window(query):
+        short, long = store.complete_window([], [], query, person_id="alice")
+        return {m["content"] for m in short + long}
+
+    for promoted in (False, True):
+        if promoted:
+            assert service.consolidate_for_dream()["created"] == 1
+        assert window("林岚") == {"开幕展由林岚策划。", text}
+        assert "展馆在东街。" in window("开幕展")
+        assert "开幕展由林岚策划。" in window("展馆")
+
+    conn = db._get_conn()
+    conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='a'")
+    conn.commit()
+    assert text not in window("林岚")
+    assert "展馆在东街。" not in window("开幕展")
 
 
 def test_branch_hints_ignore_pending_expired_conflicted_and_retracted_edges(case):
@@ -620,9 +658,11 @@ def test_branch_hints_ignore_pending_expired_conflicted_and_retracted_edges(case
     conn.execute("UPDATE memory_subjects SET retired_at=1 WHERE role='related' AND "
                  "memory_uid=(SELECT memory_uid FROM memories0 WHERE id=6)")
     conn.commit()
-    rows, _ = service.short_term.complete_window([], [], "许宁", person_id="alice")
-    assert [r["id"] for r in rows] == [1]
-    assert "未展开" not in subjects.label(rows[0])
+    seeds = [dict(r) for r in conn.execute("SELECT * FROM memories0")]
+    for hits in ([], seeds):
+        rows, _ = service.short_term.complete_window(hits, [], "许宁", person_id="alice")
+        assert [r["id"] for r in rows] == [1]
+        assert "未展开" not in subjects.label(rows[0])
 
 
 def test_two_orders_complete_across_tiers_without_stale_or_unrelated_filler(case):

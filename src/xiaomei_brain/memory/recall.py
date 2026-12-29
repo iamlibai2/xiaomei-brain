@@ -216,14 +216,14 @@ def prioritize(ranked: list[dict]) -> list[dict]:
     return list(ordered.values())
 
 
-def expand(conn, owner, ids, query, items, *, short, now, events=True, facets_only=False,
+def expand(conn, owner, ids, query, items, *, short, now, events=True, owned_edges=None,
            bounded=True, include_calculated=False):
     """Collect other aspects while retaining the original hit metadata and ranks."""
     if not ids:
         return items
     known = {m["memory_uid"] for m in items if m.get("memory_uid")}
     rows = subjects.members(conn, owner, ids, short=short, now=now, events=events,
-                            facets_only=facets_only, bounded=bounded, include_calculated=include_calculated)
+                            owned_edges=owned_edges, bounded=bounded, include_calculated=include_calculated)
     extra = [m for m in rows if m["memory_uid"] not in known]
     incomplete = {m["memory_uid"] for m in rows if m.get("more_facets")}
     if incomplete:
@@ -275,7 +275,7 @@ def object_order(items: list[dict], ids: list[int], query: str, *, seeds=False) 
     return heads + [m for m in ranked if m["id"] not in head_ids]
 
 
-def active_relations(conn, owner, ids, now):
+def _active_edges(conn, owner, ids, now):
     """Incident edges only: no neighbour contents, recursion or semantic search."""
     if not ids:
         return {}
@@ -291,7 +291,7 @@ def active_relations(conn, owner, ids, now):
                 SELECT DISTINCT ms.memory_uid FROM json_each(:ids) i
                 JOIN memory_subjects ms ON ms.subject_id=i.value AND ms.retired_at IS NULL
             )
-            SELECT m.id,m.memory_uid,m.scope_type,m.scope_id,m.nature,m.aspect,
+            SELECT m.id,m.memory_uid,m.scope_type,m.scope_id,m.nature,m.aspect,m.basis,
                    p.subject_id AS src,r.subject_id AS dst
             FROM bound b JOIN {table} m ON m.memory_uid=b.memory_uid
             JOIN memory_subjects p ON p.memory_uid=b.memory_uid AND p.retired_at IS NULL
@@ -300,20 +300,30 @@ def active_relations(conn, owner, ids, now):
             JOIN subjects s ON s.id=p.subject_id AND s.scope_type=m.scope_type AND s.scope_id=m.scope_id
             JOIN subjects t ON t.id=r.subject_id AND t.scope_type=m.scope_type AND t.scope_id=m.scope_id
             WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.nature='belief'
-              AND m.basis='stated' AND m.state='current' AND m.status='active'
+              AND m.basis IN ('stated','observed') AND m.state='current' AND m.status='active'
               AND (m.valid_until IS NULL OR m.valid_until>:now) {verified}
             ORDER BY m.created_at DESC,m.id DESC
         """, dict(ids=json.dumps(list(ids)), scope=owner.kind, owner=owner.id, now=now))
         items = [dict(r) for r in rows]
         excluded = reply_only(conn, items, short=short)
-        edges.update((m["memory_uid"], m) for m in items if m["id"] not in excluded)
+        observed = {evidence.memory_ref(m["id"], short=short): m["memory_uid"]
+                    for m in items if m["basis"] == "observed"}
+        backed = {observed[ref] for ref in evidence.document_backed_refs(conn, owner, observed, now)}
+        edges.update((m["memory_uid"], m) for m in items if m["id"] not in excluded
+                     and (m["basis"] == "stated" or m["memory_uid"] in backed))
     if not edges:
         return {}
     conflicts = {uid for _, uid, _, _, peer, *_ in _connections(conn, list(edges.values()), now) if peer}
+    return {uid: edge for uid, edge in edges.items() if uid not in conflicts}
+
+
+def active_relations(conn, owner, ids, now):
+    return _incident(_active_edges(conn, owner, ids, now), ids)
+
+
+def _incident(edges, ids):
     incident = defaultdict(list)
-    for uid, edge in edges.items():
-        if uid in conflicts:
-            continue
+    for edge in edges.values():
         src, dst, aspect = edge["src"], edge["dst"], edge["aspect"]
         if src in ids:
             incident[src].append((dst, aspect, False))
@@ -322,17 +332,14 @@ def active_relations(conn, owner, ids, now):
     return incident
 
 
-def _neighbours(items, roots, query):
-    """Only explicitly bound, undisputed relationships can introduce objects."""
+def _neighbours(items, roots, query, edges):
+    """Rank only active, unambiguous edges actually present in the root window."""
     ranked = {}
     for item in items:
-        if (item.get("state") != "current" or item.get("disputed")
-                or item.get("basis") != "stated" or not subjects.primary_ref(item)):
+        edge = edges.get(item.get("memory_uid"))
+        if not edge:
             continue
-        related = [s["id"] for s in item["subjects"] if s.get("role") == "related"]
-        if len(related) != 1:
-            continue
-        left, right = subjects.primary_ref(item), related[0]
+        left, right = f's:{edge["src"]}', f's:{edge["dst"]}'
         if (left in roots) == (right in roots):
             continue
         other = right if left in roots else left
@@ -341,14 +348,15 @@ def _neighbours(items, roots, query):
     return sorted(ranked, key=ranked.get, reverse=True)
 
 
-def _hint_branches(conn, owner, selected, roots, neighbours, now):
+def _hint_branches(selected, roots, neighbours, edges):
     """Show only the kinds of unseen links, once per visible first-hop branch."""
     branches = {}
     for item in selected:
         via = item.get("via_relation")
         if via and via in neighbours[:4]:
             branches.setdefault(int(via[2:]), item)
-    incident = active_relations(conn, owner, set(branches), now)
+    shown = {m.get("memory_uid") for m in selected}
+    incident = _incident({uid: e for uid, e in edges.items() if uid not in shown}, branches)
     visible = roots.union(neighbours[:4])
     for sid, edges in incident.items():
         hints = []
@@ -383,7 +391,7 @@ def _history(conn, owner, anchors, recent, permanent, now, *, include_calculated
                 yield old
 
 
-def _window_candidates(items, *, roots, neighbours, query, prior, ambiguous, directed, owner):
+def _window_candidates(items, *, roots, neighbours, owned_edges, query, prior, ambiguous, directed, owner):
     """Round-robin across objects and tiers. Only the renderer knows text cost."""
     branches = defaultdict(list)
     other = []
@@ -397,11 +405,12 @@ def _window_candidates(items, *, roots, neighbours, query, prior, ambiguous, dir
         via = item.get("via_relation")
         previous = prior.get(item.get("memory_uid"), [])
         former = any(obj["id"] in roots for old in previous for obj in old.get("subjects", ()))
-        # A semantic seed can already contain an edge out of a neighbour.
-        # Keep that neighbour's own facts, never follow its unrelated edges.
+        # Vector seeds respect the same boundary as object lookup: showing an
+        # outgoing fact does not make its other endpoint a new branch.
         relation = any(obj.get("role") == "related" for obj in item.get("subjects", ()))
         if relation and not roots.intersection(refs) and not former:
-            continue
+            if item.get("memory_uid") not in owned_edges:
+                continue
         branch = via or primary
         if not former and branch not in selected:
             branch = next((ref for ref in refs if ref in selected), None)
@@ -549,17 +558,18 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         permanent = expand(conn, owner, target, query, permanent, short=False, **opts)
     roots = {f"s:{sid}" for sid in ids}
     neighbours, history = [], []
+    branch_edges, owned_edges = {}, set()
     if person_id and ids:
         subjects.describe(conn, recent + permanent)
         if not ambiguous:
-            # Mark conflicting edges before walking them. Never recurse from a neighbour.
-            relations = [m for m in recent + permanent if any(
-                obj.get("role") == "related" for obj in m.get("subjects", ()))]
-            if relations:
-                follow_beliefs(conn, relations, now=now)
-                neighbours = _neighbours(relations, roots, query)
+            # Traverse from the roots once. Read the neighbours' own claims
+            # (including edges) without traversing to their other endpoints.
+            root_edges = _active_edges(conn, owner, ids, now)
+            neighbours = _neighbours(recent + permanent, roots, query, root_edges)
             linked = [int(ref[2:]) for ref in neighbours[:4]]
-            opts = dict(now=now, facets_only=True, include_calculated=include_calculated)
+            branch_edges = _active_edges(conn, owner, linked, now)
+            owned_edges = {uid for uid, edge in branch_edges.items() if edge["src"] in linked}
+            opts = dict(now=now, owned_edges=owned_edges, include_calculated=include_calculated)
             recent = expand(conn, owner, linked, query, recent, short=True, **opts)
             permanent = expand(conn, owner, linked, query, permanent, short=False, **opts)
             history = list(_history(conn, owner, ids, recent, permanent, now,
@@ -583,16 +593,19 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         prior = defaultdict(list)
         for old in history:
             prior[old["replaced_by"]].append(old)
-        kwargs = dict(roots=roots, neighbours=neighbours, query=query, prior=prior, owner=owner,
+        kwargs = dict(roots=roots, neighbours=neighbours, owned_edges=owned_edges,
+                      query=query, prior=prior, owner=owner,
                       ambiguous=ambiguous, directed=bool(subject_ref))
         candidates = [dict(m, memory_layer="short_term") for m in recent]
         candidates.extend(dict(m, memory_layer="long_term") for m in permanent)
+        detached = subjects.detached_relations(conn, candidates)
+        candidates = [m for m in candidates if m.get("memory_uid") not in detached]
         selected = _window_candidates(candidates, **kwargs)
         if truncated:
             for item in selected:
                 item.setdefault("window_notice", "partial")
         if neighbours:
-            _hint_branches(conn, owner, selected, roots, neighbours, now)
+            _hint_branches(selected, roots, neighbours, branch_edges)
         if (clues is not None and session_id and owner.kind == "person" and ids
                 and not ambiguous and not subject_ref):
             try:
