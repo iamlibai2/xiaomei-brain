@@ -346,8 +346,10 @@ def test_any_keyword_matches_once_per_message_before_paging(case):
     args = dict(query=["周二", "茶歇", "茶歇"], limit=2)
     page = lookup(reg, **args)
     assert [m["ref"] for m in page["messages"]] == [f"msg:{first}", f"msg:{second}"]
+    assert [m["matched_terms"] for m in page["messages"]] == [["周二", "茶歇"]] * 2
     tail = lookup(reg, **args, offset=page["next_offset"])
     assert not tail["has_more"] and tail["messages"][0]["text"] == "周二的会议不变"
+    assert tail["messages"][0]["matched_terms"] == ["周二"]
     answer, = lookup(reg, source="agent", query="茶歇")["messages"]
     assert answer["source"] == "agent" and "周三" in answer["text"]
     assert not lookup(reg, around=answer["ref"])["messages"]
@@ -356,6 +358,19 @@ def test_any_keyword_matches_once_per_message_before_paging(case):
                 {"source": "invalid", "query": "词"}):
         assert reg.execute("history_search", **bad).startswith("Error:")
     assert "error" in lookup(reg, query=["   "])
+
+
+def test_match_reasons_only_use_visible_fields(case):
+    db, _, reg = case
+    db.log("old", "user", "两车运费 860", "alice", metadata={"attachments": [
+        {"name": r"C:\hidden\签收.PDF", "local_path": "private"}]})
+    query = ["hidden", "private", "松栈", "运费", "签收.pdf"]
+    hit, = lookup(reg, query=query)["messages"]
+    assert hit["matched_terms"] == ["运费", "签收.pdf"]
+    assert lookup(reg, query=query)["messages"] == [{"ref": hit["ref"], "seen": True}]
+    db.log("old", "assistant", "<think>不可见</think>第一车", "alice")
+    answer, = lookup(reg, query=["第一车", "不可见"], source="agent")["messages"]
+    assert answer["matched_terms"] == ["第一车"]
 
 
 def test_seen_is_per_turn_and_session_with_explicit_reread(case):

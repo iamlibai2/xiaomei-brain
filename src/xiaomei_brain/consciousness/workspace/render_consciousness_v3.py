@@ -754,7 +754,7 @@ def _memory_ref(mid, *, short: bool = False) -> str:
 
 def _memory_groups(items):
     """Keep the existing context sections, but distinguish meaning from legacy tags."""
-    groups = {"当前认知": [], "尚待核实": [], "相关说法（对照来源）": [], "相关经历": [], "其他记忆": []}
+    groups = {"当前认知": [], "尚待核实": [], "相关说法（对照来源）": [], "联想到的经历": [], "其他记忆": []}
     for item in items:
         if item.get("nature") == "belief":
             pending = (item.get("disputed") or item.get("state") == "pending"
@@ -762,7 +762,7 @@ def _memory_groups(items):
             group = "相关说法（对照来源）" if item.get("compare") else "当前认知"
             groups["尚待核实" if pending else group].append(item)
         elif item.get("nature") == "event":
-            groups["相关经历"].append(item)
+            groups["联想到的经历"].append(item)
         else:
             groups["其他记忆"].append(item)
     if len(groups["其他记忆"]) == len(items):
@@ -775,7 +775,7 @@ def _meaning_label(item):
 
     identity = label(item)
     if item.get("nature") == "event":
-        return "当时的经历" + (f" · 对象 {identity}" if identity else "")
+        return "当时的经历 · " + (f"对象 {identity}" if identity else "未关联对象")
     if item.get("nature") != "belief":
         return item.get("kind") or ""
     basis = {"stated": "对方告知", "observed": "观察", "calculated": "计算",
@@ -916,7 +916,7 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
         if is_event and targets and targets <= selected.keys():
             if len(targets) > 1 or any(item["content"] == selected[uid] for uid in targets):
                 continue
-        heading = "【相关经历】" if is_event else ""
+        heading = "【联想到的经历】相似不代表同一事项，是否适用于本次需结合上下文判断。" if is_event else ""
         line = f"- {ref_for(item)}[{detail(item)}；{_format_memory_time(item)}] {item['content']}"
         add("events" if is_event else "other", heading, line, item)
 
@@ -958,7 +958,7 @@ def _render_relation_chains(si) -> list[str]:
 
     lines = [
         "\n<记忆关联链>",
-        "以下记忆与当前对话存在语义关联（因果/时序等），可帮助你理解上下文脉络：",
+        "以下关系发生在记忆之间，不代表这些事实都属于当前事项：",
     ]
     for c in chains:
         content = c.get("content", "")

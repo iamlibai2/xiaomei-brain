@@ -657,7 +657,7 @@ def episode_lines(episodes, *, budget, shown=None):
 
     if not episodes:
         return []
-    lines = ["【尚未归纳的相关经历】可能补充或修正上面的认知；同一原话不代表同一对象。"]
+    lines = ["【尚未归纳的经历线索】可能补充或修正上面的认知；同一原话不代表同一对象。"]
     pointer = "未展开经历（memory_evidence）："
     remaining = budget - estimate_tokens(lines[0]) - 2
     pending = []

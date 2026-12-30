@@ -69,7 +69,7 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
         name="memory_search",
         description=(
             "通用的'想一想'工具。当你对一件事不确定、记不清、或者需要回忆相关经验时使用。"
-            "不是简单关键词搜索——会从当前线索扩散激活，找到关联记忆。"
+            "根据线索找候选记忆，可能包含相似但属于其他对象的经历。"
             "跨短期和长期查询。要了解未展开的关联，保留问题 query，用提示的 subject_ref（如 s:3）"
             "查询该对象和它的直接关联；可沿新线索继续，不必重复查询同一对象。"
             "更多结果按提示传 offset。用 memory_evidence 查关联证据；没有记忆编号时可用 history_search 回查对话。"
@@ -152,7 +152,7 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
             return "发生时间未知"
         offset = max(0, int(offset))
         page = rows[offset:offset + 20]
-        lines = [f"「{query}」相关的记忆（共 {len(rows)} 条）："]
+        lines = [f"「{query}」检索到的候选记忆（共 {len(rows)} 条）："]
         if any(m.get("window_notice") == "ambiguous" for m in rows):
             lines.append("同名对象，不能合并，先核实所指对象。")
         if any(m.get("window_notice") == "partial" for m in rows):
@@ -166,7 +166,7 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
                 kind = "尚待核实" if (m.get("disputed") or m.get("state") == "pending"
                                      or m.get("basis") == "inferred") else "当前认知"
             elif m.get("nature") == "event":
-                kind = "相关经历，非现状"
+                kind = "经历，非现状" if m.get("subjects") else "经历，非现状 · 未关联对象"
             topic = " · ".join(filter(None, [label(m), m.get("aspect")]))
             lines.append(f"- [{ref}] [{kind}] [{time_label(m)}] {topic} {m['content']}")
             for old in m.get("previous", ()):

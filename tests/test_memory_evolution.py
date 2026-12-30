@@ -2109,7 +2109,7 @@ def test_pending_belief_survives_promotion_until_confirmation(case):
     si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=recent, recalled_memories=long))
     rendered = "\n".join(_render_longterm_memories(si))
     assert "尚待核实" in rendered and "m1:1" in rendered and "对方告知" in rendered
-    assert "相关经历" in "\n".join(_render_short_term_memories(si))
+    assert "联想到的经历" in "\n".join(_render_short_term_memories(si))
     turn(db, "2", "签字单确认78米。")
     service.form_actions([dict(BELIEF, aspect="数量", content="签字单确认78米。")], turn_id="2", **args)
     r = review_changes(case, [dict(old="m1:1", new="m0:3", relation="supersedes")])
@@ -2118,7 +2118,7 @@ def test_pending_belief_survives_promotion_until_confirmation(case):
     assert [m["id"] for m in recent] == [3, 1] and not long
     si.memory.short_term_memories = recent
     text = "\n".join(_render_short_term_memories(si))
-    assert text.index("当前认知") < text.index("相关经历")
+    assert text.index("当前认知") < text.index("联想到的经历")
     assert "尚待核实" not in text and "78米" in text and "客户甲项目A本批" in text
 
 
@@ -2158,6 +2158,7 @@ def test_object_and_aspect_rank_a_concise_conclusion_and_reject_self_citations(c
 
 
 def test_unbound_episodes_survive_focused_recall_without_binding_or_crossing_scopes(case):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_short_term_memories
     from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
 
     db, service, _ = case
@@ -2184,10 +2185,15 @@ def test_unbound_episodes_survive_focused_recall_without_binding_or_crossing_sco
     assert all(not m["subjects"] for m in seeds[1:])
     short, _ = store.complete_window(seeds, [], query, person_id="alice")
     assert sorted(m["id"] for m in short) == [1, 2, 3, 4, 6, 7]
+    si = SimpleNamespace(memory=SimpleNamespace(short_term_memories=short))
+    view = "\n".join(_render_short_term_memories(si))
+    assert "联想到的经历" in view and view.count("未关联对象") == 2
+    assert "春季影展" in view and "东方剧院" in view
     tool = create_memory_search_tools(SimpleNamespace(
         short_term_memory=store, longterm_memory=service.long_term, user_id="alice"))[0]
     result = tool.execute(query=query, top_k=3)
-    assert "东方剧院" in result and "五月初" in result and "相关经历" in result
+    assert "东方剧院" in result and "五月初" in result
+    assert "候选记忆" in result and "经历，非现状 · 未关联对象" in result
     direct = tool.execute(query=query, subject_ref="s:1")
     assert "尚待核实" in direct and "东方剧院" not in direct and "五月初" not in direct
     empty = subjects.identify(store._get_conn(), ALICE, "冬季影展", create=True)
