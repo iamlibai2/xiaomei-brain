@@ -275,108 +275,47 @@ def _fact(case, aspect, content, *, subject="东区设备R7", session="b", owner
     ))
 
 
-def _syntheses(*items):
-    return SimpleNamespace(content=json.dumps({"syntheses": items}, ensure_ascii=False))
+def test_dream1_no_longer_generates_object_syntheses(case):
+    db, extractor = case
+    _fact(case, "用途", "R7负责监测")
+    llm = Mock()
+    dream = _reflector(extractor, llm)
+    report = dream.run(Dream0Report(time.time()))
+    assert not report.errors and [stage.name for stage in report.stages] == ["experience"]
+    dream._synthesise.assert_called_once()
+    dream._extract_patterns.assert_called_once()
+    llm.chat.assert_not_called()
+    assert not db._get_conn().execute("SELECT 1 FROM memories0 WHERE belief_level='synthesis'").fetchone()
 
 
-def test_dream_synthesis_across_sessions_and_tiers_is_private_and_not_recalled(case):
+def test_dream2_focus_has_direct_scoped_facts_from_both_tiers_only(case):
+    from xiaomei_brain.memory.synthesis import focus_material
+
     db, extractor = case
     formation = extractor.formation_service
     assert formation.consolidate_for_dream()["consolidated"] == 1
-    purpose = _fact(case, "用途", "R7负责监测")
+    _fact(case, "用途", "R7负责监测")
     _fact(case, "归属", "R7属于别人的项目", owner="bob", session="c")
     _fact(case, "归属", "群里另有安排", owner="conversation:room", session="g")
     _fact(case, "自述", "我猜在北区", role="assistant")
     _fact(case, "试算", "预计耗电", basis="calculated")
-    inference = _fact(case, "推断", "应该可靠", basis="inferred")
-    llm = Mock()
-    item = dict(subject_id="s:1", aspect="分工", content="东区有R7承担监测。", state="current",
-                supports=["m0:2", "m1:1"])
-    llm.chat.return_value = _syntheses(item, item, dict(item, aspect="越权", supports=["m0:2", "m0:3"]))
-    dream = _reflector(extractor, llm)
-    stage = next(s for s in dream.run(Dream0Report(time.time())).stages if s.name == "synthesis")
-    assert stage.metrics == dict(subjects=1, facts=2, calls=1, written=1, duplicates=1, rejected=1)
-    assert "东区" not in str(stage)
-    data = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
-    assert set(data["具体认知"]) == {"m0:2", "m1:1"}
-    assert not data["材料因预算省略"]
-    assert "T" in data["具体认知"]["m1:1"]["since"]
-    conn = db._get_conn()
-    record, = conn.execute("SELECT * FROM memories0 WHERE belief_level='synthesis'")
-    assert (record["nature"], record["basis"], record["status"], record["scope_id"]) == (
-        "belief", "inferred", "staged", "alice")
-    assert subjects.endpoints(conn, record["memory_uid"]) == (1, None)
-    recalled = formation.short_term.recall("东区设备R7", person_id="alice")
-    assert {m["id"] for m in recalled} == {purpose, inference}
-    conn.execute("UPDATE memories0 SET importance=0.95 WHERE id=2")
-    conn.commit()
-    formation.consolidate_for_dream()
-    linked = conn.execute("""
-        SELECT m.id FROM memory_links l JOIN memories m ON m.memory_uid=l.source_uid
-        WHERE l.target_uid=? AND l.relation='supports' ORDER BY m.id
-    """, (record["memory_uid"],))
-    assert [r[0] for r in linked] == [1, 2]
-    assert not dream.run(Dream0Report(time.time())).errors
-    llm.chat.assert_called_once()
-
-
-def test_synthesis_needs_the_edge_and_does_not_attach_neighbour_to_parent(case):
-    db, extractor = case
-    _fact(case, "部件", "R7有探头甲", related="探头甲")
+    _fact(case, "推断", "应该可靠", basis="inferred")
+    edge = _fact(case, "部件", "R7有探头甲", related="探头甲")
     _fact(case, "检查", "探头甲已检测", subject="探头甲")
-    _fact(case, "投用", "探头甲何时投用待定", subject="探头甲", state="pending")
-    llm = Mock()
-    item = dict(subject_id="s:1", aspect="检查", content="R7的探头已检测", state="current",
-                supports=["m0:2", "m0:3"])
-    llm.chat.return_value = _syntheses(
-        item, dict(item, supports=["m0:1", "m0:3"]),
-        dict(item, aspect="进度", supports=["m0:2", "m0:4"]),
-        dict(item, aspect="投用", content="R7的探头何时投用待定", state="pending",
-             supports=["m0:2", "m0:4"]),
-    )
-    dream = _reflector(extractor, llm)
-    report = dream.run(Dream0Report(time.time()))
-    stage = next(s for s in report.stages if s.name == "synthesis")
-    assert stage.metrics["written"] == stage.metrics["rejected"] == 2
+    pending = _fact(case, "投用", "R7何时投用待定", state="pending")
     conn = db._get_conn()
-    assert {r[0] for r in conn.execute("SELECT state FROM memories0 WHERE status='staged'")} == {
-        "current", "pending"}
-    facts = subjects.members(conn, MemoryScope.from_key("alice"), [1], short=True,
-                             now=time.time(), events=True)
-    assert {f["id"] for f in facts} == {1, 2}
-    probe = dict(conn.execute("SELECT * FROM memories0 WHERE id=3").fetchone())
-    subjects.describe(conn, [probe])
-    assert subjects.primary_ref(probe) == "s:2"
-    assert not dream.run(Dream0Report(time.time())).errors
-    llm.chat.assert_called_once()
-
-
-def test_synthesis_rechecks_sources_and_skips_unchanged_inputs_after_empty_result(case):
-    db, extractor = case
-    llm = Mock()
-    dream = _reflector(extractor, llm)
-    assert not dream.run(Dream0Report(time.time())).errors
-    llm.chat.assert_not_called()
-    _fact(case, "用途", "R7负责监测")
-    conn = db._get_conn()
-
-    def withdraw(**kwargs):
-        assert not extractor.formation_service.short_term._get_conn().in_transaction
-        conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='b'")
-        conn.commit()
-        return _syntheses(dict(subject_id="s:1", aspect="分工", content="东区有R7承担监测。",
-                               state="current", supports=["m0:1", "m0:2"]))
-
-    llm.chat.side_effect = withdraw
-    report = dream.run(Dream0Report(time.time()))
-    assert report.errors == 1 and dream._synthesise.called
-    assert not conn.execute("SELECT 1 FROM memories0 WHERE status='staged'").fetchone()
-    conn.execute("UPDATE conversation_sessions SET deleted_at=NULL WHERE session_id='b'")
+    owner = MemoryScope.from_key("alice")
+    focus, = subjects.identities(conn, owner, [1])
+    data = focus_material(conn, owner, focus)
+    assert data["本次对象"]["name"] == "东区设备R7"
+    facts = data["直接关联的已有认知（仅供查找，须核对原始依据）"]
+    assert set(facts) == {"m1:1", "m0:2", f"m0:{edge}", f"m0:{pending}"}
+    assert facts[f"m0:{pending}"]["state"] == "pending"
+    assert facts[f"m0:{edge}"]["subjects"][1]["name"] == "探头甲"
+    assert "探头甲已检测" not in str(data) and not data["材料因预算省略"]
+    conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='b'")
     conn.commit()
-    llm.chat.side_effect = [_syntheses()]
-    assert not dream.run(Dream0Report(time.time())).errors
-    assert not dream.run(Dream0Report(time.time())).errors
-    assert llm.chat.call_count == 2
+    assert "R7负责监测" not in str(focus_material(conn, owner, focus))
 
 
 def _method(origin, key, quote, **fields):

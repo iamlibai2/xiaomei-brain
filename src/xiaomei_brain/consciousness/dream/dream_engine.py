@@ -1,4 +1,4 @@
-"""DreamEngine: coordinate deterministic Dream0 and generative Dream1."""
+"""DreamEngine: coordinate review, free dreaming and grounded synthesis."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any
 
 from .dream0 import Dream0, Dream0Report, DreamStageResult
 from .dream1 import Dream1, Dream1Report
+from .dream2 import Dream2
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,9 @@ class DreamEngine:
             extractor=extractor,
             exp_stream=exp_stream,
         )
+        self.dream2 = Dream2(
+            llm, registry=getattr(getattr(consciousness, "agent", None), "_registry", None),
+        )
 
     def run(self) -> DreamReport:
         started_at = time.time()
@@ -114,8 +118,26 @@ class DreamEngine:
         )
 
         report = self._combine(dream0_report, dream1_report)
+        formation = getattr(self.extractor, "formation_service", None)
+        db = getattr(formation, "conversation_db", None)
+        if db is not None and self.llm is not None:
+            try:
+                metrics = self.dream2.review(db, cutoff, long_term=self.ltm)
+                stage = DreamStageResult(
+                    "dream2", "自主回忆与综合认知", "completed" if metrics else "skipped",
+                    (f"回查 {metrics['sources']} 份依据，暂存 {metrics['written']} 条综合认知，"
+                     f"未采纳 {metrics['rejected']} 条") if metrics else "没有待回顾的新材料",
+                    metrics=metrics or {},
+                )
+            except Exception as exc:
+                stage = DreamStageResult(
+                    "dream2", "自主回忆与综合认知", "failed", "本轮自主回忆未完成",
+                    error=type(exc).__name__,
+                )
+            report.stages.append(stage)
+            logger.info("[Dream2] %s metrics=%s error=%s", stage.status, stage.metrics, stage.error)
         report.elapsed_seconds = time.time() - started_at
-        report.errors = dream0_report.errors + dream1_report.errors
+        report.errors = sum(stage.status == "failed" for stage in report.stages)
 
         if not report.summary:
             report.summary = str(
