@@ -56,6 +56,7 @@ _SECTION_METADATA: dict[str, SectionMetadata] = {
     "workspace_context": SectionMetadata("src/xiaomei_brain/workspaces/context_service.py", "render_workspace_context", "conditional", "当前会话关联了 Workspace 上下文。"),
     "focused_workspace": SectionMetadata("src/xiaomei_brain/workspaces/context_service.py", "render_workspace_context", "conditional", "本轮聚焦了一个 Workspace。"),
     "ability_discovery": SectionMetadata("src/xiaomei_brain/agent/render_execution_context.py", "render_execution_context", "conditional", "本轮提供了能力、Skill 与工具发现入口。"),
+    "工作复核": SectionMetadata("src/xiaomei_brain/agent/render_execution_context.py", "render_execution_context", "always", "交付前根据错误的实际影响，独立复核判断与最终成果。"),
     "explicit_workspace_files": SectionMetadata("src/xiaomei_brain/agent/render_execution_context.py", "_render_explicit_workspace_files", "conditional", "用户输入明确引用了 Workspace 文件。"),
     "group_observations": SectionMetadata("src/xiaomei_brain/agent/render_execution_context.py", "_render_group_observations", "conditional", "本轮存在待处理的群聊观察。"),
     "用户明确选择的工作方式": SectionMetadata("src/xiaomei_brain/agent/invocations.py", "render_invocation_context", "conditional", "用户在输入框中明确选择了 Skill、能力或 Process。"),

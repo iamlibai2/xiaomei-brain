@@ -54,3 +54,21 @@ def test_execution_prompt_sections_use_same_policy():
     execution_module._append_section(agent, rendered, "assignment", "ASSIGNMENT")
 
     assert rendered == ["ASSIGNMENT"]
+
+
+def test_work_review_is_in_system_context_without_a_user_reminder():
+    from xiaomei_brain.llm.prompt_analysis import analyze_prompt_trace
+
+    agent = SimpleNamespace()
+    request = "把这批货的结算单发给我。"
+    rendered = execution_module.render_execution_context(agent, request)
+    messages = execution_module.append_system_context(
+        [{"role": "user", "content": request}], rendered,
+    )
+
+    assert messages[0]["role"] == "system"
+    assert messages[0]["content"].count("<工作复核>") == 1
+    assert "交付前应独立复核" in messages[0]["content"]
+    assert messages[1:] == [{"role": "user", "content": request}]
+    sections = analyze_prompt_trace({"request": {"messages": messages}})["sections"]
+    assert any(s["key"] == "工作复核" and s["symbol"] == "render_execution_context" for s in sections)

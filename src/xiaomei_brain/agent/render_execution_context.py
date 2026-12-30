@@ -45,6 +45,9 @@ always part of the universal core. Never infer that discover is unavailable from
 an earlier assistant reply or from the absence of a domain tool. If the user
 explicitly asks you to discover available abilities, call discover.
 </ability_discovery>"""
+_WORK_REVIEW_PROMPT = """<工作复核>
+对于自己负责完成的工作，交付前应独立复核。既要检查自己的理解、判断和计算是否正确，也要检查最终形成的工作成果是否准确体现了这些结果。根据错误可能造成的实际影响决定复核深度，发现问题主动修正。已经确认结果正确、能够正常使用，就及时交付，不必为了追求完美而扩大工作范围。
+</工作复核>"""
 
 
 def render_execution_context(agent: Any, user_input: str) -> str:
@@ -101,6 +104,7 @@ def render_execution_context(agent: Any, user_input: str) -> str:
         session_id=str(getattr(agent, "session_id", "") or ""),
         include_agent_scope=False,
     ))
+    _append_section(agent, parts, "work_review", _WORK_REVIEW_PROMPT)
     return "\n\n".join(parts)
 
 
