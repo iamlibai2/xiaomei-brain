@@ -60,6 +60,64 @@ def reply(actions=(), explore=()):
     return SimpleNamespace(content=json.dumps(dict(actions=actions, explore=explore)))
 
 
+def test_dream0_recent_first_preserves_gaps_across_sessions_and_restart(case):
+    db, extractor = case
+    llm = Mock()
+    llm.chat.return_value = reply()
+    review = DreamReview(llm, extractor.formation_service)
+    old = [1] + [db.log("a", "user", f"积压{i}", "alice") for i in range(39)]
+    recent = [db.log("a", "user", f"进展{i}", "alice") for i in range(17)]
+    recent.append(db.log("b", "user", "另一会话的新信息", "alice"))
+    # Split at an actual persisted turn. On Windows adjacent inserts can
+    # share one wall-clock tick, while ConversationDB orders them strictly.
+    cutoff = db.get_message_created_at(recent[-1], "b")
+    later = db.log("a", "user", "下次再看", "alice")
+    assert db.get_message_created_at(later, "a") > cutoff
+
+    def checked():
+        return [m["id"] for m in json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])["原话"]]
+
+    review.check(cutoff)
+    assert checked() == old[:6] + recent
+    cursor = db.get_memory_review_checkpoint("alice", "a", review_type="dream0")
+    assert cursor["last_message_id"] == old[5] and cursor["reviewed_turn_count"] == 6
+    assert db.get_memory_review_checkpoint("alice", "b", review_type="dream0")["last_message_id"] == recent[-1]
+    review = DreamReview(llm, extractor.formation_service)
+    review.check(time.time())
+    assert checked() == old[6:29] + [later]
+    review.check(time.time())
+    assert checked() == old[29:]
+    assert review.check(time.time()) == (None, None)
+    cursor = db.get_memory_review_checkpoint("alice", "a", review_type="dream0")
+    assert cursor["last_message_id"] == later and cursor["reviewed_turn_count"] == 58
+    assert not db._get_conn().execute("SELECT * FROM dream0_ahead").fetchall()
+
+
+def test_dream0_rotates_without_mixing_owners_or_advancing_on_failure(case):
+    db, extractor = case
+    llm = Mock()
+    llm.chat.side_effect = [TimeoutError(), reply(), reply(), reply(), reply(), reply()]
+    review = DreamReview(llm, extractor.formation_service)
+    waiting = db.log("c", "user", "另一人的旧信息", "bob")
+    latest = db.log("b", "user", "刚才的进展", "alice")
+    with pytest.raises(TimeoutError):
+        review.check(time.time())
+    assert not db._get_conn().execute("SELECT * FROM dream_visits").fetchall()
+
+    def check():
+        review.check(time.time())
+        data = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+        return [m["id"] for m in data["原话"]]
+
+    assert check() == [1, latest]
+    for i in range(2):
+        db_id = db.log("b", "user", f"进展{i}", "alice")
+        assert check() == [db_id]
+    latest = db.log("b", "user", "又有新消息", "alice")
+    assert check() == [waiting]
+    assert check() == [latest]
+
+
 def test_reflection_corrects_same_source_once_after_promotion(case):
     db, extractor = case
     conn = db._get_conn()
@@ -207,9 +265,17 @@ def test_followup_after_promotion_reopens_older_evidence_and_separates_owners(ca
                                         review_type="dream0")
     db.log("b", "user", "东区设备R7还需要复查", "alice")
     other = db.log("c", "user", "别人的设备", "bob")
-    db.log("g", "user", "群里的设备", "alice")
+    group = db.log("g", "user", "群里的设备", "alice")
     db.log("a", "user", "未处理", "alice", metadata={"status": "queued"})
     db.log("a", "assistant", "我猜在北区", "alice")
+    # The newest group and Bob go first. Neither is evidence for Alice.
+    earlier = Mock()
+    earlier.chat.return_value = reply()
+    review = DreamReview(earlier, extractor.formation_service)
+    for expected in (group, other):
+        review.check(time.time())
+        data = json.loads(earlier.chat.call_args.kwargs["messages"][1]["content"])
+        assert [m["id"] for m in data["原话"]] == [expected]
     llm = Mock()
     llm.chat.side_effect = [reply(explore=["s:1", "s:500"]), reply([
         dict(subject_id="s:1", aspect="位置", message_id=other, quote="别人的设备", content="错误"),

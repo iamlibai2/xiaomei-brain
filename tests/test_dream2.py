@@ -123,6 +123,7 @@ def test_invalid_focus_never_falls_back_to_another_object_or_advances(snapshot):
     llm = Mock()
     llm.chat.return_value = choose("s:2")  # Bob's object
     with closing(ConversationDB(snapshot)) as db:
+        db.log("new", "user", "请重看设备", "alice")
         with pytest.raises(ValueError, match="unknown subject"):
             Dream2(llm).review(db, time.time())
         assert not db.get_memory_review_checkpoint("alice", "new", review_type="dream2")["last_message_id"]
@@ -178,20 +179,27 @@ def test_source_metadata_and_failed_reads_are_not_evidence():
 def test_cycle_stages_scoped_evidence_and_skips_unchanged_input(snapshot):
     llm = Mock()
     llm.chat.side_effect = [
+        choose(None),
+        choose("s:2"),
+        NormalizedResponse("", [call("history_search", query="设备")]),
+        answer(),
         choose(),
         NormalizedResponse("", [call("history_search", query="设备")]),
         NormalizedResponse("", [call("history_read", ref="source:1")]),
         answer(candidate("msg:1", "msg:2", "source:1")),
-        choose("s:2"),
-        NormalizedResponse("", [call("history_search", query="设备")]),
-        answer(),
-        choose(None),
     ]
     with closing(ConversationDB(snapshot)) as db, closing(ShortTermMemoryStore(str(snapshot))) as short:
         formation = SimpleNamespace(conversation_db=db, short_term=short)
         engine = DreamEngine(None, None, None, SimpleNamespace(formation_service=formation), llm)
         engine.dream0.run = Mock(return_value=Dream0Report(time.time()))
         engine.dream1.run = Mock(return_value=Dream1Report(summary="旧梦"))
+        group = engine.run().stages[-1]  # The latest message is in the group.
+        assert group.status == "completed" and group.metrics["written"] == group.metrics["tools"] == 0
+        overview = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+        assert [s["id"] for s in overview["近期对象"]] == ["s:3"]
+        assert engine.run().stages[-1].status == "completed"  # Bob, a separate scope
+        seen = str(llm.chat.call_args.kwargs["messages"])
+        assert "设备不公开" in seen and "设备的原记录" not in seen and "设备群内讨论" not in seen
         report = engine.run()
         stage = report.stages[-1]
         assert stage.name == "dream2" and stage.status == "completed" and stage.metrics["written"] == 1
@@ -205,13 +213,6 @@ def test_cycle_stages_scoped_evidence_and_skips_unchanged_input(snapshot):
             "SELECT evidence_type, evidence_id FROM memory_evidence_links WHERE memory_id=?", (row["id"],)
         )} == {("message", "1"), ("message", "2"), ("source_file", "1")}
         assert db.get_memory_review_checkpoint("alice", "new", review_type="dream2")["last_message_id"] == 2
-        assert engine.run().stages[-1].status == "completed"  # Bob, a separate scope
-        seen = str(llm.chat.call_args.kwargs["messages"])
-        assert "设备不公开" in seen and "设备的原记录" not in seen and "设备群内讨论" not in seen
-        group = engine.run().stages[-1]  # The group is separate and can decline to write.
-        assert group.status == "completed" and group.metrics["written"] == group.metrics["tools"] == 0
-        overview = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
-        assert [s["id"] for s in overview["近期对象"]] == ["s:3"]
         assert engine.run().stages[-1].status == "skipped"
         assert llm.chat.call_count == 8
 
@@ -219,6 +220,29 @@ def test_cycle_stages_scoped_evidence_and_skips_unchanged_input(snapshot):
 def _only_alice(db):
     with db._get_conn() as conn:
         conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id IN ('other','shared')")
+
+
+def test_dream2_recent_speaker_beats_old_subjects_and_can_decline(snapshot):
+    llm = Mock()
+    llm.chat.return_value = choose(None)
+    with closing(ConversationDB(snapshot)) as db:
+        with db._get_conn() as conn:
+            conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='shared'")
+        # Earlier conversations are fully processed but Alice still has subjects.
+        for session, last in (("old", 1), ("new", 2)):
+            db.advance_memory_review_checkpoint("alice", session, last_message_id=last,
+                                                reviewed_turn_count=1, review_type="dream2")
+        db.log("other", "user", "本次改了交接时间", "bob")
+        dream = Dream2(llm)
+        first = dream.review(db, time.time())
+        assert first["calls"] == 1 and first["tools"] == first["written"] == 0
+        selection = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+        assert [o["id"] for o in selection["近期对象"]] == ["s:2"]
+        assert "本次改了交接时间" in str(selection) and "设备的原记录" not in str(selection)
+        assert dream.review(db, time.time())["calls"] == 1
+        assert "其他设备" not in str(llm.chat.call_args)
+        assert dream.review(db, time.time()) is None
+        assert llm.chat.call_count == 2
 
 
 def _facts(snapshot, *pairs):
@@ -255,6 +279,36 @@ def test_each_object_gets_its_own_turn_even_when_sessions_have_advanced(snapshot
         assert dream.review(db, time.time()) is None
 
 
+def test_subject_limit_keeps_recent_changes_questions_and_old_work(snapshot):
+    llm = Mock()
+    llm.chat.return_value = choose(None)
+    with closing(ConversationDB(snapshot)) as db:
+        _only_alice(db)
+        owner = MemoryScope.from_key("alice")
+        with db._get_conn() as conn:
+            ids = [subjects.identify(conn, owner, f"对象{i}", create=True) for i in range(90)]
+        _link(snapshot, "设备", "对象15")
+        with db._get_conn() as conn:
+            # Reproduce a single bulk write with equal timestamps, not a
+            # timing-dependent race between rapid SQLite inserts.
+            stamp = time.time()
+            conn.execute("UPDATE subjects SET created_at=? WHERE scope_id='alice'", (stamp,))
+            conn.execute("INSERT INTO dream2_revisits VALUES (?,1,'需重新审视',?)",
+                         (ids[15], stamp - 1))
+        dream = Dream2(llm)
+        dream.review(db, time.time())
+        selection = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+        first = [o["id"] for o in selection["近期对象"]]
+        assert len(first) == 64 and first[0] == f"s:{ids[-1]}"
+        assert "s:1" in first and f"s:{ids[15]}" in first
+        assert "需重新审视" in str(selection["上次留下的疑问（不是事实）"])
+        dream.review(db, time.time())
+        selection = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+        rest = {o["id"] for o in selection["近期对象"]}
+        assert rest.isdisjoint(first) and len(rest) == 27
+        assert dream.review(db, time.time()) is None
+
+
 def _first_view(db, llm):
     _only_alice(db)
     initial = candidate("msg:1", "msg:2")
@@ -285,6 +339,11 @@ def test_independent_observation_then_revision_preserves_other_views_and_sources
         assert "修正综合认知" in details[-1] and "旧记录有更正" in details[-1]
         assert update["content"] in details[-1]
         selection, initial, comparison, _ = llm.chat.call_args_list[-4:]
+        overview = json.loads(selection.kwargs["messages"][1]["content"])
+        recent = overview["最近深入整理过的对象"]
+        assert [o["id"] for o in recent] == ["s:1"] and recent[0]["时间"]
+        assert "其他方面" in str(overview) and "待核实" in str(overview)
+        assert "暂时尚有疑点" not in str(overview)
         assert "旧记录有更正" not in str(selection) + str(initial)
         assert "原记录并非本机" in str(initial) and initial.kwargs["tools"] is None
         assert "旧记录有更正" in str(comparison) and "新材料提示" in str(comparison)
@@ -462,6 +521,7 @@ def test_invalid_finish_keeps_usage_and_tool_counts_without_advancing(snapshot, 
     llm = Mock()
     llm.chat.side_effect = respond
     with closing(ConversationDB(snapshot)) as db:
+        db.log("new", "user", "请重看设备", "alice")
         extractor = SimpleNamespace(formation_service=SimpleNamespace(conversation_db=db))
         engine = DreamEngine(None, None, None, extractor, llm)
         engine.dream2.token_budget = 100

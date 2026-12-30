@@ -15,8 +15,19 @@ from ...memory.review import TurnBatchMemoryReviewer
 from ...memory.scope import MemoryScope
 from .diagnostics import detail
 from .materials import _MESSAGES, collect_sources
+from .priority import PendingOwner, choose_owner, ensure_rotation, record_visit
 
 logger = logging.getLogger(__name__)
+
+
+_PENDING = f"""
+    SELECT m.owner,m.session_id,m.id,m.created_at FROM ({_MESSAGES}) m
+    LEFT JOIN memory_review_checkpoints c ON c.person_id=m.owner
+        AND c.session_id=m.session_id AND c.review_type='dream0'
+    WHERE m.id>COALESCE(c.last_message_id,0)
+      AND NOT EXISTS (SELECT 1 FROM dream0_ahead a WHERE a.message_id=m.id
+                      AND a.owner=m.owner AND a.session_id=m.session_id)
+"""
 
 
 _CHECK = """睡前核对：把同一归属下跨会话的原话、实际读到的资料与已有认知逐条对照。
@@ -75,24 +86,76 @@ class DreamReview:
         if self.llm is None or self.db is None:
             return None, None
         conn = self.db._get_conn()
+        ensure_rotation(conn)
+        # Only out-of-order completions live here. The ordinary dream0 cursor
+        # remains a contiguous prefix, as required by Dream1.
+        conn.execute("""CREATE TABLE IF NOT EXISTS dream0_ahead (
+            owner TEXT NOT NULL, session_id TEXT NOT NULL, message_id INTEGER NOT NULL,
+            PRIMARY KEY(owner,session_id,message_id)
+        )""")
+        candidates = [PendingOwner(*row) for row in conn.execute(f"""
+            SELECT owner,MAX(created_at),MIN(id) FROM ({_PENDING}) GROUP BY owner
+        """, {"cutoff": cutoff})]
+        key = choose_owner(conn, "dream0", candidates)
+        if key is None:
+            return None, None
+        # Reserve six places for the oldest outstanding statements. Unused
+        # recent slots go back to the backlog. Present both in timeline order.
         rows = conn.execute(f"""
             WITH pending AS (
-                SELECT m.* FROM ({_MESSAGES}) m
-                LEFT JOIN memory_review_checkpoints c ON c.person_id=m.owner
-                    AND c.session_id=m.session_id AND c.review_type='dream0'
-                WHERE m.id>COALESCE(c.last_message_id,0)
+                SELECT * FROM ({_PENDING}) WHERE owner=:owner
+            ), recent AS (
+                SELECT id FROM pending
+                WHERE created_at>COALESCE((SELECT MAX(cutoff) FROM dream_visits
+                                           WHERE phase='dream0' AND owner=:owner),0)
+                ORDER BY created_at DESC,id DESC LIMIT 18
+            ), backlog AS (
+                SELECT id FROM pending WHERE id NOT IN (SELECT id FROM recent)
+                ORDER BY id LIMIT (24-(SELECT COUNT(*) FROM recent))
             )
-            SELECT * FROM pending WHERE owner=(SELECT owner FROM pending ORDER BY id LIMIT 1)
-            ORDER BY id LIMIT 24
-        """, {"cutoff": cutoff}).fetchall()
+            SELECT * FROM ({_MESSAGES}) WHERE owner=:owner
+            AND id IN (SELECT id FROM recent UNION ALL SELECT id FROM backlog) ORDER BY id
+        """, dict(cutoff=cutoff, owner=key)).fetchall()
         if not rows:
             return None, None
         owner = MemoryScope("person", rows[0]["owner"]).checked()
         messages = [dict(r) for r in rows]
         metrics, focus = self._review(owner, messages, None, _CHECK, cutoff)
-        self._advance(owner, messages, "dream0")
+        self._complete_check(owner, messages, cutoff)
         followup = (owner.id, focus, [m["id"] for m in messages]) if focus else None
         return metrics, followup
+
+    def _complete_check(self, owner, messages, cutoff):
+        conn = self.db._get_conn()
+        with subjects.writing(conn):
+            conn.executemany("""
+                INSERT OR IGNORE INTO dream0_ahead (owner,session_id,message_id) VALUES (?,?,?)
+            """, [(owner.id, m["session_id"], m["id"]) for m in messages])
+            # Fold in previously visited tails only when the gap is closed.
+            # Message IDs interleave sessions, speakers and tool calls.
+            prefixes = conn.execute(f"""
+                WITH gaps AS (
+                    SELECT session_id, MIN(id) AS first_missing FROM ({_PENDING})
+                    WHERE owner=:owner GROUP BY session_id
+                )
+                SELECT session_id,MAX(message_id),COUNT(*) FROM dream0_ahead
+                LEFT JOIN gaps USING(session_id)
+                WHERE owner=:owner AND (first_missing IS NULL OR message_id<first_missing)
+                GROUP BY session_id
+            """, dict(owner=owner.id, cutoff=cutoff)).fetchall()
+            for session, through, count in prefixes:
+                conn.execute("""
+                    INSERT INTO memory_review_checkpoints
+                        (person_id,session_id,review_type,last_message_id,reviewed_turn_count,updated_at)
+                    VALUES (?,?,'dream0',?,?,?)
+                    ON CONFLICT(person_id,session_id,review_type) DO UPDATE SET
+                        last_message_id=MAX(last_message_id,excluded.last_message_id),
+                        reviewed_turn_count=reviewed_turn_count+excluded.reviewed_turn_count,
+                        updated_at=excluded.updated_at
+                """, (owner.id, session, through, count, cutoff))
+                conn.execute("DELETE FROM dream0_ahead WHERE owner=? AND session_id=? AND message_id<=?",
+                             (owner.id, session, through))
+            record_visit(conn, "dream0", owner.id, cutoff)
 
     def reflect(self, cutoff):
         """One more look at one previously checked session, independently of new turns."""
