@@ -31,6 +31,15 @@ from xiaomei_brain.consciousness.living_commands import load_ears_enabled, load_
 
 logger = logging.getLogger(__name__)
 
+
+def _show_dream_progress(record: logging.LogRecord) -> bool:
+    """Regular CLI: warnings plus the three dream phases, not internal tool traces."""
+    return record.levelno >= logging.WARNING or record.name in {
+        "xiaomei_brain.consciousness.dream.dream_engine",
+        "xiaomei_brain.consciousness.dream.dream1",
+        "xiaomei_brain.consciousness.dream.dream2",
+    }
+
 # ── 提示符（纯 ASCII，WSL 下 readline 无法正确计算中文 prompt 宽度）──
 PROMPT = "❯ "
 
@@ -298,6 +307,14 @@ def _run_agent(
     living.on_proactive = on_proactive
     living.on_chat_chunk = on_chat_chunk
     living.on_chat_flush = _flush_para
+
+    # This local operator console may show details from every Person. Never
+    # attach it to a background service or redirected startup log.
+    def _dream_detail(text: str) -> None:
+        with _stream_lock:
+            print(text, flush=True)
+
+    living._dream_engine.display = _dream_detail if not headless and sys.stdout.isatty() else None
 
     thread = threading.Thread(target=living.run, daemon=False)
     thread.start()
@@ -971,8 +988,11 @@ def cmd_run(args: list[str]) -> None:
     )
     # Console output stays concise by default. Verbose only changes the
     # terminal handler; the file handler below still follows logging.level.
-    console_level = logging.INFO if parsed.verbose else logging.WARNING
-    logging.getLogger().handlers[0].setLevel(console_level)
+    console = logging.getLogger().handlers[0]
+    console.removeFilter(_show_dream_progress)
+    console.setLevel(logging.INFO if parsed.verbose or not parsed.headless else logging.WARNING)
+    if not parsed.verbose and not parsed.headless:
+        console.addFilter(_show_dream_progress)
 
     agent_log_dir = os.path.expanduser(f"~/.xiaomei-brain/{agent_id}/logs")
     os.makedirs(agent_log_dir, exist_ok=True)

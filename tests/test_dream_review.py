@@ -153,6 +153,27 @@ def test_failed_reflection_does_not_skip_evidence(case):
     assert not db.get_memory_review_checkpoint("alice", "a")["last_message_id"]
 
 
+def test_dream_details_only_show_saved_changes_on_the_local_console(case, caplog):
+    from xiaomei_brain.consciousness.dream.diagnostics import trace_dream
+    db, extractor = case
+    mid = db.log("b", "user", "设备R7改到了西区，在二楼", "alice")
+    correction = dict(subject_id="s:1", aspect="位置", corrects="m0:1", content="设备R7改到了西区",
+                      message_id=mid, quote="改到了西区")
+    extra = dict(subject_id="s:1", aspect="楼层", content="二楼" + "地址说明" * 60 + "末尾标志",
+                 message_id=mid, quote="二楼")
+    llm = Mock()
+    llm.chat.return_value = reply([correction, extra, dict(extra, quote="不存在", content="拒绝的内容")])
+    details = []
+    with trace_dream(details.append), caplog.at_level("INFO"):
+        report = Dream0(consciousness=None, ltm=None, extractor=extractor, llm=llm).run()
+    assert report.stages[0].metrics["rejected"] == 1
+    assert len(details) == 2
+    assert "原 [m0:1] 设备R7位于东区" in details[0] and correction["content"] in details[0]
+    assert "补记认知" in details[1] and extra["content"] in details[1]
+    assert "拒绝的内容" not in str(details)
+    assert "末尾标志" not in caplog.text + str(report.stages) + report.prompt_material()
+
+
 def test_review_corrects_before_promotion_and_does_not_repeat(case):
     db, extractor = case
     mid = db.log("b", "user", "更正，R7位于西区", "alice")

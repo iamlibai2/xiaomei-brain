@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -220,6 +222,38 @@ def test_dream_engine_combines_dream0_and_dream1_without_hiding_failures() -> No
     assert report.memories_faded == 4
     assert report.followup_signal["kind"] == "reflect"
     assert [stage.name for stage in report.stages] == ["memory", "dream1"]
+
+
+def test_cli_dream_output_is_local_and_usage_is_per_cycle(caplog):
+    from xiaomei_brain.cli.run import _show_dream_progress
+    from xiaomei_brain.consciousness.dream.diagnostics import detail, record_usage
+
+    def first(**kwargs):
+        detail("补记", "第一行\n最后一行")
+        record_usage(SimpleNamespace(total_tokens=100))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(record_usage, SimpleNamespace(total_tokens=9999)).result()
+            pool.submit(detail, "另一个线程", "不展示").result()
+        return Dream0Report(kwargs["cutoff"])
+
+    def second(report):
+        record_usage(SimpleNamespace(total_tokens=200))
+        return Dream1Report()
+
+    engine = DreamEngine(None, None, None, None, None)
+    engine.dream0.run = first
+    engine.dream1.run = second
+    console = []
+    engine.display = console.append
+    with caplog.at_level(logging.INFO):
+        result = engine.run()
+        engine.display = None
+        engine.run()
+    assert (result.calls, result.tokens) == (2, 300)
+    assert len(console) == 1 and "最后一行" in console[0]
+    assert "最后一行" not in caplog.text + str(result.to_dict())
+    assert any(_show_dream_progress(r) and "300 Tokens" in r.message for r in caplog.records)
+    assert not _show_dream_progress(SimpleNamespace(name="other", levelno=logging.INFO))
 
 
 def test_dream_report_is_serializable() -> None:

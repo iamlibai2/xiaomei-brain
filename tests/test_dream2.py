@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from xiaomei_brain.base.shared_embedder import SharedEmbedder
+from xiaomei_brain.consciousness.dream.diagnostics import record_usage, trace_dream
 from xiaomei_brain.consciousness.dream.dream2 import Dream2, _citations
 from xiaomei_brain.consciousness.dream import Dream0Report, Dream1Report, DreamEngine
 from xiaomei_brain.llm.types import NormalizedResponse, ToolCall
@@ -138,8 +139,29 @@ def test_soft_budget_and_group_isolation(snapshot):
     report = Dream2(llm, token_budget=100).run(snapshot, person_id="alice", session_id="shared")
     assert report.calls == 3 and report.tokens == 101
     assert llm.chat.call_args.kwargs["tools"] is None
+    messages = llm.chat.call_args.kwargs["messages"]
+    assert messages[-2]["role"] == "tool"
+    assert messages[-1]["role"] == "user"
+    assert "工具已关闭" in messages[-1]["content"] and "syntheses" in messages[-1]["content"]
     assert report.exploration[0]["sources"] == ["msg:5"]
     assert "设备的原记录" not in str(llm.chat.call_args)
+
+
+@pytest.mark.parametrize("steps", [1, 10])
+def test_budget_finish_once_with_evidence_and_no_extra_call(snapshot, steps):
+    llm = Mock()
+    llm.chat.side_effect = [
+        choose(tokens=20),
+        NormalizedResponse("", [call("history_search", query="设备")], usage={"total_tokens": 80}),
+        answer(candidate("msg:1", "msg:2")),
+    ]
+    report = Dream2(llm, max_steps=steps, token_budget=100).run(
+        snapshot, person_id="alice", session_id="new")
+    request = llm.chat.call_args.kwargs
+    assert llm.chat.call_count == 3 and request["tools"] is None
+    assert request["messages"][-1]["role"] == "user"
+    assert str(request["messages"]).count("工具已关闭") == 1
+    assert report.candidates[0]["supports"] == ["msg:1", "msg:2"]
 
 
 def test_source_metadata_and_failed_reads_are_not_evidence():
@@ -257,7 +279,11 @@ def test_independent_observation_then_revision_preserves_other_views_and_sources
             choose(), NormalizedResponse("新材料提示需要检查设备身份"),
             NormalizedResponse("", [call("history_search", query="设备")]), answer(update),
         ]
-        assert dream.review(db, time.time())["written"] == 1
+        details = []
+        with trace_dream(details.append):
+            assert dream.review(db, time.time())["written"] == 1
+        assert "修正综合认知" in details[-1] and "旧记录有更正" in details[-1]
+        assert update["content"] in details[-1]
         selection, initial, comparison, _ = llm.chat.call_args_list[-4:]
         assert "旧记录有更正" not in str(selection) + str(initial)
         assert "原记录并非本机" in str(initial) and initial.kwargs["tools"] is None
@@ -419,6 +445,37 @@ def test_revisit_new_question_after_target_review_shows_topics_not_old_verdict(s
         assert "此次变化会影响s:4" in str(initial) and "原先判断可照常运行" not in str(initial)
         assert "原先判断可照常运行" in str(compare)
         assert dream.review(db, time.time()) is None
+
+
+def test_invalid_finish_keeps_usage_and_tool_counts_without_advancing(snapshot, caplog):
+    responses = iter([
+        choose(tokens=15),
+        NormalizedResponse("", [call("history_search", query="设备")], usage={"total_tokens": 90}),
+        NormalizedResponse("<｜｜DSML｜｜ calls>private response", usage={"total_tokens": 35}),
+    ])
+
+    def respond(**kwargs):
+        response = next(responses)
+        record_usage(SimpleNamespace(**response.usage))
+        return response
+
+    llm = Mock()
+    llm.chat.side_effect = respond
+    with closing(ConversationDB(snapshot)) as db:
+        extractor = SimpleNamespace(formation_service=SimpleNamespace(conversation_db=db))
+        engine = DreamEngine(None, None, None, extractor, llm)
+        engine.dream2.token_budget = 100
+        engine.dream0.run = Mock(return_value=Dream0Report(time.time()))
+        engine.dream1.run = Mock(return_value=Dream1Report(summary="旧梦"))
+        report = engine.run()
+        stage = report.stages[-1]
+        assert stage.status == "failed" and stage.error == "MemoryReviewProtocolError"
+        assert "综合认知失败" in stage.summary and "部分完成" in report.outcome()
+        assert (report.calls, report.tokens) == (3, 140)
+        assert stage.metrics["budget_reached"] == 1 and stage.metrics["history_search"] == 1
+        assert stage.metrics["written"] == 0 and stage.metrics["tokens"] == 140
+        assert "private response" not in caplog.text + str(report.to_dict())
+        assert not db.get_memory_review_checkpoint("alice", "new", review_type="dream2")["last_message_id"]
 
 
 def test_cycle_failure_does_not_hide_earlier_stages_or_advance(snapshot):

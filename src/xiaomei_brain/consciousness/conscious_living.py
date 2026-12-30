@@ -310,9 +310,11 @@ class ConsciousLiving(Living):
         # Drive keeps its compact daily/monthly pressure counter.  The usage
         # ledger separately preserves auditable per-call facts for analysis.
         from ..llm.usage_store import UsageStore
+        from .dream.diagnostics import record_usage as record_dream_usage
         self.usage_store = UsageStore(db_path)
 
         def _record_llm_usage(record) -> None:
+            record_dream_usage(record)
             usage_id = self.usage_store.record(record)
             payload = record.to_dict()
             payload.update({"id": usage_id, "_agent_global": True})
@@ -2025,7 +2027,7 @@ class ConsciousLiving(Living):
             self._transition(LivingState.SLEEPING)
             return
 
-        self._print_section("进入梦境", "深度整理记忆 · 强化连接 · 模式发现 · 反省", icon="🌌")
+        self._print_section("进入梦境", "核对记忆 · 回溯与反思 · 综合认知", icon="🌌")
 
         dream_activity_id = ""
         activity_service = getattr(self, "_activity_service", None)
@@ -2060,16 +2062,8 @@ class ConsciousLiving(Living):
             except Exception:
                 logger.exception("[ConsciousLiving] Failed to start Dream Activity")
 
-        # Dream0 做确定性整理，Dream1 根据真实整理结果自由发散。
         try:
             report = self._dream_engine.run()
-            logger.info(
-                "[ConsciousLiving] DreamEngine 完成: 强化%d条, 巩固%d条, 摘要: %s",
-                report.memories_reinforced,
-                report.memories_consolidated,
-                report.summary[:50] if report.summary else "",
-            )
-            self._print_dream_results(report)
             if report.memories_consolidated or getattr(report, "memories_expired", 0):
                 event_hub = getattr(self, "_event_hub", None)
                 if event_hub is not None:
@@ -2087,23 +2081,10 @@ class ConsciousLiving(Living):
                     )
             if dream_activity_id and activity_service is not None:
                 from xiaomei_brain.activity import ActivityStep
-                summary = (
-                    report.summary.strip()[:240]
-                    if report.summary
-                    else (
-                        f"梦境整理完成：巩固 {report.memories_consolidated} 条记忆，"
-                        f"强化 {report.memories_reinforced} 条记忆"
-                    )
-                )
-                memory_summary = (
-                    f"记忆整理：巩固 {report.memories_consolidated} 条，"
-                    f"保留 {getattr(report, 'memories_retained', 0)} 条，"
-                    f"淡忘 {getattr(report, 'memories_expired', 0)} 条"
-                )
-                summary = (
-                    f"{report.summary.strip()[:150]} · {memory_summary}"
-                    if report.summary else memory_summary
-                )
+                summary = report.outcome() if hasattr(report, "outcome") else report.summary
+                failures = [s.title for s in report.stages if s.status == "failed"]
+                if failures:
+                    summary += " · 失败：" + "、".join(failures)
                 activity_steps = tuple(
                     ActivityStep(
                         stage.name,
@@ -2158,24 +2139,6 @@ class ConsciousLiving(Living):
         """打印内部动作标题（睡眠/梦境/醒来/意图决策等）。"""
         from .internal_display import print_section
         print_section(title, subtitle=subtitle, icon=icon)
-
-    def _print_dream_results(self, report) -> None:
-        """打印梦境结果摘要。"""
-        C_DIM = "\033[38;5;73m"
-        C_OK = "\033[38;5;203m"
-        RESET = "\033[0m"
-        lines = []
-        if report.memories_consolidated:
-            lines.append(f"🧠 记忆巩固: {report.memories_consolidated} 条")
-        if report.memories_reinforced:
-            lines.append(f"🔗 记忆强化: {report.memories_reinforced} 条")
-        if report.patterns_extracted:
-            lines.append(f"🔍 模式发现: {report.patterns_extracted} 个")
-        if report.summary:
-            lines.append(f"{C_OK}💭 梦境{RESET}: {report.summary[:120]}")
-        for line in lines:
-            print(f"  {C_DIM}│{RESET} {line}", flush=True)
-        print(f"  {C_DIM}└──{RESET}", flush=True)
 
     def _print_notification(self, content: str) -> None:
         """打印通知到 CLI 状态栏"""

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from .diagnostics import detail
 from .dream0 import Dream0Report, DreamStageResult
 from .emotion_processor import EmotionProcessor
 from .experience import DreamExperience
@@ -57,6 +58,7 @@ class Dream1:
         report = Dream1Report()
         if dream0.followup or dream0.can_reflect:
             stage, title = ("explore", "关联回溯") if dream0.followup else ("reflection", "旧材料反思")
+            logger.info("[Dream1] %s", title)
             try:
                 metrics = (self.review.explore(dream0.cutoff, *dream0.followup)
                            if dream0.followup else self.review.reflect(dream0.cutoff))
@@ -79,6 +81,7 @@ class Dream1:
         if self.ltm is None or self.review.db is None or self.review.llm is None:
             return
         try:
+            logger.info("[Dream1] 提炼经验记忆")
             metrics = DreamExperience(self.review, self.ltm, self.exp_stream).run(cutoff)
             if not metrics:
                 report.stages.append(DreamStageResult("experience", "经验提炼", "skipped", "没有新材料"))
@@ -101,6 +104,7 @@ class Dream1:
         try:
             from ..l3_engine import L3Engine
 
+            logger.info("[Dream1] 生成自由梦境")
             result = L3Engine(self.cs).burn_dream(
                 messages_text=self._recent_experiences(cutoff=dream0.cutoff),
                 desire_text=self._desire_text(),
@@ -114,6 +118,7 @@ class Dream1:
                 report.stages.append(DreamStageResult("dream1", title, "skipped", "本次没有形成梦境内容"))
                 return
 
+            detail("自由梦境", result.full_report.partition("---EMOTION---")[0].strip())
             if self.drive:
                 self.drive.consume_energy(0.1)
                 self.drive.restore_energy(0.2)
@@ -126,6 +131,8 @@ class Dream1:
             # The next normal L2 intent decision may consider this observation.
             # It is deliberately not an Intent and cannot execute by itself.
             self.cs._dream_followup_signal = dict(report.followup_signal)
+            if report.followup_signal:
+                detail("醒后信号（尚未执行）", report.followup_signal["kind"])
             report.stages.append(DreamStageResult(
                 "dream1", title, summary=report.summary or "形成了一段无标题梦境",
                 metrics={"characters": len(result.full_report)},
@@ -151,8 +158,11 @@ class Dream1:
                 ltm=self.ltm,
             )
             llm = getattr(getattr(self.cs, "agent", None), "llm", None)
+            logger.info("[Dream1] 提取行为模式")
             patterns = extractor.extract(llm)
             report.patterns_extracted = len(patterns)
+            for pattern in patterns:
+                detail("模式联想", pattern.content)
             report.stages.append(DreamStageResult(
                 "patterns", title, summary=f"发现或更新 {len(patterns)} 个模式",
                 metrics={"patterns": len(patterns)},

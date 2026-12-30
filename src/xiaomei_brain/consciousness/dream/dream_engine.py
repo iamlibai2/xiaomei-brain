@@ -7,9 +7,11 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ...memory.review import MemoryReviewProtocolError
+from .diagnostics import trace_dream
 from .dream0 import Dream0, Dream0Report, DreamStageResult
 from .dream1 import Dream1, Dream1Report
-from .dream2 import Dream2
+from .dream2 import Dream2, Dream2Report
 
 logger = logging.getLogger(__name__)
 
@@ -49,9 +51,22 @@ class DreamReport:
     stages: list[DreamStageResult] = field(default_factory=list)
     elapsed_seconds: float = 0.0
     errors: int = 0
+    calls: int = 0
+    tokens: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def outcome(self) -> str:
+        reviews = [s.metrics for s in self.stages if s.name in {"evidence_review", "explore", "reflection"}
+                   and s.status == "completed"]
+        revised = sum(m.get("revised", 0) for m in reviews)
+        added = sum(m.get("written", 0) for m in reviews) - revised
+        counts = {s.name: s.metrics.get("written", 0) for s in self.stages}
+        status = "部分完成" if self.errors else "完成"
+        return (f"梦境{status} · 补记 {added} · 修正 {revised} · 晋升 {self.memories_consolidated}"
+                f" · 经验 {counts.get('experience', 0)} · 模式 {self.patterns_extracted}"
+                f" · 暂存综合认知 {counts.get('dream2', 0)}")
 
 
 class DreamEngine:
@@ -74,6 +89,7 @@ class DreamEngine:
         self.extractor = extractor
         self.llm = llm
         self.storage = storage
+        self.display = None
         self.procedure_memory = procedure_memory
         self.exp_stream = exp_stream
         self.dream0 = Dream0(
@@ -96,66 +112,75 @@ class DreamEngine:
         )
 
     def run(self) -> DreamReport:
-        started_at = time.time()
-        cutoff = started_at
-        logger.info("[DreamEngine] 开始梦境周期 cutoff=%.3f", cutoff)
-
-        dream0_report = self.dream0.run(cutoff=cutoff)
-        logger.info(
-            "[Dream0] 完成: 巩固=%d 保留=%d 淡忘=%d errors=%d",
-            dream0_report.memories_consolidated,
-            dream0_report.memories_retained,
-            dream0_report.memories_expired,
-            dream0_report.errors,
-        )
-
-        dream1_report = self.dream1.run(dream0_report)
-        logger.info(
-            "[Dream1] 完成: summary=%s patterns=%d errors=%d",
-            dream1_report.summary[:60],
-            dream1_report.patterns_extracted,
-            dream1_report.errors,
-        )
-
-        report = self._combine(dream0_report, dream1_report)
-        formation = getattr(self.extractor, "formation_service", None)
-        db = getattr(formation, "conversation_db", None)
-        if db is not None and self.llm is not None:
-            try:
-                metrics = self.dream2.review(db, cutoff, long_term=self.ltm)
-                stage = DreamStageResult(
-                    "dream2", "自主回忆与综合认知", "completed" if metrics else "skipped",
-                    (f"回查 {metrics['sources']} 份依据，暂存 {metrics['written']} 条综合认知，"
-                     f"未采纳 {metrics['rejected']} 条") if metrics else "没有待回顾的新材料",
-                    metrics=metrics or {},
-                )
-            except Exception as exc:
-                stage = DreamStageResult(
-                    "dream2", "自主回忆与综合认知", "failed", "本轮自主回忆未完成",
-                    error=type(exc).__name__,
-                )
-            report.stages.append(stage)
-            logger.info("[Dream2] %s metrics=%s error=%s", stage.status, stage.metrics, stage.error)
-        report.elapsed_seconds = time.time() - started_at
-        report.errors = sum(stage.status == "failed" for stage in report.stages)
-
-        if not report.summary:
-            report.summary = str(
-                getattr(self.cs.self_image.history, "last_dream_summary", "") or ""
-            )
+        with trace_dream(self.display) as trace:
+            report = self._run()
+        report.calls, report.tokens = trace.calls, trace.tokens
         if self.storage is not None:
             self.storage.save(report)
         self._record_experience(report)
-
-        logger.info(
-            "[DreamEngine] 完成: 巩固=%d 衰减=%d 模式=%d errors=%d elapsed=%.1fs",
-            report.memories_consolidated,
-            report.memories_faded,
-            report.patterns_extracted,
-            report.errors,
+        log = logger.warning if report.errors else logger.info
+        log("[DreamEngine] %s · 失败 %d · %.1fs%s", report.outcome(), report.errors,
             report.elapsed_seconds,
-        )
+            f" · {report.calls} 次 LLM 调用 · {report.tokens:,} Tokens" if report.calls else "")
         return report
+
+    def _run(self) -> DreamReport:
+        cutoff = time.time()
+        start = time.monotonic()
+        logger.info("[Dream0] 原话核对与记忆整理")
+        first = self.dream0.run(cutoff=cutoff)
+        self._log_phase("Dream0", first, start)
+
+        before = time.monotonic()
+        logger.info("[Dream1] 回溯与反思")
+        second = self.dream1.run(first)
+        self._log_phase("Dream1", second, before)
+
+        report = self._combine(first, second)
+        formation = getattr(self.extractor, "formation_service", None)
+        db = getattr(formation, "conversation_db", None)
+        if db is not None and self.llm is not None:
+            report.stages.append(self._run_dream2(db, cutoff))
+        report.elapsed_seconds = time.monotonic() - start
+        report.errors = sum(stage.status == "failed" for stage in report.stages)
+        return report
+
+    @staticmethod
+    def _log_phase(name, phase, start):
+        for stage in phase.stages:
+            if stage.status == "failed":
+                logger.warning("[%s] %s失败", name, stage.title)
+            elif stage.name in {"evidence_review", "explore", "reflection", "experience", "memory", "patterns"}:
+                logger.info("[%s] %s：%s", name, stage.title, stage.summary)
+        logger.info("[%s] %s · %.1fs", name, "部分完成" if phase.errors else "完成", time.monotonic() - start)
+
+    def _run_dream2(self, db, cutoff):
+        started = time.monotonic()
+        logger.info("[Dream2] 选择对象，回查原始依据")
+        progress = Dream2Report()
+        title = "自主回忆与综合认知"
+        try:
+            metrics = self.dream2.review(db, cutoff, long_term=self.ltm, report=progress)
+            if metrics is None:
+                logger.info("[Dream2] 跳过：没有待回顾的新材料")
+                return DreamStageResult("dream2", title, "skipped", "没有待回顾的新材料")
+            summary = (f"核对 {metrics['sources']} 份依据，暂存 {metrics['written']} 条综合认知，"
+                       f"未采纳 {metrics['rejected']} 条，待回查问题 {metrics['revisits']} 条")
+            stage = DreamStageResult("dream2", title, summary=summary, metrics=metrics)
+        except Exception as exc:
+            metrics = Dream2.metrics(progress, committed=False)
+            summary = "自主回忆未完成"
+            if isinstance(exc, MemoryReviewProtocolError):
+                part = "综合认知" if progress.subject_id else "对象选择"
+                summary = f"{part}失败：模型未返回有效 JSON"
+            stage = DreamStageResult("dream2", title, "failed", summary, metrics, type(exc).__name__)
+        log = logger.warning if stage.error else logger.info
+        log("[Dream2] %s%s · 历史搜索 %d · 原件读取 %d · 记忆搜索 %d · 证据核实 %d"
+            " · %d 次 LLM 调用 · %s Tokens · %.1fs",
+            summary, f"（{stage.error}）" if stage.error else "",
+            metrics["history_search"], metrics["history_read"], metrics["memory_search"],
+            metrics["memory_evidence"], progress.calls, f"{progress.tokens:,}", time.monotonic() - started)
+        return stage
 
     @staticmethod
     def _combine(dream0: Dream0Report, dream1: Dream1Report) -> DreamReport:
@@ -188,13 +213,9 @@ class DreamEngine:
         if self.exp_stream is None:
             return
         try:
-            parts = [
-                f"梦境完成: {report.summary[:200]}" if report.summary else "梦境完成（无摘要）",
-                f"短期记忆巩固{report.memories_consolidated}条",
-                f"长期记忆衰减{report.memories_faded}条",
-            ]
-            if report.patterns_extracted:
-                parts.append(f"模式发现{report.patterns_extracted}条")
+            parts = [report.outcome(), f"长期记忆衰减{report.memories_faded}条"]
+            if report.summary:
+                parts.append(report.summary[:200])
             self.exp_stream.log(type="dream", content=" | ".join(parts), importance=0.6)
         except Exception as exc:
             logger.debug("[DreamEngine] experience write failed: %s", exc)

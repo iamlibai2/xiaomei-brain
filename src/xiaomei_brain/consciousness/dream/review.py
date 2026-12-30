@@ -9,10 +9,11 @@ import logging
 from collections import defaultdict
 
 from ...memory import subjects
-from ...memory.evidence import episode_sources, prior_statements, statement_evolution
+from ...memory.evidence import episode_sources, memory_ref, prior_statements, statement_evolution
 from ...memory.evolution import search_text
 from ...memory.review import TurnBatchMemoryReviewer
 from ...memory.scope import MemoryScope
+from .diagnostics import detail
 from .materials import _MESSAGES, collect_sources
 
 logger = logging.getLogger(__name__)
@@ -278,9 +279,15 @@ class DreamReview:
         )
         if not result:
             return False
-        written[sid].append(result[0].memory_id)
+        saved = result[0]
+        written[sid].append(saved.memory_id)
         metrics["written"] += 1
         metrics["revised"] += int(bool(changes))
+        ref = memory_ref(saved.memory_id, short=saved.layer == "short_term")
+        prior = changes[0]["old"] if changes else ""
+        verb = "修正" if changes else "补记"
+        detail(f"{verb}认知 [{ref}] · {owner.id} · {names[sid]} · {aspect}", saved.content,
+               old_ref=prior, previous=candidates[prior]["content"] if prior else "")
         label = action.get("label")
         # A label is a summary. The formation service verified the evidence
         # quote and the old object's identity, not a verbatim title.

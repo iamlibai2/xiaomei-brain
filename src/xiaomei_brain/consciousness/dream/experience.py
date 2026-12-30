@@ -6,9 +6,11 @@ import json
 import logging
 from collections import defaultdict
 
+from ...memory.evidence import memory_ref
 from ...memory.experience import Experience, ExperienceMemory
 from ...memory.review import TurnBatchMemoryReviewer
 from ...memory.scope import MemoryScope
+from .diagnostics import detail
 from .materials import _MESSAGES, collect_sources
 
 _PROMPT = """回看自己做事的过程，想想下次在什么条件下可以做得更好。
@@ -165,7 +167,8 @@ class DreamExperience:
             if key in seen:
                 metrics["duplicates"] += 1
                 continue
-            self.memory.store_experience(exp, user_id=owner.id, evidence_refs=tuple(links[k] for k in refs))
+            mid = self.memory.store_experience(exp, user_id=owner.id, evidence_refs=tuple(links[k] for k in refs))
+            detail(f"新增经验记忆 [{memory_ref(mid)}] · {owner.id}", exp.to_text())
             seen.add(key)
             metrics["written"] += 1
             metrics["reflections"] += int(exp.origin == "reflection")
