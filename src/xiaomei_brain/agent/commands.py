@@ -604,6 +604,7 @@ class MemoryConsole:
 
     def _cmd_relationship(self, user_id: str) -> CommandResult:
         """Show relationship stats: /relationship [user_id]"""
+        from ..consciousness.relationship import relationship_status
         import time as _time
 
         G, V, D, X, R = "\033[32m", "\033[38;5;203m", "\033[38;5;73m", "\033[90m", "\033[0m"
@@ -635,6 +636,8 @@ class MemoryConsole:
 
         r = rows[0]
         lines = [f"  {G}关系{R}  {D}{user_id}{R}"]
+        status = relationship_status(r["depth"], r["trust"], r["closeness"])
+        lines.append(f"  {D}关系状态{R}    {V}{status}{R}")
 
         def _ago(ts: float) -> str:
             age = now - ts

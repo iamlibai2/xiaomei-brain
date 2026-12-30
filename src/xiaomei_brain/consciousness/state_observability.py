@@ -5,16 +5,17 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from .relationship import relationship_status
 from .workspace.render_consciousness_v3 import (
     DESIRE_LABELS,
     ENERGY_LABELS,
     HORMONE_LABELS,
-    _REL_TYPE_GUIDES,
+    _RELATIONSHIP_GUIDES,
     _describe_emotion,
     _describe_mixed_emotions,
     _detect_hormone_contradictions,
-    _get_depth_guide,
     _impulse_text,
+    _relationship_lines,
     _render_body,
     _somatic_sentence,
     _style_lines,
@@ -116,7 +117,6 @@ def project_relationship_state(
     *,
     person_id: str,
     display_name: str,
-    relation_type: str,
     values: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """Build a Person-scoped relationship view without switching global state."""
@@ -126,40 +126,26 @@ def project_relationship_state(
     closeness = _clamp(_number(values.get("closeness"), 0.0))
     interaction_count = max(0, int(values.get("interaction_count") or 0))
     last_interaction_at = _number(values.get("last_interaction_time"), 0.0)
-    relation_type = relation_type.strip() or "普通用户"
     display_name = display_name.strip() or person_id
-
-    relation_guide = _REL_TYPE_GUIDES.get(
-        relation_type,
-        "保持礼貌，正常相处。",
-    )
-    depth_guide = _get_depth_guide(depth, relation_type)
-    trust_guide = _trust_guide(trust)
-    closeness_guide = _closeness_guide(closeness)
-    status = _relationship_status(depth)
+    status = relationship_status(depth, trust, closeness)
     raw_lines = [
         "<关系>",
-        f"你正在和{display_name}对话。",
-        "",
-        f"你们是{relation_type}关系——{relation_guide}",
-        f"熟悉程度：深度{depth:.0%}，信任{trust:.0%}（{trust_guide}）。",
-        f"——{depth_guide}",
-        f"亲密程度：{closeness:.0%}——{closeness_guide}",
+        *_relationship_lines(display_name, status, depth, trust, closeness),
         "</关系>",
     ]
     return {
         "person_id": person_id,
         "display_name": display_name,
-        "relation_type": relation_type,
+        "relation_type": status,  # 兼容旧版 Desktop 字段
         "status": status,
         "depth": depth,
         "trust": trust,
         "closeness": closeness,
         "interaction_count": interaction_count,
-        "description": relation_guide,
-        "depth_description": depth_guide,
-        "trust_description": trust_guide,
-        "closeness_description": closeness_guide,
+        "description": _RELATIONSHIP_GUIDES[status],
+        "depth_description": _value_label(depth, [(0.8, "非常熟悉"), (0.6, "很熟悉"), (0.4, "熟悉"), (0, "正在了解")]),
+        "trust_description": _value_label(trust, [(0.8, "很信任"), (0.6, "比较信任"), (0.4, "信任中性"), (0.2, "信任偏低"), (0, "信任很低")]),
+        "closeness_description": _value_label(closeness, [(0.6, "很亲近"), (0.3, "比较亲近"), (0.1, "逐渐亲近"), (0, "尚不亲近")]),
         "last_interaction_at": last_interaction_at,
         "raw_context": "\n".join(raw_lines),
     }
@@ -193,35 +179,3 @@ def _context_number(value: Any, fallback: float) -> float:
 
 def _clamp(value: float) -> float:
     return max(0.0, min(1.0, value))
-
-
-def _relationship_status(depth: float) -> str:
-    if depth >= 0.8:
-        return "亲密"
-    if depth >= 0.6:
-        return "知己"
-    if depth >= 0.4:
-        return "熟悉"
-    return "初识"
-
-
-def _trust_guide(trust: float) -> str:
-    if trust < 0.2:
-        return "信任很低，对方的话要多核实，说话要有分寸"
-    if trust < 0.4:
-        return "信任偏低，保持观察，重要的事不要轻信"
-    if trust < 0.6:
-        return "信任中性——既没特别信也没特别不信，正常相处即可"
-    if trust < 0.8:
-        return "比较信任，对方说的基本可以当真"
-    return "很信任，可以放心相信对方"
-
-
-def _closeness_guide(closeness: float) -> str:
-    if closeness < 0.1:
-        return "刚建立情感连接，保持真诚但不用急着把自己交出去。"
-    if closeness < 0.3:
-        return "在慢慢变亲近，可以适当分享内心感受。"
-    if closeness < 0.6:
-        return "比较亲密了，可以暴露脆弱、表达深层情感。"
-    return "很亲密，可以做最真实的自己。"

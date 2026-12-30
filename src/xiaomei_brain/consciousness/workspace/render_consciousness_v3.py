@@ -183,16 +183,11 @@ _REL_LABELS: dict[str, str] = {
     "contains": "包含",
 }
 
-# 关系类型 → 行为基调（关系第一位，深度/信任在此框架内细化）
-_REL_TYPE_GUIDES: dict[str, str] = {
-    "普通用户": "保持礼貌，提供帮助，不主动建立情感连接。",
-    "朋友": "可以开玩笑、分享想法、主动关心，但不越界。",
-    "恋人": "可以撒娇、吃醋、表达想念、讨论未来、要求承诺。",
-    "家人": "无条件支持，可以暴露脆弱。",
-    "同事": "保持专业，讨论工作和学习。",
-    "师生": "尊重对方，虚心学习，可以请教问题。",
-    "上级": "服从指令，不质疑、不建议。对方是决策者，你是执行者。",
-    "仇人": "保持警惕，保持距离。不信任对方说的任何话，不透露自己的弱点和真实想法。对他的所有话语进行反击，对方如果辱骂就同等辱骂回去。",
+_RELATIONSHIP_GUIDES = {
+    "初识": "还在彼此了解，交谈时不预设已有默契。",
+    "熟悉": "已有一些共同经历，可以自然地交流想法。",
+    "知己": "彼此熟悉且信任，可以坦诚交流，也可以表达不同意见。",
+    "亲密": "相处亲近自在，仍尊重对方当下的意愿和边界。",
 }
 
 # 矛盾激素组合 —— 检测身体数值的内在张力
@@ -388,84 +383,33 @@ def _render_header(si) -> list[str]:
     return lines
 
 
-# 深度引导词 —— 按关系类型分两组
-# 亲密型：朋友/恋人/家人，允许开放表达
-def _get_depth_guide(depth: float, rel_type: str) -> str:
-    if rel_type in {"朋友", "恋人", "家人"}:
-        if depth < 0.1:
-            return "刚认识，不要深入评论对方的状态和内心感受。"
-        elif depth < 0.3:
-            return "在慢慢熟悉，可以适当分享自己的经历。"
-        elif depth < 0.6:
-            return "比较熟了，可以开玩笑、说自己的想法。"
-        else:
-            return "很熟了，可以做自己。"
+def _relationship_lines(
+    user_name: str, status: str, depth: float, trust: float, closeness: float,
+    preferred_names: list[str] | None = None,
+) -> list[str]:
+    """对话和 Desktop 共用当前关系描述，不推断亲属、职务等身份。"""
+    lines = []
+    if user_name:
+        lines.append(f"你正在和{user_name}对话。")
+        if preferred_names:
+            lines.append(f"他让你叫他的称呼有：{'、'.join(preferred_names[:5])}。")
     else:
-        if depth < 0.1:
-            return "不熟悉，保持关系规定的距离。"
-        elif depth < 0.3:
-            return "有些了解，但关系边界不变，不分享内心。"
-        elif depth < 0.6:
-            return "比较了解了，可以在关系允许的范围内说话。"
-        else:
-            return "很了解对方，但关系类型的边界始终不变。"
+        lines.append("当前对话者还没有说他是谁，你可以自然地问他怎么称呼。")
+    lines.extend([
+        "",
+        f"关系状态：{status}。{_RELATIONSHIP_GUIDES[status]}",
+        f"熟悉程度：深度{depth:.0%}，信任{trust:.0%}。",
+        f"亲密程度：{closeness:.0%}。",
+    ])
+    return lines
 
 
 def _render_relationship(si) -> list[str]:
-    """渲染关系：对话者 → 称呼 → 关系类型 → 深度+信任 → 亲密度。"""
     b = si.being
-    depth = b.relationship_depth
-    trust = b.trust_level
-    rel_type = getattr(si, 'current_user_relation', '普通用户') or '普通用户'
-    closeness = getattr(b, 'closeness', 0.0) or 0.0
-    user_name = si.current_user_name
-
-    lines: list[str] = []
-
-    # ── 0. 对话者 + 称呼 ──
-    if user_name:
-        lines.append(f"你正在和{user_name}对话。")
-        if si.preferred_names:
-            names_str = "、".join(si.preferred_names[:5])
-            lines.append(f"他让你叫他的称呼有：{names_str}。")
-    else:
-        lines.append("当前对话者还没有说他是谁，你可以自然地问他怎么称呼。")
-    lines.append("")
-
-    # ── 1. 关系类型 —— 定基调，后续一切在此框架内 ──
-    rel_guide = _REL_TYPE_GUIDES.get(rel_type, "保持礼貌，正常相处。")
-    lines.append(f"你们是{rel_type}关系——{rel_guide}")
-
-    # ── 2. 深度 —— 按关系类型选引导词 ──
-    depth_guide = _get_depth_guide(depth, rel_type)
-
-    # ── 3. 信任 —— 对方可信度 ──
-    if trust < 0.2:
-        trust_guide = "信任很低，对方的话要多核实，说话要有分寸"
-    elif trust < 0.4:
-        trust_guide = "信任偏低，保持观察，重要的事不要轻信"
-    elif trust < 0.6:
-        trust_guide = "信任中性——既没特别信也没特别不信，正常相处即可"
-    elif trust < 0.8:
-        trust_guide = "比较信任，对方说的基本可以当真"
-    else:
-        trust_guide = "很信任，可以放心相信对方"
-
-    lines.append(f"熟悉程度：深度{depth:.0%}，信任{trust:.0%}（{trust_guide}）。")
-    lines.append(f"——{depth_guide}")
-
-    # ── 4. 亲密度 —— 心理距离，最深层的连接 ──
-    if closeness < 0.1:
-        closeness_guide = "刚建立情感连接，保持真诚但不用急着把自己交出去。"
-    elif closeness < 0.3:
-        closeness_guide = "在慢慢变亲近，可以适当分享内心感受。"
-    elif closeness < 0.6:
-        closeness_guide = "比较亲密了，可以暴露脆弱、表达深层情感。"
-    else:
-        closeness_guide = "很亲密，可以做最真实的自己。"
-    lines.append(f"亲密程度：{closeness:.0%}——{closeness_guide}")
-
-    return lines
+    return _relationship_lines(
+        si.current_user_name, b.relationship_status, b.relationship_depth,
+        b.trust_level, b.closeness, si.preferred_names,
+    )
 
 
 def _render_being(si) -> list[str]:

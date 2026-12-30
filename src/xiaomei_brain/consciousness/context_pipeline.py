@@ -16,6 +16,7 @@ from typing import Any
 
 from xiaomei_brain.agent.message_utils import estimate_content_tokens
 from xiaomei_brain.base.message_utils import estimate_tokens
+from xiaomei_brain.consciousness.relationship import RelationshipView
 from xiaomei_brain.consciousness.workspace import inject_consciousness
 from xiaomei_brain.consciousness.workspace.salience_profile import SalienceProfile
 from xiaomei_brain.agent.render_execution_context import render_execution_context
@@ -34,7 +35,7 @@ def _timed_execution_context(agent: Any, user_input: str) -> tuple[str, int]:
     return rendered, round((_time.perf_counter() - started) * 1000)
 
 
-def _project_self_image(self_image: Any) -> Any:
+def _project_self_image(self_image: Any, *, person_id: str | None = None) -> Any:
     """Create an execution-local view without cloning the Agent's identity.
 
     Memory windows and current-person fields are prompt material, not durable
@@ -43,10 +44,27 @@ def _project_self_image(self_image: Any) -> Any:
     body, intent and durable identity remain shared.
     """
     projected = copy.copy(self_image)
-    for name in ("memory", "mind", "history"):
+    for name in ("memory", "mind", "history", "being"):
         value = getattr(self_image, name, None)
         if value is not None:
             setattr(projected, name, copy.copy(value))
+    # 首轮回复前引擎可能还指向 default 或上一个人。读取不应切换共享引擎。
+    being = getattr(projected, "being", None)
+    engine = getattr(being, "_relationship_engine", None)
+    if not person_id or person_id != getattr(self_image, "current_user_id", None):
+        projected.preferred_names = []
+    if engine is not None:
+        being._relationship_engine = None
+        if person_id and person_id not in {"global", "system", "default"}:
+            try:
+                values = engine.snapshot_for(person_id)
+                being._relationship_engine = RelationshipView(
+                    depth=float(values["depth"]),
+                    trust=float(values["trust"]),
+                    closeness=float(values["closeness"]),
+                )
+            except Exception:
+                logger.exception("[ContextPipeline] 关系读取失败，本轮省略关系信息")
     return projected
 
 
@@ -369,7 +387,8 @@ def _build_context_impl(
             user_input,
         )
         shared_self_image = self_image
-        self_image = _project_self_image(self_image)
+        user_id = getattr(agent, "user_id", "")
+        self_image = _project_self_image(self_image, person_id=user_id)
         # ── 统一路径：SelfImage + memory_window ──
         from .memory_window import refresh_memory_window
 
@@ -403,13 +422,9 @@ def _build_context_impl(
             recent_dialog_user_id=None,
         )
         memory_ms = round((_time.perf_counter() - memory_started) * 1000)
-        user_id = getattr(agent, 'user_id', '')
         self_image.current_user_name = getattr(agent, 'user_display_name', '')
         self_image.current_user_id = user_id or "global"
-        identity_mgr = getattr(agent, 'identity_mgr', None)
-        if identity_mgr:
-            self_image.current_user_relation = identity_mgr.get_relation(user_id)
-            logger.info("[ContextPipeline] relation: user_id=%s → %s", user_id, self_image.current_user_relation)
+        logger.info("[ContextPipeline] relation: user_id=%s → %s", user_id, getattr(self_image, "current_user_relation", ""))
         # 传递上条用户消息的时间戳，供 _render_header 计算时差
         self_image._last_user_msg_time = getattr(agent, '_last_user_msg_time', None)
         profile = _load_salience_profile(agent)
@@ -560,7 +575,7 @@ def _build_simple_context_impl(
     from xiaomei_brain.memory.dag import DAGSummaryGraph
 
     agent = getattr(consciousness, "agent", None)
-    projected = _project_self_image(consciousness.self_image)
+    projected = _project_self_image(consciousness.self_image, person_id=user_id)
     scope_user_id = user_id or "global"
     if agent is not None:
         refresh_memory_window(
@@ -578,14 +593,10 @@ def _build_simple_context_impl(
             recent_dialog_session_id=session_id,
             recent_dialog_user_id=None,
         )
-        identity_mgr = getattr(agent, "identity_mgr", None)
-        projected.current_user_id = user_id or ""
-        projected.current_user_name = (
-            identity_mgr.get_display_name(user_id) if identity_mgr and user_id else ""
-        )
-        projected.current_user_relation = (
-            identity_mgr.get_relation(user_id) if identity_mgr and user_id else ""
-        )
+    projected.current_user_id = user_id or ""
+    people = getattr(agent, "people_service", None)
+    person = people.store.get_person(user_id) if people and user_id else None
+    projected.current_user_name = person.display_name if person else ""
     rendered = inject_consciousness(
         projected,
         mode=mode,

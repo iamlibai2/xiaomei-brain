@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from ..base.sqlite_store import SQLiteStore
@@ -96,6 +97,29 @@ class RelationshipStorage(SQLiteStore):
         conn.commit()
 
 
+def relationship_status(depth: float, trust: float, closeness: float) -> str:
+    """熟悉程度由交往深度决定；更高阶段还需要信任和亲密度。"""
+    if depth >= 0.8 and trust >= 0.8 and closeness >= 0.6:
+        return "亲密"
+    if depth >= 0.6 and trust >= 0.6 and closeness >= 0.3:
+        return "知己"
+    if depth >= 0.4:
+        return "熟悉"
+    return "初识"
+
+
+@dataclass(frozen=True)
+class RelationshipView:
+    """本轮 Being 只读取这三个值，不持有可切换人物的关系引擎。"""
+
+    depth: float
+    trust: float
+    closeness: float
+
+    def get_relationship_status(self) -> str:
+        return relationship_status(self.depth, self.trust, self.closeness)
+
+
 class RelationshipEngine:
     """关系引擎 — 事件驱动 + 衰减 + SQLite 持久化。"""
 
@@ -119,9 +143,12 @@ class RelationshipEngine:
         Args:
             user_id: 要加载的用户 ID，None = 使用当前 user_id
         """
-        uid = user_id or self._user_id
-        self._user_id = uid
+        with self._scope_lock:
+            self._load_locked(user_id or self._user_id)
+
+    def _load_locked(self, uid: str) -> None:
         data = self._storage.load(uid)
+        self._loaded = False
         if data:
             self.depth = float(data.get("depth", 0.0))
             self.trust = float(data.get("trust", 0.1))
@@ -140,13 +167,15 @@ class RelationshipEngine:
             self.interaction_count = 0
             self.last_interaction_time = 0.0
             logger.info("[Relationship] 无历史数据 user=%s，使用默认值", uid)
+        self._user_id = uid
         self._loaded = True
 
     def switch_user(self, user_id: str) -> None:
         """切换到指定用户，加载对应关系数据。"""
-        if user_id == self._user_id and self._loaded:
-            return
-        self.load(user_id)
+        with self._scope_lock:
+            if user_id == self._user_id and self._loaded:
+                return
+            self._load_locked(user_id)
 
     def save(self) -> None:
         """保存到 DB。"""
@@ -282,15 +311,7 @@ class RelationshipEngine:
     # ── 关系状态 ────────────────────────────────────────
 
     def get_relationship_status(self) -> str:
-        """从 depth 算关系状态。"""
-        if self.depth >= 0.8:
-            return "亲密"
-        elif self.depth >= 0.6:
-            return "知己"
-        elif self.depth >= 0.4:
-            return "熟悉"
-        else:
-            return "初识"
+        return relationship_status(self.depth, self.trust, self.closeness)
 
     def get_summary(self) -> str:
         """返回关系摘要。"""
@@ -303,15 +324,16 @@ class RelationshipEngine:
 
     def snapshot_for(self, user_id: str) -> dict[str, Any]:
         """Read one Person's relationship without changing the active Person."""
-        if user_id == self._user_id and self._loaded:
-            return {
-                "user_id": user_id,
-                "depth": self.depth,
-                "trust": self.trust,
-                "closeness": self.closeness,
-                "interaction_count": self.interaction_count,
-                "last_interaction_time": self.last_interaction_time,
-            }
+        with self._scope_lock:
+            if user_id == self._user_id and self._loaded:
+                return {
+                    "user_id": user_id,
+                    "depth": self.depth,
+                    "trust": self.trust,
+                    "closeness": self.closeness,
+                    "interaction_count": self.interaction_count,
+                    "last_interaction_time": self.last_interaction_time,
+                }
         stored = self._storage.load(user_id)
         return stored or {
             "user_id": user_id,

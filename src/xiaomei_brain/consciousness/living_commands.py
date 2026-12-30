@@ -136,7 +136,7 @@ def cmd_show_inner_thought(living: ConsciousLiving, args: str = "") -> None:
     living._print_prompt()
 
 
-def cmd_show_identity(living: ConsciousLiving, args: str = "") -> None:
+def cmd_show_identity(living: ConsciousLiving, args: str = "", *, person_id: str | None = None) -> None:
     """显示意识全景: /identity, /identity map <alias> <target>"""
     G, V, D, X, R = "\033[32m", "\033[38;5;203m", "\033[38;5;73m", "\033[90m", "\033[0m"
     args = args.strip()
@@ -165,8 +165,10 @@ def cmd_show_identity(living: ConsciousLiving, args: str = "") -> None:
         return
 
     # ── /identity（无参数）─ 显示全景 ─────────────────
+    from .context_pipeline import _project_self_image
+
     logger.info("[CLI] 执行命令: identity")
-    si = living.consciousness.get_self_image()
+    si = _project_self_image(living.consciousness.get_self_image(), person_id=person_id)
 
     print(f"\n  {V}══ 意识全景 ══{R}", flush=True)
 
@@ -176,9 +178,11 @@ def cmd_show_identity(living: ConsciousLiving, args: str = "") -> None:
     print(f"  {D}基础性格{R}  {si.being.personality}", flush=True)
 
     print(f"\n  {G}L2 · 社会身份{R}  {X}(动态变化){R}", flush=True)
-    print(f"  {D}关系状态{R}  {si.being.relationship_status}", flush=True)
-    print(f"  {D}关系深度{R}  {si.being.relationship_depth:.2f}", flush=True)
-    print(f"  {D}用户信任{R}  {si.being.trust_level:.2f}", flush=True)
+    if si.being.has_relationship:
+        print(f"  {D}关系状态{R}  {si.being.relationship_status}", flush=True)
+        print(f"  {D}关系深度{R}  {si.being.relationship_depth:.2f}", flush=True)
+        print(f"  {D}信任程度{R}  {si.being.trust_level:.2f}", flush=True)
+        print(f"  {D}亲密程度{R}  {si.being.closeness:.2f}", flush=True)
 
     print(f"\n  {G}L4 · 状态身份{R}  {X}(实时变化){R}", flush=True)
     print(f"  {D}心情{R}      {si.body.mood}", flush=True)
@@ -609,9 +613,6 @@ def cmd_user(living: ConsciousLiving, args: str = "") -> None:
         if si:
             si.current_user_name = display_name
             si.current_user_id = identity_id
-            identity_mgr = getattr(living, '_identity_mgr', None)
-            if identity_mgr:
-                si.current_user_relation = identity_mgr.get_relation(identity_id)
             ltm = getattr(living.agent, 'longterm_memory', None)
             si.load_preferred_names(identity_id, ltm)
 

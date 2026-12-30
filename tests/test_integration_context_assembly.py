@@ -3,16 +3,22 @@
 import os
 import tempfile
 import time as _time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from xiaomei_brain.consciousness.context_pipeline import (
+    _project_self_image,
     _wait_for_dag_compaction_if_needed,
     build_context,
+    build_simple_context,
     determine_mode,
 )
 from xiaomei_brain.consciousness.memory_window import refresh_memory_window
+from xiaomei_brain.consciousness.relationship import RelationshipEngine
+from xiaomei_brain.consciousness.self_image_proxy import SelfImage
+from xiaomei_brain.consciousness.state_observability import project_relationship_state
 
 
 # ── Helpers ───────────────────────────────────────────────────────────
@@ -176,6 +182,115 @@ def test_context_without_dag_pressure_does_not_wait():
     _wait_for_dag_compaction_if_needed(agent, 50000)
 
     agent._auto_compact.assert_not_called()
+
+
+@pytest.fixture
+def relationship_image(tmp_path):
+    engine = RelationshipEngine(str(tmp_path / "relationships.db"))
+    engine._storage.save("person-a", 0.62, 0.97, 0.37, 120, 100, 100)
+    engine._storage.save("person-b", 0.45, 0.58, 0.21, 80, 100, 100)
+    engine.load()
+    image = SelfImage()
+    image.being._relationship_engine = engine
+    yield image
+    engine._storage.close()
+
+
+@patch("xiaomei_brain.consciousness.context_pipeline.render_execution_context", return_value="")
+@patch("xiaomei_brain.consciousness.memory_window.refresh_memory_window")
+def test_relationship_first_turn_uses_stored_person_without_switching(
+    _refresh, _execution, relationship_image,
+):
+    identity = MagicMock()
+    identity.get_relation.return_value = "普通用户"
+    agent = _make_mock_agent(user_id="person-a", user_display_name="甲", identity_mgr=identity)
+    engine = relationship_image.being._relationship_engine
+    prompt = build_context(agent, "你好", self_image=relationship_image)[0]["content"]
+
+    assert "你正在和甲对话" in prompt
+    identity.get_relation.assert_not_called()
+    assert "知己" in prompt
+    assert "普通用户" not in prompt
+    assert "关系类型的边界" not in prompt
+    assert "深度62%，信任97%" in prompt
+    assert "亲密程度：37%" in prompt
+    state = project_relationship_state(
+        person_id="person-a", display_name="甲", values=engine.snapshot_for("person-a"),
+    )
+    assert state["status"] == state["relation_type"] == "知己"
+    assert state["raw_context"] in prompt
+    assert engine._user_id == "default"
+    assert engine.depth == 0
+    assert engine.snapshot_for("person-a")["interaction_count"] == 120
+
+
+@patch("xiaomei_brain.memory.dag.DAGSummaryGraph.for_agent", return_value=None)
+@patch("xiaomei_brain.consciousness.memory_window.refresh_memory_window")
+def test_relationship_simple_context_uses_target_or_no_person(
+    _refresh, _dag, relationship_image,
+):
+    engine = relationship_image.being._relationship_engine
+    engine.switch_user("person-a")
+    identity = MagicMock()
+    identity.get_relation.return_value = "上级"
+    people = MagicMock()
+    people.store.get_person.return_value = SimpleNamespace(display_name="乙")
+    agent = SimpleNamespace(identity_mgr=identity, people_service=people)
+    consciousness = SimpleNamespace(self_image=relationship_image, agent=agent)
+
+    prompt = build_simple_context(consciousness, user_id="person-b")
+    assert "你正在和乙对话" in prompt
+    identity.get_relation.assert_not_called()
+    assert "关系状态：熟悉" in prompt
+    assert "上级" not in prompt
+    assert "深度45%，信任58%" in prompt
+    assert "亲密程度：21%" in prompt
+    assert "<关系>" not in build_simple_context(consciousness)
+    assert engine._user_id == "person-a"
+
+
+def test_relationship_view_is_stable_across_switches(relationship_image):
+    engine = relationship_image.being._relationship_engine
+    engine.switch_user("person-a")
+    engine.trust = 0.88  # 尚未持久化的当前值
+    a = _project_self_image(relationship_image, person_id="person-a")
+    engine.switch_user("person-b")
+    b = _project_self_image(relationship_image, person_id="person-b")
+    new = _project_self_image(relationship_image, person_id="person-new")
+
+    assert (a.being.relationship_status, a.being.trust_level) == ("知己", 0.88)
+    assert (b.being.relationship_status, b.being.trust_level) == ("熟悉", 0.58)
+    assert (new.being.relationship_depth, new.being.trust_level) == (0.0, 0.1)
+    assert engine._storage.load("person-new") is None
+    assert relationship_image.being._relationship_engine is engine
+
+
+def test_relationship_load_failure_never_relabels_previous_person(relationship_image):
+    engine = relationship_image.being._relationship_engine
+    engine.switch_user("person-a")
+    with patch.object(engine._storage, "load", side_effect=OSError("unavailable")):
+        with pytest.raises(OSError):
+            engine.switch_user("person-b")
+        assert not _project_self_image(relationship_image, person_id="person-b").being.has_relationship
+    assert engine._user_id == "person-a"
+    assert engine.snapshot_for("person-b")["depth"] == 0.45
+
+
+def test_relationship_cli_queries_logged_in_person_not_active_engine(relationship_image, capsys):
+    from xiaomei_brain.agent.commands import MemoryConsole
+    from xiaomei_brain.cli.local_commands import execute_local_command
+
+    engine = relationship_image.being._relationship_engine
+    engine.switch_user("person-b")
+    living = SimpleNamespace(
+        consciousness=SimpleNamespace(get_self_image=lambda: relationship_image, _state_buffer=[]),
+        agent=SimpleNamespace(commands=MemoryConsole(conversation_db=engine._storage)),
+        _print_prompt=lambda: None,
+    )
+    for command in ("/identity", "/relationship"):
+        result = execute_local_command(living, command, user_id="person-a", session_id="test")
+        assert "知己" in capsys.readouterr().out + result.output
+    assert engine._user_id == "person-b"
 
 
 @patch("xiaomei_brain.consciousness.context_pipeline.inject_consciousness")

@@ -720,7 +720,7 @@ function StatusPanel({
         {relationship ? (
           <>
             <div className="relationship-summary">
-              <strong>{relationship.relationType} · {relationship.status}</strong>
+              <strong>{relationship.status || relationship.relationType}</strong>
               <span>{relationship.description}</span>
             </div>
             <StateMetricList metrics={[

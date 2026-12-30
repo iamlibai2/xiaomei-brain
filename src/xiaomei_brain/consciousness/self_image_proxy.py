@@ -59,8 +59,11 @@ class SelfImage:
         self._state_buffer: Any = None           # StateChangeBuffer 引用（L1→L2/L3 调度）
         self.current_user_name: str = ""         # 当前对话者显示名
         self.current_user_id: str = ""           # 当前对话者 ID
-        self.current_user_relation: str = "普通用户"  # 与当前对话者的关系类型
         self.preferred_names: list[str] = []    # 用户称呼列表（load_preferred_names 填充）
+
+    @property
+    def current_user_relation(self) -> str:
+        return self.being.relationship_status
 
     def load_preferred_names(self, user_id: str, longterm_memory: Any = None) -> None:
         """初始化时一次向量召回，加载该用户的所有称呼到 preferred_names。

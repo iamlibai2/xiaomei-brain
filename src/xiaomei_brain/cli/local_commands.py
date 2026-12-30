@@ -54,6 +54,11 @@ def execute_local_command(
             handled=True,
             output=_list_sessions(living, session_id),
         )
+    if command == "identity" and not args:
+        from ..consciousness.living_commands import cmd_show_identity
+
+        cmd_show_identity(living, person_id=user_id)
+        return LocalCommandResult(handled=True)
 
     console = getattr(getattr(living, "agent", None), "commands", None)
     if console is not None:
