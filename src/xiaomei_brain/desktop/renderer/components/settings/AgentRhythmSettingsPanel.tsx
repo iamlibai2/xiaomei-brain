@@ -199,7 +199,7 @@ export function AgentRhythmSettingsPanel({ agentId, connected }: Props) {
           <Icon name="chevron-right" size={14} />
           <span>{t("rhythmSettingsUi.idleState", { minutes: draft.idle_after_minutes })}</span>
           <Icon name="chevron-right" size={14} />
-          <span>{t("rhythmSettingsUi.sleepState", { hours: Number((draft.sleep_after_idle_minutes / 60).toFixed(2)) })}</span>
+          <span>{t("rhythmSettingsUi.sleepState", { minutes: draft.sleep_after_idle_minutes })}</span>
           <Icon name="chevron-right" size={14} />
           <span>{t("rhythmSettingsUi.dreamState", { minutes: draft.dream_after_minutes })}</span>
         </div>
@@ -217,11 +217,11 @@ export function AgentRhythmSettingsPanel({ agentId, connected }: Props) {
           icon="moon"
           title={t("rhythmSettingsUi.sleepAfter")}
           description={t("rhythmSettingsUi.sleepAfterHint")}
-          value={draft.sleep_after_idle_minutes / 60}
-          unit={t("rhythmSettingsUi.hours")}
-          min={1 / 60}
-          max={168}
-          onChange={(value) => updateNumber("sleep_after_idle_minutes", value * 60)}
+          value={draft.sleep_after_idle_minutes}
+          unit={t("rhythmSettingsUi.minutes")}
+          min={1}
+          max={10080}
+          onChange={(value) => updateNumber("sleep_after_idle_minutes", value)}
         />
         <DurationRow
           icon="sparkles"

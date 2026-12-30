@@ -415,7 +415,7 @@
       "since": "Recording since {{value}}",
       "noRecords": "No usage has been recorded yet",
       "turnDetails": "Input {{input}} · output {{output}} · {{latency}} seconds",
-      "contextPressure": "Conversation {{current}} / {{threshold}}",
+      "contextPressure": "Uncompressed: {{current}} · Threshold: {{threshold}}",
       "contextPressureReached": "Compaction threshold reached",
       "contextPressureHint": "Unsummarized conversation messages use {{current}} tokens; DAG compaction starts at {{threshold}} tokens ({{percent}}%)",
       "category": {
@@ -897,7 +897,7 @@
       "lifecycleHint": "Idle starts from the last interaction. The sleep timer starts again upon entering idle. A new message wakes the Agent.",
       "awakeState": "Awake",
       "idleState": "Idle after {{minutes}} min",
-      "sleepState": "Sleep {{hours}} hours later",
+      "sleepState": "Sleep {{minutes}} minutes later",
       "dreamState": "Dream after {{minutes}} min asleep",
       "idleAfter": "Enter idle",
       "idleAfterHint": "Move from awake to idle after this period without activity.",

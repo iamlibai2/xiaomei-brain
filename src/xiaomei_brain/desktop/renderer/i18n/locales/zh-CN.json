@@ -415,7 +415,7 @@
       "since": "统计自 {{value}} 起",
       "noRecords": "尚无用量记录",
       "turnDetails": "输入 {{input}} · 输出 {{output}} · 耗时 {{latency}} 秒",
-      "contextPressure": "对话 {{current}} / {{threshold}}",
+      "contextPressure": "未压缩：{{current}} · 阈值：{{threshold}}",
       "contextPressureReached": "已达压缩阈值",
       "contextPressureHint": "当前未压缩会话消息 {{current}} tokens；达到 {{threshold}} tokens 时触发 DAG 压缩（{{percent}}%）",
       "category": {
@@ -897,7 +897,7 @@
       "lifecycleHint": "从最后一次互动计算进入空闲；进入空闲后重新计时，达到睡眠时间才自动入睡。收到新消息后 Agent 会醒来。",
       "awakeState": "清醒",
       "idleState": "{{minutes}} 分钟后空闲",
-      "sleepState": "再过 {{hours}} 小时睡眠",
+      "sleepState": "再过 {{minutes}} 分钟睡眠",
       "dreamState": "睡眠 {{minutes}} 分钟后入梦",
       "idleAfter": "进入空闲",
       "idleAfterHint": "持续没有新活动后，从清醒转为空闲。",
