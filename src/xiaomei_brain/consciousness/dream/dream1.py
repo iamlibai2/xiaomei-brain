@@ -12,6 +12,7 @@ from .dream0 import Dream0Report, DreamStageResult
 from .emotion_processor import EmotionProcessor
 from .experience import DreamExperience
 from .review import DreamReview
+from .synthesis import synthesise_beliefs
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +72,32 @@ class Dream1:
                     stage, title, "failed", f"本轮{title}未完成", error=type(exc).__name__,
                 ))
         self._extract_experiences(report, dream0.cutoff)
+        self._understand_subjects(report, dream0.cutoff)
         self._synthesise(report, dream0)
         self._extract_patterns(report)
         return report
+
+    def _understand_subjects(self, report: Dream1Report, cutoff: float) -> None:
+        if self.review.db is None or self.review.llm is None or self.review.formation.long_term is None:
+            return
+        try:
+            metrics = synthesise_beliefs(self.review, cutoff)
+            if not metrics or not metrics["calls"]:
+                report.stages.append(DreamStageResult(
+                    "synthesis", "综合认知", "skipped", "没有足够的新材料", metrics=metrics or {},
+                ))
+                return
+            report.stages.append(DreamStageResult(
+                "synthesis", "综合认知",
+                summary=(f"整理 {metrics['subjects']} 个对象，形成 {metrics['written']} 条综合认知，"
+                         f"重复 {metrics['duplicates']} 条，未采纳 {metrics['rejected']} 条"),
+                metrics=metrics,
+            ))
+        except Exception as exc:
+            logger.warning("[Dream1] belief synthesis failed: %s", type(exc).__name__)
+            report.stages.append(DreamStageResult(
+                "synthesis", "综合认知", "failed", "综合认知整理未完成", error=type(exc).__name__,
+            ))
 
     def _extract_experiences(self, report: Dream1Report, cutoff: float) -> None:
         if self.ltm is None or self.review.db is None or self.review.llm is None:

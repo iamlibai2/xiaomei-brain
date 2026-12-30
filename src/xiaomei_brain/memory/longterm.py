@@ -947,14 +947,14 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         if current_version < 6:
             self._migrate_v6(conn)
 
-        if current_version < 7:
+        if current_version < 9:
             ensure_evolution_schema(conn, "memories")
-            self._set_schema_version("longterm", 7)
         if current_version < 8:
             subjects.ensure_subjects(conn, "memories")
-            self._set_schema_version("longterm", 8)
         else:
             subjects.ensure_roles(conn)
+        if current_version < 9:
+            self._set_schema_version("longterm", 9)
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_strength ON memories(strength)")
@@ -1183,7 +1183,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             if meaning:
                 columns = meaning.columns(memory_uid)
                 conn.execute(
-                    """UPDATE memories SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?,
+                    """UPDATE memories SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?, belief_level=?,
                            valid_from=CASE WHEN ?='belief' THEN COALESCE(?, event_time_end, event_time, created_at) END
                        WHERE id=?""",
                     (*columns, meaning.nature, valid_from, memory_id),

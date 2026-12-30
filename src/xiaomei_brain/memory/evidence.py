@@ -140,6 +140,20 @@ _SOURCES = f"""
 """
 
 
+def statement_backed_refs(conn, owner: MemoryScope, refs, cutoff) -> set[str]:
+    """Direct, completed statements only, including evidence retained on promotion."""
+    if not refs or owner.kind != "person":
+        return set()
+    rows = conn.execute(f"""
+        SELECT DISTINCT l.ref {_SOURCES}
+        AND l.evidence_type='message' AND m.role='user' AND m.created_at<=:cutoff
+        AND CASE WHEN json_valid(m.metadata)
+            THEN COALESCE(json_extract(m.metadata,'$.status'),'completed')='completed' END
+    """, dict(owner=owner.id, group=owner.id.startswith("conversation:"), now=time.time(),
+              cutoff=cutoff, refs=json.dumps(list(refs))))
+    return {r[0] for r in rows}
+
+
 def document_backed_refs(conn, owner: MemoryScope, refs, now) -> set[str]:
     """Verify direct document citations, including those retained after promotion."""
     if not refs or owner.kind != "person":

@@ -195,11 +195,14 @@ def describe(conn, items: list[dict]) -> None:
     known = {m["memory_uid"]: m for m in items if m.get("memory_uid")}
     if not known:
         return
+    # Only episodes inherit subjects from the beliefs they support. An atomic
+    # belief contributing to a synthesis keeps its original endpoints.
+    episodes = [uid for uid, item in known.items() if item.get("nature") == "event"]
     rows = conn.execute("""
         WITH wanted(uid) AS (SELECT value FROM json_each(?)),
         related(uid, target) AS (
             SELECT uid, uid FROM wanted
-            UNION SELECT uid, target_uid FROM wanted JOIN memory_links ON source_uid=uid
+            UNION SELECT value, target_uid FROM json_each(?) JOIN memory_links ON source_uid=value
                   WHERE relation='supports'
         )
         SELECT r.uid, s.id, s.name, s.scope_type, s.scope_id, a.alias, ms.role
@@ -207,7 +210,7 @@ def describe(conn, items: list[dict]) -> None:
         JOIN subjects s ON s.id=ms.subject_id
         LEFT JOIN subject_aliases a ON a.subject_id=s.id AND a.retired_at IS NULL
         ORDER BY COALESCE(ms.role='related',0), s.id, a.created_at DESC
-    """, (json.dumps(list(known)),))
+    """, (json.dumps(list(known)), json.dumps(episodes)))
     labels = defaultdict(dict)
     for uid, sid, name, kind, owner, alias, role in rows:
         item = known[uid]
@@ -472,7 +475,8 @@ def members(conn, owner: MemoryScope, ids: list[int], *, short: bool, now: float
             WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.status='active'
               AND (:include_calculated OR m.basis IS NOT 'calculated')
               AND (m.valid_until IS NULL OR m.valid_until>:now) {verified}
-              AND (m.nature='belief' OR (:events AND m.nature='event'))
+              AND ((m.nature='belief' AND (NOT :events OR (l.uid,l.sid) IN (SELECT uid,sid FROM bound)))
+                   OR (:events AND m.nature='event'))
         )
         SELECT m.*, r.more_facets FROM {table} m JOIN (
             SELECT id, MAX(:bounded AND total>32) AS more_facets

@@ -25,6 +25,7 @@ class Meaning:
     related_subject: str = field(default="", compare=False)
     related_subject_id: str = field(default="", compare=False)
     evidence_id: int | None = field(default=None, compare=False)
+    belief_level: str = "atomic"
 
     @classmethod
     def parse(cls, raw: dict[str, Any]) -> Meaning | None:
@@ -85,9 +86,10 @@ class Meaning:
                 return False
         return related is not None
 
-    def columns(self, uid: str | None = None) -> tuple[str, ...]:
+    def columns(self, uid: str | None = None) -> tuple[str | None, ...]:
         return (uid or uuid4().hex, self.nature, self.basis, self.subject, self.aspect,
-                self.state if self.nature == "belief" else "")
+                self.state if self.nature == "belief" else "",
+                self.belief_level if self.nature == "belief" else None)
 
 
 def ensure_evolution_schema(conn: sqlite3.Connection, table: str) -> None:
@@ -102,6 +104,10 @@ def ensure_evolution_schema(conn: sqlite3.Connection, table: str) -> None:
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    if "belief_level" not in columns:
+        conn.execute(f"""ALTER TABLE {table} ADD COLUMN belief_level TEXT
+                         CHECK(belief_level IN ('atomic','synthesis'))""")
+        conn.execute(f"UPDATE {table} SET belief_level='atomic' WHERE nature='belief'")
     conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_uid "
                  f"ON {table}(memory_uid) WHERE memory_uid IS NOT NULL")
     conn.execute("""CREATE TABLE IF NOT EXISTS memory_links (

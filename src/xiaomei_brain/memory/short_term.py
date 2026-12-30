@@ -135,6 +135,8 @@ class ShortTermMemoryStore(SQLiteStore):
             self._set_schema_version("short_subjects", 1)
         else:
             subjects.ensure_roles(conn)
+        if not any(r[1] == "synthesis_checked_at" for r in conn.execute("PRAGMA table_info(subjects)")):
+            conn.execute("ALTER TABLE subjects ADD COLUMN synthesis_checked_at REAL")
         messages_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
         ).fetchone()
@@ -337,7 +339,7 @@ class ShortTermMemoryStore(SQLiteStore):
             if meaning:
                 columns = meaning.columns()
                 conn.execute(
-                    """UPDATE memories0 SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?,
+                    """UPDATE memories0 SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?, belief_level=?,
                            valid_from=CASE WHEN ?='belief' THEN COALESCE(event_time_end, event_time, created_at) END
                        WHERE id=?""",
                     (*columns, meaning.nature, memory_id),
