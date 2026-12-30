@@ -80,6 +80,18 @@ class _RepeatedToolResultGuard:
         self._identical_count = 0
 
 
+def _parse_tool_arguments(raw: Any) -> tuple[dict, str]:
+    """Return display arguments and an error, never execute a malformed call as {}."""
+    try:
+        args = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, RecursionError) as exc:
+        return {}, (f"Error: Invalid tool arguments ({exc}). Tool not executed. "
+                    "Provide a valid JSON object with double-quoted keys and strings.")
+    if not isinstance(args, dict):
+        return {}, "Error: Tool arguments must be a JSON object. Tool not executed."
+    return args, ""
+
+
 def _tool_result_failed(result: Any) -> bool:
     """Classify both textual and structured tool failures consistently."""
     text = normalize_tool_result(result).strip()
@@ -695,11 +707,7 @@ class Agent:
                             )
                             _cancelled = True
                             break
-                        # Parse JSON arguments string → dict
-                        try:
-                            args_dict = json.loads(tc.arguments) if isinstance(tc.arguments, str) else tc.arguments
-                        except json.JSONDecodeError:
-                            args_dict = {}
+                        args_dict, argument_error = _parse_tool_arguments(tc.arguments)
                         # Collapsed display + buffer storage
                         idx = self.tool_call_buffer.add(tc.name, args_dict, "")  # placeholder
                         _print(get_hint(tc.name))
@@ -710,7 +718,7 @@ class Agent:
                         logger.debug("Tool call: %s(%s)", tc.name, args_dict)
 
                         # 重试检测：同一工具+参数失败超过2次则拦截
-                        call_key = (tc.name, json.dumps(args_dict, sort_keys=True))
+                        call_key = (tc.name, "invalid" if argument_error else json.dumps(args_dict, sort_keys=True))
                         fail_count = _tool_failure_counts.get(call_key, 0)
                         tool_definition = self.tools.get(tc.name) if self.tools else None
                         call_limit = (
@@ -761,6 +769,8 @@ class Agent:
                             logger.warning("[Agent] 拦截重复失败工具调用(%d次): %s", fail_count, tc.name)
                             if _blocked_tool_retries >= MAX_BLOCKED_TOOL_RETRIES_PER_RUN:
                                 _repeated_failure_stop = True
+                        elif argument_error:
+                            result = argument_error
                         else:
                             if self.tools is None:
                                 result = "Error: ToolRegistry not initialized. Please restart the agent."
@@ -809,7 +819,6 @@ class Agent:
                         if rec:
                             rec.result = str(result)
 
-                        args_dict = json.loads(tc.arguments) if isinstance(tc.arguments, str) else tc.arguments
                         if tc.name in {"edit", "edit_file"}:
                             _ped(idx, tc.name, args_dict, result)
                         elif tc.name in {"write", "write_file", "write_visualization"}:
@@ -818,7 +827,7 @@ class Agent:
                             _ptr(idx, result)
                         if self.on_tool_complete:
                             self.on_tool_complete(idx, tc.id, tc.name, args_dict, str(result))
-                        if self.on_artifact:
+                        if self.on_artifact and not argument_error:
                             try:
                                 published = self.on_artifact(
                                     tc.id, tc.name, args_dict, str(result),
@@ -1554,11 +1563,7 @@ class Agent:
                             tc.name,
                         )
                         return ""
-                    # Parse JSON arguments string → dict
-                    try:
-                        args_dict = json.loads(tc.arguments) if isinstance(tc.arguments, str) else tc.arguments
-                    except json.JSONDecodeError:
-                        args_dict = {}
+                    args_dict, argument_error = _parse_tool_arguments(tc.arguments)
                     _idx += 1
                     if not quiet:
                         print(get_hint(tc.name), flush=True)
@@ -1566,7 +1571,7 @@ class Agent:
                     if self.on_tool_start:
                         self.on_tool_start(_idx, tc.id, tc.name, args_dict)
 
-                    call_key = (tc.name, json.dumps(args_dict, sort_keys=True))
+                    call_key = (tc.name, "invalid" if argument_error else json.dumps(args_dict, sort_keys=True))
                     fail_count = _tool_failure_counts.get(call_key, 0)
                     tool_definition = self.tools.get(tc.name) if self.tools else None
                     call_limit = (
@@ -1613,6 +1618,8 @@ class Agent:
                             f"or report the problem to the user."
                         )
                         logger.warning("[Agent] 拦截重复失败工具调用(%d次): %s", fail_count, tc.name)
+                    elif argument_error:
+                        result = argument_error
                     else:
                         if self.tools is None:
                             result = "Error: ToolRegistry not initialized. Please restart the agent."
@@ -1637,7 +1644,6 @@ class Agent:
                         _tool_failure_counts.pop(call_key, None)
                         _repeated_result_guard.record_success(call_key, result)
 
-                    args_dict = json.loads(tc.arguments) if isinstance(tc.arguments, str) else tc.arguments
                     if not quiet:
                         if tc.name in {"edit", "edit_file"}:
                             print_edit_diff(_idx, tc.name, args_dict, result)
@@ -1653,7 +1659,7 @@ class Agent:
                             args_dict,
                             str(result),
                         )
-                    if self.on_artifact:
+                    if self.on_artifact and not argument_error:
                         try:
                             published = self.on_artifact(
                                 tc.id,

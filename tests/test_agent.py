@@ -374,6 +374,54 @@ def test_react_nodb_enforces_per_tool_run_budget_across_different_arguments(
     assert mock_llm.chat.call_count == 4
 
 
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("bad", ['{"query": 未加引号}', '["not an object"]', "null"])
+def test_invalid_arguments_are_not_executed_as_defaults(mock_llm, registry, stream, bad):
+    from xiaomei_brain.tools import tool
+
+    executed = []
+
+    @tool(name="lookup", description="Return records")
+    def lookup(query: str = "default") -> str:
+        executed.append(query)
+        return query
+
+    registry.register(lookup)
+    agent = Agent(llm=mock_llm, tools=registry)
+    responses = [
+        NormalizedResponse("", [ToolCall("bad", "lookup", bad), ToolCall("good", "lookup", "{}")]),
+        NormalizedResponse("", [ToolCall("fixed", "lookup", '{"query":"corrected"}')]),
+        NormalizedResponse("done"),
+    ]
+    calls = []
+    if stream:
+        _mk_step_llm(mock_llm, responses, calls)
+        assert _chat(agent, "run") == "done"
+        messages = calls[1]
+    else:
+        mock_llm.chat.side_effect = responses
+        assert agent.react_nodb([{"role": "user", "content": "run"}], quiet=True) == "done"
+        messages = mock_llm.chat.call_args_list[1].kwargs["messages"]
+    assert executed == ["default", "corrected"]
+    results = {m["tool_call_id"]: m["content"] for m in messages if m["role"] == "tool"}
+    assert "Tool not executed" in results["bad"] and results["good"] == "default"
+
+
+def test_stream_client_preserves_malformed_argument_text():
+    from xiaomei_brain.llm.client import LLMClient
+
+    client = Mock()
+    client._cancel_response_on_signal = LLMClient._cancel_response_on_signal
+    client._transport.get_headers.return_value = {}
+    client._transport.convert_messages.return_value = []
+    raw = '{"query": 未加引号}'
+    client._transport.stream_iter.return_value = [
+        ("", {"tool_calls": [{"name": "lookup", "id": "bad", "arguments": raw}]})
+    ]
+    list(LLMClient.chat_stream(client, []))
+    assert client._last_stream_response.tool_calls[0].arguments == raw
+
+
 def test_stream_preserves_empty_reasoning_for_tool_result(mock_llm, registry):
     """The realtime ReAct loop must keep an empty reasoning field for providers."""
     from xiaomei_brain.tools import tool

@@ -426,14 +426,12 @@ class LLMClient:
         tool_calls: list[ToolCall] = []
         if tool_calls_raw:
             for tc in tool_calls_raw:
-                try:
-                    args = json.loads(tc["arguments"]) if tc.get("arguments") else {}
-                except json.JSONDecodeError:
-                    args = {}
+                # Preserve invalid JSON for the same error handling as non-streaming calls.
+                args = tc.get("arguments", "{}")
                 tool_calls.append(ToolCall(
                     id=tc.get("id", ""),
                     name=tc.get("name", ""),
-                    arguments=json.dumps(args, ensure_ascii=False),
+                    arguments=args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
                 ))
 
         self._last_stream_response = NormalizedResponse(
