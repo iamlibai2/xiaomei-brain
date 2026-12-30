@@ -276,6 +276,34 @@ _TOOLS = f"""
 """
 
 
+def visible_originals(conn, params, links, before_id):
+    """Recheck Dream2 citations against the same read scopes as history_read.
+
+    Return identifiers only. A hidden source invalidates its whole summary,
+    not just the citation (the text may still describe that source).
+    """
+    result = {}
+    queries = {
+        "message": ("msg", _DIALOGUE + " AND m.role='user' AND m.id<:before", "m"),
+        "tool_result": ("tool", _TOOLS + " AND m.id<:before", "m"),
+        "source_file": ("source", _FILES + " AND f.digest IS NOT NULL", "f"),
+    }
+    if params["scope"] == "conversation":
+        queries["group_message"] = ("group", _GROUP, "g")
+    for kind, (prefix, sql, alias) in queries.items():
+        ids = [key for tag, key in links if tag == kind]
+        if not ids:
+            continue
+        dialogue = kind in ("message", "group_message")
+        fields = "*" if dialogue else "id"
+        query = f"SELECT {fields} FROM ({sql} AND {alias}.id IN (SELECT value FROM json_each(:ids)))"
+        for row in conn.execute(query, dict(params, before=before_id, ids=json.dumps(ids))):
+            if dialogue and not _message(row, params["person"]):
+                continue
+            result[kind, str(row["id"])] = f"{prefix}:{row['id']}"
+    return result
+
+
 def attach_refs(conn, params, items):
     for item in items:
         if not item.get("attachments"):

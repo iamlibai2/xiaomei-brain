@@ -446,6 +446,99 @@ def test_replay_new_relation_wrong_name_and_rebinding_keep_direction(case):
     assert order["subject"] == "春展"  # original wording remains auditable
 
 
+def _dream2_note(db, name, text, messages, state="current"):
+    from xiaomei_brain.consciousness.dream.dream2 import _stage
+
+    with db._get_conn() as conn:
+        sid = subjects.identify(conn, ALICE, name, create=True)
+        assert _stage(conn, ALICE, dict(
+            subject_id=f"s:{sid}", aspect="总体安排", content=text, state=state,
+            supports=[("message", str(mid)) for mid in messages],
+        ))
+
+
+def test_dream2_context_separates_inferences_and_preserves_fact_budget(case):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import (
+        _render_memory_view, _SYNTHESIS_TOKENS,
+    )
+    from xiaomei_brain.base.message_utils import estimate_tokens
+    from xiaomei_brain.memory.history_read import read_source
+
+    db, service, _ = case
+    reviewed_turn(case, "one", "冬展周五开放。", [
+        dict(BELIEF, subject="冬展", aspect="时间", content="冬展周五开放。"),
+    ])
+    first = db._get_conn().execute("SELECT id FROM messages WHERE role='user'").fetchone()[0]
+    other = db.log("a", "user", "需要志愿者引导入场。", "alice")
+    _dream2_note(db, "冬展", "先前推测", [first, other])
+    _dream2_note(db, "冬展", "入场安排可能影响开幕。", [first, other], "pending")
+    now = db.log("a", "user", "冬展进展如何？", "alice")
+    clues = []
+    recent, long = service.short_term.complete_window(
+        [], [], "冬展进展如何？", person_id="alice", session_id="a", before_id=now, clues=clues)
+    assert not any(m["belief_level"] == "synthesis" for m in recent + long)
+    mem = SimpleNamespace(short_term_memories=recent, recalled_memories=long, recall_clues=clues)
+    si, shown = SimpleNamespace(memory=mem), []
+    lines = _render_memory_view(si, shown=shown)
+    end = lines.index("</综合认知>") + 1
+    summary = "\n".join(lines[:end])
+    assert "先前推测" not in summary and "推断，待核实" in summary
+    assert f"msg:{first}、msg:{other}" in summary and "history_read" in summary
+    assert "入场安排可能影响开幕" in summary and "m0:" not in summary
+    assert estimate_tokens(summary) <= _SYNTHESIS_TOKENS
+    assert shown[0]["kind"] == "synthesis" and len(shown) == 2
+    agent = SimpleNamespace(conversation_db=db)
+    ctx = SimpleNamespace(person_id="alice", session_id="a", turn_id="now")
+    assert [read_source(agent, ctx, ref)["text"] for ref in shown[0]["original_refs"]] == [
+        "冬展周五开放。", "需要志愿者引导入场。",
+    ]
+    assert "冬展周五开放" in "\n".join(lines[end:])
+    assert "综合认知" not in "\n".join(_render_memory_view(si, short=False))
+    assert _render_memory_view(si, budget=0) == lines[:end]
+    mem.recall_clues = [m for m in clues if m.get("belief_level") != "synthesis"]
+    assert _render_memory_view(si) == lines[end:]
+    mem.recall_clues.append(dict(shown[0], content="极长" * _SYNTHESIS_TOKENS))
+    limited = []
+    assert _render_memory_view(si, shown=limited) == lines[end:]
+    assert limited == shown[1:]
+
+
+def test_dream2_context_follows_only_visible_object_and_evidence_links(case):
+    db, service, _ = case
+    conn = db._get_conn()
+    conn.execute("INSERT INTO conversation_sessions(session_id,scope_type,scope_id,created_at,updated_at) "
+                 "VALUES ('new','person','alice',1,1)")
+    conn.commit()
+    reviewed_turn(case, "start", "小宁策划春展，开放还要协调。", [
+        dict(BELIEF, subject="春展", related_subject="小宁", aspect="策划人",
+             quote="小宁策划春展", content="小宁策划春展。"),
+    ])
+    first = conn.execute("SELECT id FROM messages WHERE role='user'").fetchone()[0]
+    second = db.log("a", "user", "场地有限。", "alice")
+    third = db.log("a", "user", "需要协调志愿者。", "alice")
+    foreign = db.log("b", "user", "别人的材料。", "bob")
+    _dream2_note(db, "小宁", "小宁可能需要协助。", [second, third])
+    _dream2_note(db, "开放计划", "开放需要协调人手。", [first, third])
+    _dream2_note(db, "夏展", "无关项目。", [second, third])
+    _dream2_note(db, "春展", "越权依据。", [first, second, foreign])
+    now = db.log("new", "user", "春展怎么样？", "alice")
+
+    def lookup(session="new", before=now):
+        clues = []
+        service.short_term.complete_window([], [], "春展怎么样？", person_id="alice",
+                                           session_id=session, before_id=before, clues=clues)
+        return {m["subject"]: m["discovered_via"] for m in clues if m.get("belief_level") == "synthesis"}
+
+    assert lookup() == {"小宁": "关联对象", "开放计划": "共同证据"}
+    assert not lookup("b") and not lookup("g") and not lookup(before=None)
+    # A superseded overview must not resurface via its old, shared citation.
+    _dream2_note(db, "开放计划", "新版安排。", [second, third])
+    assert lookup() == {"小宁": "关联对象"}
+    conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='a'")
+    conn.commit()
+    assert not lookup()
+
+
 def test_reverse_discovery_is_scoped_transient_and_follows_promotions(case):
     from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
     from xiaomei_brain.tools.execution_context import bind_tool_execution

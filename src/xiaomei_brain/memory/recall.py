@@ -458,13 +458,65 @@ def _window_candidates(items, *, roots, neighbours, owned_edges, query, prior, a
     return picked
 
 
-def _evidence_clues(conn, owner, ids, selected, query, now, params, before_id):
+def _dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, now):
+    """A read-only projection. Only this turn's objects or direct evidence open it."""
+    direct = set(ids)
+    linked = [int(ref[2:]) for ref in neighbours[:4]]
+    rows = conn.execute("""
+        WITH shared(mid) AS (
+            SELECT e.memory_id FROM json_each(:shared) q
+            JOIN memory_evidence_links e ON e.memory_layer='short_term'
+                AND e.evidence_type='message' AND e.evidence_id=CAST(q.value AS TEXT)
+        ), candidates(sid) AS (
+            SELECT value FROM json_each(:objects)
+            UNION
+            SELECT b.subject_id FROM shared q
+            JOIN memories0 m ON m.id=q.mid AND m.formation_source='dream2'
+            JOIN memory_subjects b ON b.memory_uid=m.memory_uid AND b.retired_at IS NULL
+        ), ranked AS (
+            SELECT m.id, s.id AS sid, s.name, row_number() OVER (
+                PARTITION BY s.id, m.aspect ORDER BY m.created_at DESC, m.id DESC
+            ) AS version
+            FROM candidates c
+            JOIN memory_subjects b ON b.subject_id=c.sid AND b.role='primary' AND b.retired_at IS NULL
+            JOIN memories0 m ON m.memory_uid=b.memory_uid
+            JOIN subjects s ON s.id=b.subject_id AND s.scope_type=m.scope_type AND s.scope_id=m.scope_id
+            WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.scope_verified=1
+              AND m.formation_source='dream2' AND m.belief_level='synthesis' AND m.basis='inferred'
+              AND m.status='staged' AND m.state IN ('current','pending')
+              AND (m.valid_from IS NULL OR m.valid_from<=:now)
+        )
+        SELECT m.*, r.sid, r.name FROM ranked r JOIN memories0 m ON m.id=r.id
+        WHERE r.version=1 AND (m.valid_until IS NULL OR m.valid_until>:now)
+          AND (r.sid IN (SELECT value FROM json_each(:objects)) OR m.id IN (SELECT mid FROM shared))
+        ORDER BY r.sid NOT IN (SELECT value FROM json_each(:roots)),
+                 r.sid NOT IN (SELECT value FROM json_each(:objects)), m.created_at DESC,m.id DESC
+        LIMIT 12
+    """, dict(objects=json.dumps(ids + linked), roots=json.dumps(ids), shared=json.dumps(shared),
+              scope=owner.kind, owner=owner.id, now=now)).fetchall()
+    if not rows:
+        return []
+    links = defaultdict(list)
+    for mid, kind, key in conn.execute("""
+            SELECT memory_id,evidence_type,evidence_id FROM memory_evidence_links
+            WHERE memory_layer='short_term' AND memory_id IN (SELECT value FROM json_each(?))
+            ORDER BY id""", (json.dumps([m["id"] for m in rows]),)):
+        links[mid].append((kind, key))
+    visible = source_history.visible_originals(
+        conn, params, {link for group in links.values() for link in group}, before_id)
+    result = []
+    for m in rows:
+        sources = links[m["id"]]
+        if len(sources) < 2 or not all(k in visible for k in sources):
+            continue
+        via = "本轮对象" if m["sid"] in direct else "关联对象" if m["sid"] in linked else "共同证据"
+        result.append(dict(m, memory_layer="short_term", kind="synthesis", subject=m["name"], discovered_via=via,
+                           original_refs=[visible[k] for k in sources]))
+    return result
+
+
+def _evidence_clues(conn, owner, ids, selected, query, now, params, before_id, shared):
     """One reverse lookup from the original roots; never walk from a new clue."""
-    roots = {f"s:{sid}" for sid in ids}
-    refs = [evidence.memory_ref(m["id"], short=m["memory_layer"] == "short_term")
-            for m in selected if (m["scope_type"], m["scope_id"]) == owner
-            and any(s["id"] in roots for s in m.get("subjects", ()))]
-    shared = evidence.shared_messages(conn, owner, refs[:20], now)
     objects = subjects.identities(conn, owner, ids)
     terms = [o["name"] for o in objects] + [a for o in objects for a in o["aliases"]]
     names = [term for term in list(dict.fromkeys(terms))[:source_history.MAX_TERMS]
@@ -626,12 +678,24 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
             try:
                 params = source_history.access(conn, owner.id, session_id, turn_id, source="person",
                                                expected_owner=owner.id)
-                clues.extend(_evidence_clues(conn, owner, ids, selected, query, now, params, before_id))
+                refs = [evidence.memory_ref(m["id"], short=m["memory_layer"] == "short_term")
+                        for m in selected if (m["scope_type"], m["scope_id"]) == owner
+                        and any(s["id"] in roots for s in m.get("subjects", ()))]
+                shared = evidence.shared_messages(conn, owner, refs[:20], now)
+                clues.extend(_evidence_clues(conn, owner, ids, selected, query, now, params, before_id, shared))
             except ValueError:
                 pass  # No active session matching the current memory owner.
             except sqlite3.Error:
                 logger.warning("Evidence lookup unavailable; retaining the original window", exc_info=True)
             else:
+                # Only automatic dialogue assembly supplies the current message ID.
+                # A memory_search (including one inside a dream) must not feed
+                # the model its own inferences as new evidence.
+                if before_id:
+                    try:
+                        clues.extend(_dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, now))
+                    except sqlite3.Error:
+                        logger.warning("Dream2 overview unavailable; retaining facts", exc_info=True)
                 # Preserve overflow branches and strong semantic seeds as pointers only.
                 seen = {m.get("memory_uid") for m in selected + clues}
                 for m in candidates:
@@ -702,6 +766,8 @@ def clue_lines(clues, *, budget, omitted=(), shown=None):
     originals = []
     facts = []
     for row in clues:
+        if row.get("belief_level") == "synthesis":
+            continue  # Only the dedicated overview section may render inferences.
         if not row.get("memory_uid"):
             originals.append(row["origin_ref"])
         elif row.get("nature") != "event":

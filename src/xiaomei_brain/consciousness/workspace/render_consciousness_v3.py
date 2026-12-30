@@ -797,8 +797,34 @@ def _window_notes(items):
     return []
 
 
-# Budget the combined projection, including labels and evidence references.
+# Independent allocations include headings, labels and evidence references.
 _MEMORY_VIEW_TOKENS = 3000
+_SYNTHESIS_TOKENS = 1500
+
+
+def _render_syntheses(rows, shown):
+    """Keep each inference, its qualifications and original citations together."""
+    from xiaomei_brain.base.message_utils import estimate_tokens
+
+    header = [
+        "\n<综合认知>",
+        "这是我当时对对象整体情况的推断，不是对方确认的事实。共同证据不代表同一事项。"
+        "结合后续事实判断是否仍适用，必要时用 history_read 回查下列原件。",
+    ]
+    lines = []
+    end = "</综合认知>"
+    for row in rows:
+        state = "推断，待核实" if row["state"] == "pending" else "推断"
+        when = datetime.fromtimestamp(row["created_at"]).strftime("%Y-%m-%d %H:%M")
+        line = (f'- [s:{row["sid"]} {row["subject"]} · {row["aspect"]} · {state} · '
+                f'{row["discovered_via"]} · 形成于{when}] {row["content"]}\n'
+                f'  依据：{"、".join(row["original_refs"])}')
+        if estimate_tokens("\n".join([*header, *lines, line, end])) > _SYNTHESIS_TOKENS:
+            continue
+        lines.append(line)
+        if shown is not None:
+            shown.append(row)
+    return [*header, *lines, end] if lines else []
 
 
 def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY_VIEW_TOKENS):
@@ -818,8 +844,10 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
     clues = [m for m in getattr(mem, "recall_clues", []) or []
              if (short and long) or (short and m.get("memory_layer") == "short_term")
              or (long and m.get("memory_layer") == "long_term")]
+    overviews = _render_syntheses((m for m in clues if m.get("belief_level") == "synthesis"), shown)
+    clues = [m for m in clues if m.get("belief_level") != "synthesis"]
     if not items and not clues:
-        return []
+        return overviews
     title = "对象记忆" if short and long else ("短期记忆" if short else "长期记忆")
     prefix = [f"\n<{title}>", "以下为摘要，经历不等于现状，未决事项不可定论。用 memory_evidence 按 m0/m1 编号核实原话。"]
     suffix = f"</{title}>"
@@ -827,7 +855,7 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
     partial = "仅展示部分关联对象或事项，不能假定清单完整。可用 memory_search 按 subject_ref（s:编号）补查。"
     remaining = budget - estimate_tokens("\n".join([*prefix, *notices, partial, suffix])) - 2
     if remaining < 0:
-        return []
+        return overviews
     # Order by importance to the question when allocating space; regroup for reading.
     blocks = {}
     selected = {}
@@ -934,7 +962,7 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
             lines.append(line)
             if row is not None and shown is not None:
                 shown.append(row)
-    return lines + [suffix]
+    return overviews + lines + [suffix]
 
 
 def _render_short_term_memories(si) -> list[str]:
