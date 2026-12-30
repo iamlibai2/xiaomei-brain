@@ -279,7 +279,7 @@ def object_order(items: list[dict], ids: list[int], query: str, *, seeds=False) 
     return heads + [m for m in ranked if m["id"] not in head_ids]
 
 
-def _active_edges(conn, owner, ids, now):
+def _active_edges(conn, owner, ids, now, *, require_statement=False):
     """Incident edges only: no neighbour contents, recursion or semantic search."""
     if not ids:
         return {}
@@ -306,23 +306,30 @@ def _active_edges(conn, owner, ids, now):
             WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.nature='belief'
               AND m.basis IN ('stated','observed') AND m.state='current' AND m.status='active'
               AND (m.valid_until IS NULL OR m.valid_until>:now) {verified}
+              AND (NOT :verify OR m.valid_from IS NULL OR m.valid_from<=:now)
             ORDER BY m.created_at DESC,m.id DESC
-        """, dict(ids=json.dumps(list(ids)), scope=owner.kind, owner=owner.id, now=now))
+        """, dict(ids=json.dumps(list(ids)), scope=owner.kind, owner=owner.id, now=now,
+                  verify=require_statement))
         items = [dict(r) for r in rows]
         excluded = reply_only(conn, items, short=short)
         observed = {evidence.memory_ref(m["id"], short=short): m["memory_uid"]
                     for m in items if m["basis"] == "observed"}
         backed = {observed[ref] for ref in evidence.document_backed_refs(conn, owner, observed, now)}
+        if require_statement:
+            stated = {evidence.memory_ref(m["id"], short=short): m["memory_uid"]
+                      for m in items if m["basis"] == "stated"}
+            backed.update(stated[r] for r in evidence.statement_backed_refs(conn, owner, stated, now))
         edges.update((m["memory_uid"], m) for m in items if m["id"] not in excluded
-                     and (m["basis"] == "stated" or m["memory_uid"] in backed))
+                     and ((not require_statement and m["basis"] == "stated") or m["memory_uid"] in backed))
     if not edges:
         return {}
     conflicts = {uid for _, uid, _, _, peer, *_ in _connections(conn, list(edges.values()), now) if peer}
     return {uid: edge for uid, edge in edges.items() if uid not in conflicts}
 
 
-def active_relations(conn, owner, ids, now):
-    return _incident(_active_edges(conn, owner, ids, now), ids)
+def active_relations(conn, owner, ids, now, *, require_statement=False):
+    edges = _active_edges(conn, owner, ids, now, require_statement=require_statement)
+    return _incident(edges, ids)
 
 
 def _incident(edges, ids):
@@ -458,8 +465,8 @@ def _window_candidates(items, *, roots, neighbours, owned_edges, query, prior, a
     return picked
 
 
-def _dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, now):
-    """A read-only projection. Only this turn's objects or direct evidence open it."""
+def dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, now):
+    """Same visible, latest inferences for waking recall and Dream2 revision."""
     direct = set(ids)
     linked = [int(ref[2:]) for ref in neighbours[:4]]
     rows = conn.execute("""
@@ -483,11 +490,12 @@ def _dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, no
             JOIN subjects s ON s.id=b.subject_id AND s.scope_type=m.scope_type AND s.scope_id=m.scope_id
             WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.scope_verified=1
               AND m.formation_source='dream2' AND m.belief_level='synthesis' AND m.basis='inferred'
-              AND m.status='staged' AND m.state IN ('current','pending')
+              AND m.status='staged'
               AND (m.valid_from IS NULL OR m.valid_from<=:now)
         )
         SELECT m.*, r.sid, r.name FROM ranked r JOIN memories0 m ON m.id=r.id
-        WHERE r.version=1 AND (m.valid_until IS NULL OR m.valid_until>:now)
+        WHERE r.version=1 AND m.state IN ('current','pending')
+          AND (m.valid_until IS NULL OR m.valid_until>:now)
           AND (r.sid IN (SELECT value FROM json_each(:objects)) OR m.id IN (SELECT mid FROM shared))
         ORDER BY r.sid NOT IN (SELECT value FROM json_each(:roots)),
                  r.sid NOT IN (SELECT value FROM json_each(:objects)), m.created_at DESC,m.id DESC
@@ -693,7 +701,7 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
                 # the model its own inferences as new evidence.
                 if before_id:
                     try:
-                        clues.extend(_dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, now))
+                        clues.extend(dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, now))
                     except sqlite3.Error:
                         logger.warning("Dream2 overview unavailable; retaining facts", exc_info=True)
                 # Preserve overflow branches and strong semantic seeds as pointers only.

@@ -194,6 +194,233 @@ def test_cycle_stages_scoped_evidence_and_skips_unchanged_input(snapshot):
         assert llm.chat.call_count == 8
 
 
+def _only_alice(db):
+    with db._get_conn() as conn:
+        conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id IN ('other','shared')")
+
+
+def _facts(snapshot, *pairs):
+    from xiaomei_brain.memory.evolution import Meaning
+    from xiaomei_brain.memory.short_term import ShortTermMemoryCandidate
+    with closing(ShortTermMemoryStore(str(snapshot))) as short:
+        return [short.remember(ShortTermMemoryCandidate(
+            content=content, scope_type="person", scope_id="alice", session_id="new",
+            meaning=Meaning("belief", "stated", subject, "用途", "current"),
+            evidence_refs=(("message", str(mid)),),
+        )) for subject, content, mid in pairs]
+
+
+def test_each_object_gets_its_own_turn_even_when_sessions_have_advanced(snapshot):
+    llm = Mock()
+    dream = Dream2(llm)
+    with closing(ConversationDB(snapshot)) as db:
+        _only_alice(db)
+        _facts(snapshot, ("设备", "设备原有记录", 1), ("场馆", "场馆移交", 2), ("实验室", "实验室开放", 2))
+        llm.chat.side_effect = [choose(), answer(), choose("s:5"), answer(), choose("s:4"), answer()]
+        for remaining in ({"s:1", "s:4", "s:5"}, {"s:4", "s:5"}, {"s:4"}):
+            result = dream.review(db, time.time())
+            assert result["calls"] == 2
+            overview = json.loads(llm.chat.call_args_list[-2].kwargs["messages"][1]["content"])
+            assert {o["id"] for o in overview["近期对象"]} == remaining
+        assert dream.review(db, time.time()) is None
+        # A later review binds an old turn. Neither source session has new messages.
+        mid, = _facts(snapshot, ("场馆", "后来才关联的原记录", 1))
+        llm.chat.side_effect = [choose("s:4"), answer()]
+        dream.review(db, time.time())
+        fresh = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+        assert list(fresh["上次审视后新增或有变化的认知线索"]) == [f"m0:{mid}"]
+        assert "场馆移交" not in str(fresh) and "设备的原记录" in str(fresh)
+        assert dream.review(db, time.time()) is None
+
+
+def _first_view(db, llm):
+    _only_alice(db)
+    initial = candidate("msg:1", "msg:2")
+    llm.chat.side_effect = [
+        choose(), NormalizedResponse("", [call("history_search", query="设备")]),
+        answer(initial, dict(initial, aspect="其他方面", content="暂时尚有疑点", state="pending")),
+    ]
+    assert Dream2(llm).review(db, time.time())["written"] == 2
+
+
+def test_independent_observation_then_revision_preserves_other_views_and_sources(snapshot):
+    from xiaomei_brain.memory import history, synthesis
+    llm = Mock()
+    dream = Dream2(llm)
+    with closing(ConversationDB(snapshot)) as db:
+        _first_view(db, llm)
+        mid = db.log("new", "user", "设备的原记录其实是另一台", "alice")
+        _facts(snapshot, ("设备", "原记录并非本机", mid))
+        update = dict(candidate("msg:2", f"msg:{mid}"), aspect="记录边界", content="应分开理解两台设备的沿革",
+                      replaces="m0:1", reason="原记录指向不同对象")
+        llm.chat.side_effect = [
+            choose(), NormalizedResponse("新材料提示需要检查设备身份"),
+            NormalizedResponse("", [call("history_search", query="设备")]), answer(update),
+        ]
+        assert dream.review(db, time.time())["written"] == 1
+        selection, initial, comparison, _ = llm.chat.call_args_list[-4:]
+        assert "旧记录有更正" not in str(selection) + str(initial)
+        assert "原记录并非本机" in str(initial) and initial.kwargs["tools"] is None
+        assert "旧记录有更正" in str(comparison) and "新材料提示" in str(comparison)
+        conn = db._get_conn()
+        old = conn.execute("SELECT * FROM memories0 WHERE id=1").fetchone()
+        assert old["valid_until"] and old["state"] == "superseded" and old["status"] == "staged"
+        assert old["content"] == "旧记录有更正"
+        assert {r[0] for r in conn.execute(
+            "SELECT evidence_id FROM memory_evidence_links WHERE memory_id=1")} == {"1", "2"}
+        relation, = conn.execute("SELECT * FROM memory_links WHERE relation='supersedes'")
+        assert relation["target_uid"] == old["memory_uid"] and relation["reason"] == update["reason"]
+        views = synthesis.prior_understanding(conn, MemoryScope.from_key("alice"), 1,
+                                              history.access(conn, "alice", "new", ""))
+        assert set(views) == {"m0:2", "m0:4"}
+        assert views["m0:2"]["state"] == "pending" and views["m0:4"]["content"] == update["content"]
+        assert views["m0:4"]["original_refs"] == ["msg:2", f"msg:{mid}"]
+        assert dream.review(db, time.time()) is None
+
+
+def test_large_increment_resumes_across_sleep_even_with_same_timestamp(snapshot):
+    llm = Mock()
+    llm.chat.side_effect = [choose(), answer()] * 3
+    dream = Dream2(llm)
+    with closing(ConversationDB(snapshot)) as db:
+        _only_alice(db)
+        dream.review(db, time.time())
+        ids = _facts(snapshot, *(("设备", f"改动{i}", 2) for i in range(50)))
+        stamp = time.time()
+        with db._get_conn() as conn:
+            conn.execute("UPDATE memory_evidence_links SET created_at=?", (stamp,))
+        batches = []
+        for _ in range(2):
+            dream.review(db, time.time())
+            data = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+            batches.append(set(data["上次审视后新增或有变化的认知线索"]))
+        assert list(map(len, batches)) == [48, 2]
+        assert batches[0] | batches[1] == {f"m0:{i}" for i in ids}
+        assert dream.review(db, time.time()) is None
+
+
+def test_old_citations_and_unknown_versions_cannot_authorize_a_revision(snapshot):
+    llm = Mock()
+    dream = Dream2(llm)
+    with closing(ConversationDB(snapshot)) as db:
+        _first_view(db, llm)
+        db.log("new", "user", "设备有新情况", "alice")
+        change = dict(candidate("msg:1", "msg:2"), content="不能仅沿用旧引用", replaces="m0:1", reason="变化")
+        llm.chat.side_effect = [
+            choose(), NormalizedResponse("观察"), answer(change),
+            choose(), NormalizedResponse("观察"), NormalizedResponse("", [call("history_search", query="设备")]),
+            answer(dict(change, replaces="m0:999")),
+            choose(), NormalizedResponse("观察"), answer(),
+        ]
+        for _ in range(2):
+            metrics = dream.review(db, time.time())
+            assert metrics["rejected"] == 1 and metrics["written"] == 0
+            assert db.get_memory_review_checkpoint("alice", "new", review_type="dream2")["last_message_id"] == 2
+        assert dream.review(db, time.time())["written"] == 0
+        assert dream.review(db, time.time()) is None
+        conn = db._get_conn()
+        assert conn.execute("SELECT COUNT(*) FROM memories0 WHERE valid_until IS NULL").fetchone()[0] == 2
+        assert not conn.execute("SELECT * FROM memory_links WHERE relation='supersedes'").fetchone()
+
+
+def _link(snapshot, source, target, message=1):
+    from xiaomei_brain.memory.evolution import Meaning
+    from xiaomei_brain.memory.short_term import ShortTermMemoryCandidate
+    with closing(ShortTermMemoryStore(str(snapshot))) as short:
+        return short.remember(ShortTermMemoryCandidate(
+            content=f"{source}属于{target}", scope_type="person", scope_id="alice", session_id="old",
+            meaning=Meaning("belief", "stated", source, "归属", "current", related_subject=target),
+            evidence_refs=(("message", str(message)),),
+        ))
+
+
+def _ask(*targets):
+    return NormalizedResponse(json.dumps({
+        "syntheses": [],
+        "revisit": [{"subject_id": target, "reason": f"此次变化会影响{target}原有安排吗？"} for target in targets],
+    }, ensure_ascii=False))
+
+
+def _reviewed_graph(snapshot, db):
+    _only_alice(db)
+    _link(snapshot, "设备", "实验室")
+    _link(snapshot, "实验室", "场馆")
+    llm = Mock()
+    llm.chat.side_effect = [choose("s:5"), answer(), choose("s:4"), answer(), choose(), answer()]
+    dream = Dream2(llm)
+    for _ in range(3):
+        assert dream.review(db, time.time())["revisits"] == 0
+    assert dream.review(db, time.time()) is None
+    mid = db.log("new", "user", "设备需要提前更换", "alice")
+    _facts(snapshot, ("设备", "设备需要提前更换", mid))
+
+
+def test_revisit_follows_one_edge_per_sleep_without_new_messages_or_loops(snapshot):
+    llm = Mock()
+    with closing(ConversationDB(snapshot)) as db:
+        _reviewed_graph(snapshot, db)
+        llm.chat.side_effect = [choose(), _ask("s:4"), choose("s:4"), _ask("s:1", "s:5"),
+                                choose("s:5"), _ask("s:4")]
+        for sid, count in (("s:1", 1), ("s:4", 1), ("s:5", 0)):
+            metrics = Dream2(llm).review(db, time.time())
+            assert metrics["revisits"] == count and metrics["written"] == 0
+            selection, task = llm.chat.call_args_list[-2:]
+            context = json.loads(selection.kwargs["messages"][1]["content"])
+            assert [o["id"] for o in context["近期对象"]] == [sid]
+            if sid == "s:1":
+                assert "实验室" in str(context) and "场馆" not in str(context)
+            else:
+                assert f"此次变化会影响{sid}" in str(context) and f"此次变化会影响{sid}" in str(task)
+        assert Dream2(llm).review(db, time.time()) is None
+        conn = db._get_conn()
+        assert not conn.execute("SELECT * FROM dream2_revisits").fetchall()
+        assert not conn.execute("SELECT * FROM memories0 WHERE formation_source='dream2'").fetchall()
+
+
+def test_revisit_only_authorized_direct_edges_and_keeps_work_after_failure(snapshot):
+    llm = Mock()
+    with closing(ConversationDB(snapshot)) as db:
+        _reviewed_graph(snapshot, db)
+        llm.chat.side_effect = [choose(), _ask("s:1", "s:2", "s:3", "s:5", "s:4", "s:4"),
+                                choose("s:4"), RuntimeError("interrupted")]
+        metrics = Dream2(llm).review(db, time.time())
+        assert metrics["revisits"] == 1 and metrics["ignored_revisits"] == 5
+        with pytest.raises(RuntimeError, match="interrupted"):
+            Dream2(llm).review(db, time.time())
+        conn = db._get_conn()
+        waiting, = conn.execute("SELECT * FROM dream2_revisits")
+        assert (waiting["subject_id"], waiting["source_id"]) == (4, 1)
+        with conn:
+            conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='old'")
+        llm.chat.side_effect = [choose(None)]
+        Dream2(llm).review(db, time.time())
+        assert "此次变化会影响" not in str(llm.chat.call_args)
+        assert not conn.execute("SELECT * FROM dream2_revisits").fetchall()
+        assert Dream2(llm).review(db, time.time()) is None
+
+
+def test_revisit_new_question_after_target_review_shows_topics_not_old_verdict(snapshot):
+    llm = Mock()
+    with closing(ConversationDB(snapshot)) as db:
+        _only_alice(db)
+        _link(snapshot, "设备", "实验室")
+        prior = dict(candidate("msg:1", "msg:2", sid="s:4"), aspect="运行安排", content="原先判断可照常运行")
+        llm.chat.side_effect = [
+            choose("s:4"), NormalizedResponse("", [call("history_search", query="设备")]), answer(prior),
+            choose(), _ask("s:4"), choose("s:4"), NormalizedResponse("先核实安排"), answer(),
+        ]
+        dream = Dream2(llm)
+        assert dream.review(db, time.time())["written"] == 1
+        assert dream.review(db, time.time())["revisits"] == 1
+        task = str(llm.chat.call_args)
+        assert "运行安排" in task and "原先判断可照常运行" not in task
+        assert dream.review(db, time.time())["written"] == 0
+        initial, compare = llm.chat.call_args_list[-2:]
+        assert "此次变化会影响s:4" in str(initial) and "原先判断可照常运行" not in str(initial)
+        assert "原先判断可照常运行" in str(compare)
+        assert dream.review(db, time.time()) is None
+
+
 def test_cycle_failure_does_not_hide_earlier_stages_or_advance(snapshot):
     llm = Mock()
     llm.chat.side_effect = RuntimeError("private input")

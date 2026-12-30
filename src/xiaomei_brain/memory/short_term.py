@@ -137,6 +137,22 @@ class ShortTermMemoryStore(SQLiteStore):
             subjects.ensure_roles(conn)
         if not any(r[1] == "synthesis_checked_at" for r in conn.execute("PRAGMA table_info(subjects)")):
             conn.execute("ALTER TABLE subjects ADD COLUMN synthesis_checked_at REAL")
+        # Dream1's old synthesis_checked_at was a candidate scan, not a Dream2 review.
+        conn.execute("""CREATE TABLE IF NOT EXISTS dream2_progress (
+            subject_id INTEGER PRIMARY KEY REFERENCES subjects(id) ON DELETE CASCADE,
+            considered_at REAL NOT NULL,
+            reviewed_at REAL,
+            through_ref TEXT
+        )""")
+        # A question for a later sleep, never an assertion or a memory search hit.
+        conn.execute("""CREATE TABLE IF NOT EXISTS dream2_revisits (
+            subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+            source_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+            reason TEXT NOT NULL,
+            origin_at REAL NOT NULL,
+            PRIMARY KEY (subject_id, source_id),
+            CHECK (subject_id <> source_id)
+        )""")
         messages_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
         ).fetchone()

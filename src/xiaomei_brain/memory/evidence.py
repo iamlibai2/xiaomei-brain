@@ -84,19 +84,16 @@ _HISTORY = ("status='historical' AND ((nature='belief' AND state IN ('superseded
             " OR (nature='event' AND state='corrected'))")
 _LONG = f"((status='active' AND (valid_until IS NULL OR valid_until>:now)) OR ({_HISTORY}))"
 _SHORT = _LONG
-_LINKS = f"""
-    SELECT r.ref, e.evidence_type, e.evidence_id, e.id AS link_id,
-           CASE WHEN e.evidence_type = 'artifact' AND json_valid(e.evidence_id)
-                THEN e.evidence_id END AS revision
-    FROM (
-        SELECT value AS ref, 'long_term' AS layer, m.id
-        FROM json_each(:refs) JOIN memories m ON m.id = substr(value, 4)
-        WHERE value LIKE 'm1:%' AND m.scope_type = 'person' AND m.scope_id = :owner AND {_LONG}
-        UNION ALL
-        SELECT value, 'short_term', s.id
+_SHORT_RECORDS = f"""
+        SELECT value AS ref, 'short_term' AS layer, s.id
         FROM json_each(:refs) JOIN memories0 s ON s.id = substr(value, 4)
         WHERE value LIKE 'm0:%' AND s.scope_type = 'person' AND s.scope_id = :owner
           AND {_SHORT}
+"""
+_LONG_RECORDS = f"""
+        SELECT value AS ref, 'long_term' AS layer, m.id
+        FROM json_each(:refs) JOIN memories m ON m.id = substr(value, 4)
+        WHERE value LIKE 'm1:%' AND m.scope_type = 'person' AND m.scope_id = :owner AND {_LONG}
         UNION ALL
         SELECT value, 'short_term', s.id
         FROM json_each(:refs) JOIN (SELECT * FROM memories WHERE {_LONG}) m ON m.id = substr(value, 4)
@@ -106,13 +103,18 @@ _LINKS = f"""
           AND p.evidence_type = 'short_term_memory' AND s.status = 'consolidated'
           AND CAST(s.id AS TEXT) = p.evidence_id
           AND s.scope_type = m.scope_type AND s.scope_id = m.scope_id
-    ) r JOIN memory_evidence_links e ON e.memory_layer = r.layer AND e.memory_id = r.id
+"""
+_LINK_QUERY = """
+    SELECT r.ref, e.evidence_type, e.evidence_id, e.id AS link_id,
+           CASE WHEN e.evidence_type = 'artifact' AND json_valid(e.evidence_id)
+                THEN e.evidence_id END AS revision
+    FROM ({records}) r JOIN memory_evidence_links e ON e.memory_layer = r.layer AND e.memory_id = r.id
     WHERE e.evidence_type IN ('message', 'context_message', 'tool_result', 'artifact')
 """
+_LINKS = _LINK_QUERY.format(records=_SHORT_RECORDS + " UNION ALL " + _LONG_RECORDS)
 
 # Artifacts can be overwritten. Match the precise row, turn and revision.
-_SOURCES = f"""
-    FROM ({_LINKS}) l
+_SOURCE_JOINS = f"""
     LEFT JOIN messages m ON l.evidence_type IN ('message','context_message','tool_result')
         AND m.id = l.evidence_id AND CAST(m.id AS TEXT) = l.evidence_id
     LEFT JOIN artifact_revisions a ON l.evidence_type = 'artifact'
@@ -138,6 +140,13 @@ _SOURCES = f"""
         )
     )
 """
+_SOURCES = f"FROM ({_LINKS}) l {_SOURCE_JOINS}"
+_SHORT_SOURCES = f"FROM ({_LINK_QUERY.format(records=_SHORT_RECORDS)}) l {_SOURCE_JOINS}"
+
+
+def _sources_for(refs):
+    # A new Agent may have direct short-term evidence before its long-term store exists.
+    return _SHORT_SOURCES if all(ref.startswith("m0:") for ref in refs) else _SOURCES
 
 
 def statement_backed_refs(conn, owner: MemoryScope, refs, cutoff) -> set[str]:
@@ -145,7 +154,7 @@ def statement_backed_refs(conn, owner: MemoryScope, refs, cutoff) -> set[str]:
     if not refs or owner.kind != "person":
         return set()
     rows = conn.execute(f"""
-        SELECT DISTINCT l.ref {_SOURCES}
+        SELECT DISTINCT l.ref {_sources_for(refs)}
         AND l.evidence_type='message' AND m.role='user' AND m.created_at<=:cutoff
         AND CASE WHEN json_valid(m.metadata)
             THEN COALESCE(json_extract(m.metadata,'$.status'),'completed')='completed' END
@@ -159,7 +168,7 @@ def document_backed_refs(conn, owner: MemoryScope, refs, now) -> set[str]:
     if not refs or owner.kind != "person":
         return set()
     rows = conn.execute(f"""
-        SELECT DISTINCT l.ref {_SOURCES}
+        SELECT DISTINCT l.ref {_sources_for(refs)}
         AND l.evidence_type='tool_result' AND m.created_at<=:now
         AND m.tool_name IN ('read_document','history_read','read_workspace_asset')
         AND CASE WHEN json_valid(m.content) THEN
