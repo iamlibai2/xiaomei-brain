@@ -388,3 +388,102 @@ def test_experience_pins_artifact_and_document_and_excludes_late_or_hidden_resul
     assert exp.origin == "success" and exp.outcome_type == "good"
     evidence = read_evidence(db._get_conn(), "alice", "a", [f"m1:{exp.memory_id}"])
     assert "现场单.txt" in str(evidence) and "核对通过" in str(evidence)
+
+
+def _work_step(db, call, name, result, *, user_id="alice", turn="one", sid="a"):
+    request = {"id": call, "function": {"name": name, "arguments": "私密执行参数"}}
+    db.log(sid, "assistant", "", user_id, metadata={
+        "turn_id": turn, "tool_calls": [request], "reasoning_content": "隐藏推理"})
+    return db.log(sid, "tool", result, user_id, tool_name=name, tool_call_id=call,
+                  metadata={"turn_id": turn})
+
+
+def test_dream1_pairs_reverse_results_without_exposing_payloads_or_other_calls(case):
+    db, extractor = case
+    meta = {"turn_id": "jobs"}
+    mid = db.log("a", "user", "比较两个版本", "alice", metadata=meta)
+    calls = [
+        ("one", {"command": "inspect source/version-one", "env": {"secret": "私有变量"}}),
+        ("two", {"command": "inspect output/version-two", "contents": "私有正文"}),
+        ("three", {"command": "inspect --token 私有凭证", "path": "data/config"}),
+        ("four", {"command": "inspect " + "record.number; " * 200}),
+        ("encoded", {"command": "inspect " + "x" * 3000}),
+        ("ambiguous", {"command": "不确定一"}),
+        ("ambiguous", {"command": "不确定二"}),
+    ]
+    db.log("a", "assistant", "", "alice", metadata={**meta, "reasoning_content": "私有思考",
+        "tool_calls": [{"id": cid, "function": {"name": "run", "arguments": json.dumps(args)}}
+                       for cid, args in calls]})
+    for cid in ("two", "one", "three", "four", "encoded", "ambiguous"):
+        db.log("a", "tool", cid, "alice", "run", cid, meta)
+    db.advance_memory_review_checkpoint("alice", "a", last_message_id=mid,
+                                       reviewed_turn_count=2, review_type="dream0")
+    llm = Mock()
+    llm.chat.return_value = _lessons()
+    _reflector(extractor, llm).run(Dream0Report(cutoff=time.time()))
+    raw = llm.chat.call_args.kwargs["messages"][1]["content"]
+    steps = {s["text"]: s["arguments"] for s in json.loads(raw)["材料"] if "tool" in s}
+    assert steps["two"] == {"command": "inspect output/version-two"}
+    assert steps["one"] == {"command": "inspect source/version-one"}
+    assert steps["three"] == {"path": "data/config"}
+    assert steps["four"]["command"].endswith("…") and len(steps["four"]["command"]) <= 600
+    assert steps["encoded"] is None
+    assert "ambiguous" not in steps and "私有" not in raw
+
+
+def test_dream1_learns_from_own_rework_without_feeding_it_to_fact_review(case):
+    db, extractor = case
+    mid = db.log("a", "user", "整理设备标签", "alice", metadata={"turn_id": "one"})
+    made = _work_step(db, "w", "write", '{"success":true,"password":"内部口令"}')
+    before = _work_step(db, "c", "powershell",
+                        "[None, '原地点仍为西区']\r\n[{'api_key':'隐藏值'}]\n[未结束的内容")
+    after = _work_step(db, "v", "powershell", "修订后读回：已是东区")
+    _work_step(db, "h", "memory_search", "旧记忆不是实际结果")
+    _work_step(db, "x", "read", "其他人的结果", user_id="bob")
+    _work_step(db, "y", "read", "别的工作", turn="other")
+    _work_step(db, "z", "read", '{"partial":"残缺数据"')
+    db.log("a", "tool", "未配对的结果", "alice", tool_name="read", tool_call_id="orphan",
+           metadata={"turn_id": "one"})
+    cutoff = time.time()
+    _work_step(db, "late", "read", "之后的工作")
+    lesson = _method("correction", f"tool:{after}", "已是东区")
+    lesson["evidence"] = [f"msg:{mid}", f"tool:{before}", f"tool:{after}"]
+    llm = Mock()
+    llm.chat.side_effect = [reply(), _lessons(lesson)]
+    report = Dream0(consciousness=None, ltm=None, extractor=extractor, llm=llm).run(cutoff=cutoff)
+    assert "原地点" not in llm.chat.call_args.kwargs["messages"][1]["content"]
+    result = _reflector(extractor, llm).run(report)
+    assert result.experiences_extracted == 1
+    data = llm.chat.call_args.kwargs["messages"][1]["content"]
+    steps = [s for s in json.loads(data)["材料"] if "tool" in s]
+    assert [s["ref"] for s in steps] == [f"tool:{i}" for i in (made, before, after)]
+    assert all(s["message_id"] == mid for s in steps)
+    assert steps[1]["truncated"] and "[REDACTED]" in steps[1]["text"]
+    assert all(s not in data for s in ("内部口令", "私密执行参数", "隐藏推理", "残缺数据",
+                                       "隐藏值", "未结束的内容"))
+    exp, = ExperienceMemory(extractor.formation_service.long_term).get_by_project("", user_id="alice")
+    evidence = read_evidence(db._get_conn(), "alice", "a", [f"m1:{exp.memory_id}"])
+    assert "原地点仍为西区" in str(evidence) and "已是东区" in str(evidence)
+    assert "隐藏值" not in str(evidence) and "未结束的内容" not in str(evidence)
+
+
+def test_dream1_limits_new_work_steps_and_keeps_previous_turns_as_background(case):
+    from xiaomei_brain.consciousness.dream.experience import DreamExperience
+
+    db, extractor = case
+    previous = db.log("a", "user", "先前", "alice", metadata={"turn_id": "prev"})
+    _work_step(db, "old", "read", "先前的工具结果", turn="prev")
+    ids = []
+    for i in range(4):
+        ids.append(db.log("a", "user", "检查", "alice", metadata={"turn_id": str(i)}))
+        for j in range(15):
+            _work_step(db, f"{i}-{j}", "check", str(j) + "x" * 500, turn=str(i))
+        _work_step(db, f"{i}-large", "read", "y" * 200000, turn=str(i))
+    formation = extractor.formation_service
+    dream = DreamExperience(DreamReview(Mock(), formation), formation.long_term)
+    sources, _ = dream._sources(MemoryScope.from_key("alice"), [previous, *ids], ids, time.time())
+    work = [s for s in sources.values() if "tool" in s]
+    assert len(work) == 36 and all(s["truncated"] and len(s["text"]) == 400 for s in work)
+    for mid in ids:
+        assert [s["text"].split("x")[0] for s in work if s["message_id"] == mid] == [
+            str(i) for i in range(6, 15)]

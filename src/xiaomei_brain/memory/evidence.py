@@ -266,21 +266,58 @@ def visible_message_text(content: str, role: str) -> str:
     return value if isinstance(value, str) else "[二进制内容已省略]"
 
 
-def _excerpt(content: str, role: str, tool_name: str, limit: int) -> tuple[str, bool]:
+def _printed_rows(text: str, limit: int) -> str:
+    """Only complete, bounded lists printed one per line, never the trailing log."""
+    from ast import literal_eval
     from ..llm.trace_store import sanitize_model_payload
 
-    text = content
-    if role == "tool" and text.lstrip().startswith(("{", "[")):
+    rows = []
+    remaining = limit
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if not line.startswith("[") or not line.endswith("]") or len(line) > 4096:
+            break
         try:
-            data = json.loads(text)
+            row = literal_eval(line)
+            if not isinstance(row, list):
+                break
+            clean = json.dumps(sanitize_model_payload(row), ensure_ascii=False)
+        except (SyntaxError, ValueError, TypeError, RecursionError, OverflowError):
+            break
+        rows.append(clean)
+        remaining -= len(clean) + 1
+        if remaining <= 0:
+            break
+    return "\n".join(rows)[:limit]
+
+
+def tool_result_excerpt(content: str, tool_name: str, limit: int) -> tuple[str, bool]:
+    """Project the same quotable output for reflection and subsequent evidence lookup."""
+    from ..llm.trace_store import sanitize_model_payload
+
+    if content.lstrip().startswith(("{", "[")):
+        try:
+            data = json.loads(content)
             if tool_name == "present_artifacts" and isinstance(data, dict):
                 data = {k: data[k] for k in ("delivered", "count", "message", "error") if k in data}
             text = json.dumps(sanitize_model_payload(data), ensure_ascii=False)
         except (ValueError, RecursionError):
-            # Don't replay a partial structured payload containing credentials.
-            return "工具结果非完整 JSON，未展开。", True
+            # A command may print several separate rows. Never show raw broken JSON.
+            return (_printed_rows(content, limit) if tool_name != "present_artifacts" else ""), True
     else:
-        text = visible_message_text(text, role)
+        text = visible_message_text(content, "tool")
+    return text[:limit], len(text) > limit
+
+
+def _excerpt(content: str, role: str, tool_name: str, limit: int) -> tuple[str, bool]:
+    if role == "tool":
+        text, clipped = tool_result_excerpt(content, tool_name, limit)
+        if not text and clipped:
+            return "工具结果非完整 JSON，未展开。", True
+        return text, clipped
+    text = visible_message_text(content, role)
     return text[:limit], len(text) > limit
 
 

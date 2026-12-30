@@ -22,7 +22,14 @@ taught：对方明确传授的方法，不等于自己试过。
 reflection：即使没人指出错误，也可以反思当时的选择、遗漏或风险，提出下一次值得尝试的做法。
 不能把推想的结果当成实际效果。后两种只写情境、条件及建议，decision 和 outcome 留空。
 agent 只能说明自己说过什么；artifact 只说明生成过该版本，不证明送达或正确；
-tool_result 只是读到的材料。分清不同会话、先后顺序、已更正与仍有效的事项。
+tool_result 是当时读到的材料或工具返回的结果。带 tool 的记录是本轮实际操作的节选，
+按 message_id 对应委托，按 tool: 后的编号判断先后。可能有省略或截断，不能据此猜测缺失的步骤。
+arguments 是这次调用的部分参数，只用来辨认操作、对象和版本；text 才是对应结果，basis.quote 只引 text。
+先看操作针对什么，再判断结果说明什么。先后出现的结果未必属于同一对象；无法确认时保留不确定性。
+先按同一委托对照原始要求、中间结果、复核与后续变化。操作返回成功不等于成品正确。
+分清收到的材料本来就有的问题与自己操作后才出现的偏差，两者可能同时发生，教训也不同。
+优先反思自己的失误和返工，引用偏差出现与修正后的实际结果，区分已观察到的变化和推测的原因。
+分清不同会话、先后顺序、已更正与仍有效的事项。
 只输出 JSON，至多 3 条：
 {"experiences":[{"origin":"reflection","context":"遇到的情境","conditions":"适用条件或例外",
 "decision":"","outcome":"","lesson":"下次可以怎样做，为什么",
@@ -83,7 +90,7 @@ class DreamExperience:
         """, dict(cutoff=cutoff, owner=owner.id, before=before, hints=json.dumps(hints)))]
 
     def _sources(self, owner, ids, new_ids, cutoff):
-        return collect_sources(self.reviewer, owner, ids, new_ids, cutoff)
+        return collect_sources(self.reviewer, owner, ids, new_ids, cutoff, include_work=True)
 
     @staticmethod
     def _proposal(item, sources):
