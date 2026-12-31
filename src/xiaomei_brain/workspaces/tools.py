@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from xiaomei_brain.tools.base import Tool
 
+from .content_resolver import WorkspaceAssetContentResolver
 from .dataset_tools import create_dataset_tools
 from .import_tools import create_import_tools
 
@@ -716,6 +718,9 @@ def create_workspace_tools(agent: Any) -> list[Tool]:
             ),
         }
 
+    def conversation_db():
+        return getattr(agent, "conversation_db", None) or getattr(core(), "conversation_db", None)
+
     def read_workspace_asset(
         asset_id: str,
         workspace_id: str = "",
@@ -725,54 +730,17 @@ def create_workspace_tools(agent: Any) -> list[Tool]:
     ) -> dict[str, Any]:
         """Read a durable Workspace Asset through its managed content source."""
         resolved = resolve_workspace_id(workspace_id)
+        handle = {}
         try:
-            item, source_kind, source_session_id, source_id = (
-                service().assets.content_reference(
-                    asset_id,
-                    resolved,
-                    person_id=person_id(),
-                )
-            )
-            current = core()
-            db = getattr(agent, "conversation_db", None) or getattr(
-                current, "conversation_db", None,
-            )
+            db = conversation_db()
             if db is None:
                 raise RuntimeError("Conversation storage is not initialized")
-            agent_id = str(getattr(agent, "id", "default") or "default")
-            if source_kind == "attachment":
-                attachment = db.get_attachment_metadata(source_session_id, source_id)
-                if attachment is None:
-                    raise ValueError("Asset source Attachment no longer exists")
-                from pathlib import Path
-                from xiaomei_brain.gateway.attachments import restore_attachment_refs
-
-                restored, _images = restore_attachment_refs(
-                    agent_id,
-                    source_session_id,
-                    [attachment],
-                )
-                if not restored:
-                    raise ValueError("Asset source Attachment cannot be restored")
-                path = Path(str(restored[0].get("local_path") or ""))
-                mime_type = str(item.mime_type or attachment.get("mime_type") or "")
-            else:
-                artifact = db.get_artifact_metadata(source_session_id, source_id)
-                if artifact is None:
-                    raise ValueError("Asset source Artifact no longer exists")
-                if source_kind == "artifact_snapshot":
-                    from xiaomei_brain.gateway.artifacts import stored_artifact_path
-
-                    path = stored_artifact_path(
-                        agent_id,
-                        source_session_id,
-                        artifact,
-                    )
-                else:
-                    from xiaomei_brain.gateway.artifacts import managed_artifact_path
-
-                    path = managed_artifact_path(agent_id, artifact)
-                mime_type = str(item.mime_type or artifact.get("mime_type") or "")
+            resolver = WorkspaceAssetContentResolver(service(), db, getattr(agent, "id", "default"))
+            item, handle = resolver.resolve_with_asset(
+                asset_id, workspace_id=resolved, person_id=person_id(), session_id=context()[0],
+            )
+            path = Path(handle["local_path"])
+            mime_type = handle.get("mime_type") or ""
             suffix = path.suffix.casefold()
             bounded_offset = max(0, int(offset))
             bounded_limit = max(1, min(int(limit), 20000))
@@ -817,6 +785,9 @@ def create_workspace_tools(agent: Any) -> list[Tool]:
             }
         except Exception as exc:
             return {"error": str(exc), "asset_id": asset_id}
+        finally:
+            if temp := handle.get("_temporary_directory"):
+                temp.cleanup()
 
     def preserve_workspace_asset_as_evidence(
         asset_id: str,
@@ -833,6 +804,7 @@ def create_workspace_tools(agent: Any) -> list[Tool]:
             reason=reason,
             session_id=session_id,
             turn_id=turn_id,
+            conversation_db=conversation_db(),
         )
         return {
             "workspace_id": resolved,

@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from .asset_store import AssetStore
+from .evidence import artifact_revision
 from .models import Asset
 from .store import WorkspaceStore
 
@@ -369,6 +370,7 @@ class AssetService:
         reason: str,
         session_id: str,
         turn_id: str,
+        conversation_db: Any = None,
     ) -> Asset:
         """Freeze the current working revision as one immutable evidence Asset."""
         source, content_kind, content_session_id, content_id = self.content_reference(
@@ -388,6 +390,11 @@ class AssetService:
             evidence_source_id,
         )
         if existing is not None:
+            existing, kind, sid, ident = self.content_reference(
+                existing.id, workspace_id, person_id=person_id,
+            )
+            if kind == "artifact_snapshot":
+                artifact_revision(conversation_db, existing, sid, ident)
             return existing
         metadata = {
             "source_asset_id": source.id,
@@ -400,6 +407,10 @@ class AssetService:
             "content_source_session_id": content_session_id,
             "content_source_id": content_id,
         }
+        if content_kind == "artifact":
+            metadata["source_file_id"], _ = artifact_revision(
+                conversation_db, source, content_session_id, content_id,
+            )
         item, _created, _changed = self.store.upsert(
             nature="evidence",
             name=source.name,

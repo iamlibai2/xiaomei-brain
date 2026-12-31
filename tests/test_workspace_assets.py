@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -185,13 +187,188 @@ def test_content_resolver_exposes_managed_working_asset_only_after_person_check(
         )
 
 
-def test_evidence_freezes_one_working_revision_without_overwrite(tmp_path):
+@pytest.mark.parametrize("reuse_id", [True, False])
+def test_frozen_artifact_reads_the_presented_bytes_across_sessions(tmp_path, monkeypatch, reuse_id):
+    from xiaomei_brain.gateway import artifacts
+    from xiaomei_brain.memory.sources import blob_path
+
+    monkeypatch.setattr(artifacts, "_agent_root", lambda _: tmp_path)
     service, workspace, _events = _service(tmp_path)
+    db = ConversationDB(tmp_path / "brain.db")
+    core = SimpleNamespace(user_id="person-1", session_id="session-1", turn_id="t1")
+    agent = SimpleNamespace(id="demo", conversation_db=db, workspace_service=service,
+                            _get_agent=lambda: core)
+    tools = {t.name: t for t in create_workspace_tools(agent)}
+    resolver = WorkspaceAssetContentResolver(service, db, "demo")
+    path = tmp_path / "workspace" / "draft.txt"
+    path.parent.mkdir()
+
+    def save(value, previous=None):
+        path.write_text(value, encoding="utf-8")
+        replacement = {"updated_artifact": {
+            "artifact_id": previous["id"], "session_id": previous["session_id"],
+            "output_path": str(path),
+        }} if previous and reuse_id else {}
+        item, = artifacts.discover_tool_artifacts(
+            "demo", core.session_id, core.turn_id, "write_document",
+            {"path": str(path)}, json.dumps(replacement),
+        )
+        item["presented"] = previous is None
+        db.save_artifact(item["session_id"], item, user_id=core.user_id)
+        asset = service.assets.register_artifact(
+            workspace.id, person_id=core.user_id, session_id=core.session_id,
+            artifact=item, sha256=item["_original_digest"],
+        )
+        return item, asset
+
+    first, working = save("v1")
+    evidence = tools["preserve_workspace_asset_as_evidence"].execute(
+        asset_id=working.id, reason="只展示过第一版",
+    )["evidence"]
+    core.session_id, core.turn_id = "session-2", "t2"
+    second, revised = save("v2", first)
+    assert revised.id == working.id
+    assert (first["id"] == second["id"]) is reuse_id
+
+    def read(key):
+        return tools["read_workspace_asset"].execute(asset_id=key, workspace_id=workspace.id)
+
+    def resolve(person="person-1", writable=False):
+        return resolver.resolve(evidence["id"], workspace_id=workspace.id,
+                                person_id=person, session_id=core.session_id, writable=writable)
+
+    assert read(revised.id)["content"] == "v2"
+    assert read(evidence["id"])["content"] == "v1"
+    handle = resolve()
+    assert Path(handle["local_path"]).read_bytes() == b"v1"
+    assert not handle.get("managed_artifact_path")
+    with pytest.raises(ValueError):
+        resolve(writable=True)
+    with pytest.raises(PermissionError):
+        resolve(person="person-2")
+    ref = evidence["metadata"]["source_file_id"]
+    assert ref == db._get_conn().execute(
+        "SELECT id FROM source_files WHERE presented=1"
+    ).fetchone()[0]
+    blob = blob_path(tmp_path, first["_original_digest"])
+    assert Path(handle["local_path"]) != blob
+    Path(handle["local_path"]).write_bytes(b"xx")
+    assert read(evidence["id"])["content"] == "v1"
+    handle["_temporary_directory"].cleanup()
+
+    # Simulate an older evidence row with no pinned source. Reading it must
+    # not upgrade or rewrite it, nor guess a replacement for a bad pin.
+    store = service.assets.store
+
+    def replace_metadata(metadata):
+        conn = store._get_conn()
+        conn.execute("UPDATE assets SET metadata_json=? WHERE id=?",
+                     (json.dumps(metadata), evidence["id"]))
+        conn.commit()
+
+    legacy = dict(evidence["metadata"])
+    del legacy["source_file_id"]
+    replace_metadata(legacy)
+    assert read(evidence["id"])["content"] == "v1"
+    assert "source_file_id" not in store.get(evidence["id"]).metadata
+    replace_metadata(dict(legacy, source_file_id=ref + 1))
+    assert "error" in read(evidence["id"])
+    replace_metadata(evidence["metadata"])
+    blob.write_bytes(b"XX")
+    assert "error" in read(evidence["id"])
+    with pytest.raises(ValueError):
+        resolve()
+    db.close()
+
+
+def test_frozen_spreadsheet_keeps_its_format_and_content(tmp_path):
+    from io import BytesIO
+    from xiaomei_brain.memory.sources import preserve
+    from xiaomei_brain.plugin.registry import PluginRegistry
+    from xiaomei_brain.plugins.tools.document_spreadsheet.extractor import SpreadsheetExtractor
+
+    book = pytest.importorskip("openpyxl").Workbook()
+    book.active.append(["original", 123])
+    stream = BytesIO()
+    book.save(stream)
+    data = stream.getvalue()
+    db = ConversationDB(tmp_path / "brain.db")
+    service, workspace, _ = _service(tmp_path)
+    artifact = dict(_artifact(size=len(data), relative_path="workspace/sheet.xlsx"),
+                    name="sheet.xlsx", mime_type=SpreadsheetExtractor.mime_types[0],
+                    _original_digest=preserve(tmp_path, data))
+    db.save_artifact("session-1", artifact, user_id="person-1")
+    working = service.assets.register_artifact(
+        workspace.id, person_id="person-1", session_id="session-1",
+        artifact=artifact, sha256=artifact["_original_digest"],
+    )
+    registry = PluginRegistry()
+    registry.register_document_extractor(SpreadsheetExtractor())
+    core = SimpleNamespace(user_id="person-1", session_id="session-1", turn_id="t")
+    agent = SimpleNamespace(workspace_service=service, conversation_db=db,
+                            _registry=registry, _get_agent=lambda: core)
+    tools = {t.name: t for t in create_workspace_tools(agent)}
+    evidence = tools["preserve_workspace_asset_as_evidence"].execute(
+        asset_id=working.id, reason="已审核",
+    )["evidence"]
+    result = tools["read_workspace_asset"].execute(asset_id=evidence["id"])
+    assert "original\t123" in result["document"]["content"]
+    db.close()
+
+
+def test_freeze_requires_verified_original_and_pins_exact_save(tmp_path):
+    from xiaomei_brain.memory.sources import preserve
+
+    service, workspace, _events = _service(tmp_path)
+    db = ConversationDB(tmp_path / "brain.db")
+    data = b"signed"
+    artifact = _artifact(size=len(data))
+    digest = hashlib.sha256(data).hexdigest()
+    working = service.assets.register_artifact(
+        workspace.id, person_id="person-1", session_id="session-1",
+        artifact=artifact, sha256=digest,
+    )
+
+    def freeze():
+        return service.assets.preserve_as_evidence(
+            workspace.id, working.id, person_id="person-1", reason="核对",
+            session_id="session-1", turn_id="freeze", conversation_db=db,
+        )
+
+    with pytest.raises(ValueError):
+        freeze()
+    assert len(service.assets.store.list_for_workspace(workspace.id)) == 1
+    artifact["_original_digest"] = preserve(tmp_path, data)
+    db.save_artifact("session-1", artifact, user_id="person-1")
+    db.save_artifact("session-1", artifact, user_id="person-1")
+    evidence = freeze()
+    assert evidence.metadata["source_file_id"] == db._get_conn().execute(
+        "SELECT max(id) FROM source_files"
+    ).fetchone()[0]
+    conn = service.assets.store._get_conn()
+    conn.execute("UPDATE assets SET metadata_json=json_remove(metadata_json,'$.source_file_id') "
+                 "WHERE id=?", (evidence.id,))
+    conn.commit()
+    with pytest.raises(ValueError, match="无法唯一核实"):
+        WorkspaceAssetContentResolver(service, db, "demo").resolve(
+            evidence.id, person_id="person-1", session_id="session-1",
+        )
+    db.close()
+
+
+def test_evidence_freezes_one_working_revision_without_overwrite(tmp_path):
+    from xiaomei_brain.memory.sources import preserve
+
+    service, workspace, _events = _service(tmp_path)
+    db = ConversationDB(tmp_path / "brain.db")
+    artifact = _artifact(size=len(b"signed-v1"))
+    artifact["_original_digest"] = preserve(tmp_path, b"signed-v1")
+    db.save_artifact("session-1", artifact, user_id="person-1")
     working = service.assets.register_artifact(
         workspace.id,
         person_id="person-1",
         session_id="session-1",
-        artifact=_artifact(),
+        artifact=artifact,
         sha256=hashlib.sha256(b"signed-v1").hexdigest(),
     )
     evidence = service.assets.preserve_as_evidence(
@@ -201,6 +378,7 @@ def test_evidence_freezes_one_working_revision_without_overwrite(tmp_path):
         reason="报价已发送给客户",
         session_id="session-1",
         turn_id="turn-evidence",
+        conversation_db=db,
     )
     duplicate = service.assets.preserve_as_evidence(
         workspace.id,
@@ -209,6 +387,7 @@ def test_evidence_freezes_one_working_revision_without_overwrite(tmp_path):
         reason="重复请求不应改写原因",
         session_id="session-1",
         turn_id="turn-duplicate",
+        conversation_db=db,
     )
     service.assets.register_artifact(
         workspace.id,
@@ -245,6 +424,7 @@ def test_evidence_freezes_one_working_revision_without_overwrite(tmp_path):
         entity_id=working.id,
         relation="evidence_of",
     )
+    db.close()
 
 
 def test_workspace_asset_snapshot_and_tool_respect_person_boundary(tmp_path):

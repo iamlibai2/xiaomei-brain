@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+
+from .evidence import artifact_revision
+from .models import Asset
 
 
 class WorkspaceAssetContentResolver:
@@ -28,6 +32,17 @@ class WorkspaceAssetContentResolver:
         workspace_id: str = "",
         writable: bool = False,
     ) -> dict[str, Any]:
+        _, handle = self.resolve_with_asset(
+            asset_id, person_id=person_id, session_id=session_id,
+            workspace_id=workspace_id, writable=writable,
+        )
+        return handle
+
+    def resolve_with_asset(
+        self, asset_id: str, *, person_id: str, session_id: str,
+        workspace_id: str = "", writable: bool = False,
+    ) -> tuple[Asset, dict[str, Any]]:
+        """Use the same checked Asset for the metadata and the content."""
         resolved_workspace_id = str(workspace_id or "").strip()
         if not resolved_workspace_id:
             resolved_workspace_id = self._service.store.focused_workspace_id(
@@ -66,7 +81,23 @@ class WorkspaceAssetContentResolver:
             resolved = dict(restored[0])
             resolved["workspace_asset_id"] = item.id
             resolved["workspace_id"] = resolved_workspace_id
-            return resolved
+            return item, resolved
+
+        if source_kind == "artifact_snapshot":
+            _, data = artifact_revision(
+                self._conversation_db, item, source_session_id, source_id,
+            )
+            # A tool can hold this handle for the whole call. Never give it the
+            # archive path or a writable reference to the live artifact.
+            temp = TemporaryDirectory(prefix="xiaomei-evidence-")
+            path = Path(temp.name) / ("snapshot" + Path(item.name).suffix)
+            path.write_bytes(data)
+            return item, {
+                "id": item.id, "name": item.name, "kind": item.kind,
+                "mime_type": item.mime_type, "size": item.size,
+                "workspace_id": resolved_workspace_id, "workspace_asset_id": item.id,
+                "local_path": str(path), "_temporary_directory": temp,
+            }
 
         artifact = self._conversation_db.get_artifact_metadata(
             source_session_id,
@@ -75,26 +106,18 @@ class WorkspaceAssetContentResolver:
         if artifact is None:
             raise ValueError("Asset source Artifact no longer exists")
 
-        from xiaomei_brain.gateway.artifacts import (
-            managed_artifact_path,
-            stored_artifact_path,
-        )
+        from xiaomei_brain.gateway.artifacts import managed_artifact_path
 
-        if source_kind == "artifact_snapshot":
-            if writable:
-                raise ValueError("An evidence Asset cannot be revised")
-            path = stored_artifact_path(self._agent_id, source_session_id, artifact)
-        else:
-            path = managed_artifact_path(self._agent_id, artifact)
+        path = managed_artifact_path(self._agent_id, artifact)
         path = Path(path).resolve(strict=True)
-        return {
+        return item, {
             "id": item.id,
             "name": item.name or str(artifact.get("name") or path.name),
             "kind": item.kind or str(artifact.get("kind") or "file"),
             "mime_type": item.mime_type or str(artifact.get("mime_type") or ""),
             "size": item.size or path.stat().st_size,
             "local_path": str(path),
-            "managed_artifact_path": str(path) if source_kind == "artifact" else "",
+            "managed_artifact_path": str(path),
             "source_artifact": {
                 "artifact_id": source_id,
                 "session_id": source_session_id,

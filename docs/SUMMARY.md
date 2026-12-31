@@ -34,6 +34,7 @@
 ## 设计与计划
 
 - [小美总体架构与演进规划](plan/23-AGENT-ARCHITECTURE-AND-EVOLUTION.md) — 个体如何持续认识世界，资料、对象、记忆与 Workspace 如何分工
+  - [阶段一评审：资料生命周期](plan/23A-MATERIAL-LIFECYCLE-REVIEW.md) — 私人照片回查、工作底稿改版与冻结证据
 - [Agent 能力体系](plan/16-AGENT-CAPABILITY-SYSTEM.md) — 以“能力”统一面向用户的扩展模型
 - [小美记忆系统总体架构设计](plan/22-MEMORY-ARCHITECTURE.md) — 经历、认知、对象关系与动态心智模型
 

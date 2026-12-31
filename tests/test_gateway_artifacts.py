@@ -727,7 +727,8 @@ def test_focused_workspace_adopts_conversation_artifact(tmp_path, monkeypatch):
     output = tmp_path / ".xiaomei-brain" / "xiaomei" / "workspace" / "quote.md"
     output.parent.mkdir(parents=True)
     output.write_text("quote", encoding="utf-8")
-    db = ConversationDB(tmp_path / "brain.db")
+    # Use production layout: the original store is next to memory/, not the working file.
+    db = ConversationDB(tmp_path / ".xiaomei-brain" / "xiaomei" / "memory" / "brain.db")
     workspace_service = WorkspaceService(
         WorkspaceStore(tmp_path / "workspaces.db"),
     )
