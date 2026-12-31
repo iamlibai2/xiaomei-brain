@@ -21,6 +21,56 @@ _MAX_BELIEFS = 24
 _REF = re.compile(r"(m[01]:)?([1-9][0-9]{0,18})")
 
 
+def resolve_evidence(
+    raw: dict[str, Any],
+    *,
+    evidence_by_turn: dict[str, tuple[tuple[str, str], ...]] | None,
+    sources: dict[str, list[tuple[str, str]]] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """The model selects sources; only server-resolved references can be stored."""
+    requested = raw.get("evidence")
+    if "evidence" in raw and (
+        not isinstance(requested, list)
+        or not all(isinstance(s, str) and s for s in requested)
+    ):
+        return ()
+    if evidence_by_turn is not None:
+        turns = raw.get("evidence_turn_ids")
+        if not isinstance(turns, list) or not turns or any(
+            not isinstance(t, str) or t not in evidence_by_turn for t in turns
+        ):
+            return ()
+        if len(turns) != 1 and any(s.startswith(("artifact:", "tool_result:")) for s in (requested or ())):
+            return ()
+        sources = {}
+        for turn in turns:
+            for speaker, mid in evidence_by_turn[turn]:
+                kind = speaker.partition(":")[0] if speaker.startswith(("artifact:", "tool_result:")) else "message"
+                sources.setdefault(speaker, []).append((kind, mid))
+    if not sources:
+        return ()
+    if requested is None:
+        # Legacy actions: dialogue provenance only, never all tools or files.
+        refs = [r for kind in ("person", "agent", "message") for r in sources.get(kind, ())]
+    else:
+        refs = []
+        for selector in requested:
+            matches = sources.get(selector, ())
+            # A bare output kind is unambiguous only with one candidate.
+            if not matches or (selector not in {"person", "agent"} and len(matches) != 1):
+                return ()
+            refs.extend(matches)
+    return tuple(dict.fromkeys(refs))
+
+
+def quoted_source(refs, texts, quote):
+    """A quote can narrow the selected turns, never search outside them."""
+    if not isinstance(quote, str) or not quote.strip():
+        return None
+    matches = {ref for ref in refs if quote.strip() in texts.get(ref, "")}
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def artifact_snapshot_name(conn: sqlite3.Connection, session_id: str, ref: str) -> str:
     """Return only the filename of the exact artifact revision from this session."""
     row = conn.execute(

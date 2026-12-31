@@ -10,7 +10,7 @@ from typing import Any
 
 from .models import FormationResult, MemoryCandidate
 from .policies import ready_for_consolidation
-from ..evidence import artifact_snapshot_name, memory_ref, person_evidence_time
+from ..evidence import artifact_snapshot_name, memory_ref, person_evidence_time, quoted_source, resolve_evidence
 from .. import subjects
 from ..evolution import Meaning, Revision, link_support
 from ..recall import reply_only
@@ -179,20 +179,16 @@ class MemoryFormationService:
                 person_text[evidence[0]] = prior["content"]
                 raw = dict(raw, supported_by=[prior_ref])
             else:
-                evidence = self._evidence_for_action(
+                evidence = resolve_evidence(
                     raw, evidence_by_turn=evidence_by_turn, sources=sources,
                 )
             if "quote" in raw:
-                # A quote can narrow the authorized Turn, never search older messages.
-                quote = raw["quote"]
-                if not isinstance(quote, str) or not quote.strip():
-                    continue
                 texts = documents if documents else person_text
-                matches = {ref for ref in evidence if quote.strip() in texts.get(ref, "")}
-                if len(matches) != 1:
+                match = quoted_source(evidence, texts, raw["quote"])
+                if match is None:
                     logger.warning("[MemoryFormation] quote has no unique source")
                     continue
-                evidence = tuple(r for r in evidence if r not in texts or r in matches)
+                evidence = tuple(r for r in evidence if r not in texts or r == match)
             if raw.get("nature") == "event":
                 selectors = raw.get("evidence")
                 if isinstance(selectors, list) and "person" in selectors and selectors != ["person"]:
@@ -791,46 +787,6 @@ class MemoryFormationService:
             return int(value) if value is not None else None
         except (TypeError, ValueError):
             return None
-
-    @staticmethod
-    def _evidence_for_action(
-        raw: dict[str, Any],
-        *,
-        evidence_by_turn: dict[str, tuple[tuple[str, str], ...]] | None,
-        sources: dict[str, list[tuple[str, str]]],
-    ) -> tuple[tuple[str, str], ...]:
-        """The model selects sources; only server-resolved references can be stored."""
-        requested = raw.get("evidence")
-        if "evidence" in raw and (
-            not isinstance(requested, list)
-            or not all(isinstance(s, str) and s for s in requested)
-        ):
-            return ()
-        if evidence_by_turn is not None:
-            turns = raw.get("evidence_turn_ids")
-            if not isinstance(turns, list) or not turns or any(
-                not isinstance(t, str) or t not in evidence_by_turn for t in turns
-            ):
-                return ()
-            if len(turns) != 1 and any(s.startswith(("artifact:", "tool_result:")) for s in (requested or ())):
-                return ()
-            sources = {}
-            for turn in turns:
-                for speaker, mid in evidence_by_turn[turn]:
-                    kind = speaker.partition(":")[0] if speaker.startswith(("artifact:", "tool_result:")) else "message"
-                    sources.setdefault(speaker, []).append((kind, mid))
-        if requested is None:
-            # Legacy actions: dialogue provenance only, never all tools or files.
-            refs = [r for kind in ("person", "agent", "message") for r in sources.get(kind, ())]
-        else:
-            refs = []
-            for selector in requested:
-                matches = sources.get(selector, ())
-                # A bare output kind is unambiguous only with one candidate.
-                if not matches or (selector not in {"person", "agent"} and len(matches) != 1):
-                    return ()
-                refs.extend(matches)
-        return tuple(dict.fromkeys(refs))
 
     def _target_is_related(
         self,

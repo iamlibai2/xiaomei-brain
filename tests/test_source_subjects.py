@@ -16,6 +16,10 @@ from xiaomei_brain.tools.execution_context import bind_tool_execution
 from xiaomei_brain.tools.registry import ToolRegistry
 
 
+def person_quote(text, turn="T1"):
+    return dict(evidence_turn_ids=[turn], evidence=["person"], quote=text)
+
+
 @pytest.fixture
 def case(tmp_path):
     path = tmp_path / "brain.db"
@@ -74,7 +78,7 @@ def test_late_identification_without_any_memory(case):
     msg = c.turn("b", "上次两张都是老屋。", session="later")
     c.turn("c", "第一张是客厅。", session="later")
     c.turn("d", "回头再看。", session="later")
-    result, prompt = c.review(dict(operation="bind", subject="老屋", evidence=msg, quote="都是老屋",
+    result, prompt = c.review(dict(operation="bind", subject="老屋", **person_quote("都是老屋"),
                                    sources=["source:1", "source:2"]), session="later", turns=3)
     assert result.processed and result.rejected == 0
     assert result.source_link_changes == 2 and result.changed_count == 0
@@ -108,21 +112,21 @@ def test_late_identification_without_any_memory(case):
 
 def test_correct_one_of_several_subjects_without_rewriting_history(case):
     c = case
-    before = c.turn("a", "照片里有老屋和阿宁", b"image")
-    template = dict(operation="bind", sources=["source:1"], quote="照片里有老屋和阿宁", evidence=before)
+    c.turn("a", "照片里有老屋和阿宁", b"image")
+    template = dict(operation="bind", sources=["source:1"], **person_quote("照片里有老屋和阿宁"))
     c.review(dict(template, subject="老屋"), dict(template, subject="阿宁"))
     assert len(c.call("history_read", ref="source:1")["subjects"]) == 2
     after = c.turn("b", "弄错了，是旧车站，不是老屋。")
     result, prompt = c.review(dict(operation="correct", old_subject_id="s:1", subject="旧车站",
-                                   sources=["source:1"], evidence=after, quote="是旧车站，不是老屋"))
+                                   sources=["source:1"], **person_quote("是旧车站，不是老屋")))
     assert not result.rejected and "s:1" in prompt
     assert not c.call(subject_ref="s:1")["messages"]
     item = c.call("history_read", ref="source:1")
     assert [s["name"] for s in item["subjects"]] == ["阿宁", "旧车站"]
     assert item["subjects"][1]["evidence"] == after
-    removal = c.turn("c", "也不是阿宁。")
+    c.turn("c", "也不是阿宁。")
     c.review(dict(operation="unbind", subject_id="s:2", sources=["source:1"],
-                  evidence=removal, quote="不是阿宁"))
+                  **person_quote("不是阿宁")))
     rows = c.db._get_conn().execute("""
         SELECT subject_id,evidence_id,retired_by FROM source_subjects ORDER BY subject_id
     """)
@@ -134,8 +138,8 @@ def test_correct_one_of_several_subjects_without_rewriting_history(case):
 def test_unseen_refs_forged_evidence_and_ambiguous_target_cannot_reassign(case):
     c = case
     c.turn("a", "不应跨身份", b"secret", person="bob", session="bob")
-    msg = c.turn("b", "这两份是不同的两处北库。", b"A", b"B")
-    first = dict(operation="bind", subject="北库", evidence=msg, quote="不同的两处北库",
+    c.turn("b", "这两份是不同的两处北库。", b"A", b"B")
+    first = dict(operation="bind", subject="北库", **person_quote("不同的两处北库"),
                  sources=["source:2"])
     result, prompt = c.review(first, dict(first, subject_id="new", sources=["source:3"]),
                               dict(first, sources=["source:1"]), dict(first, evidence="msg:1"),
@@ -144,15 +148,45 @@ def test_unseen_refs_forged_evidence_and_ambiguous_target_cannot_reassign(case):
     assert "source:1" not in prompt
     assert [f["ref"] for f in c.call(subject_ref="s:1")["messages"]] == ["source:2"]
     assert [f["ref"] for f in c.call(subject_ref="s:2")["messages"]] == ["source:3"]
-    msg = c.turn("c", "是新仓的。", b"C")
-    c.review(dict(operation="bind", subject="新仓", sources=["source:4"], evidence=msg, quote="新仓"))
-    msg = c.turn("d", "好像也是北库的，等核实。")
+    c.turn("c", "是新仓的。", b"C")
+    c.review(dict(operation="bind", subject="新仓", sources=["source:4"], **person_quote("新仓")))
+    c.turn("d", "好像也是北库的，等核实。")
     correction = dict(operation="correct", subject="北库", sources=["source:4"],
-                      evidence=msg, quote="好像也是北库的", old_subject_id="s:3")
+                      **person_quote("好像也是北库的"), old_subject_id="s:3")
     result, _ = c.review(correction, dict(correction, sources=["source:4", "source:2"], subject="旧仓"))
     assert result.rejected == 2
     assert c.call(subject_ref="s:3")["messages"][0]["ref"] == "source:4"
     assert not c.db._get_conn().execute("SELECT 1 FROM subjects WHERE name='旧仓'").fetchone()
+
+
+def test_identification_uses_only_the_selected_person_quote(case):
+    c = case
+    c.turn("a", "先留一张。", b"one")
+    mid = c.turn("b", "照片拍的是旧站。")
+    c.turn("c", "照片拍的是旧站。")
+    link = dict(operation="bind", sources=["source:1"], subject="旧站",
+                **person_quote("拍的是旧站", "T2"))
+    result, prompt = c.review(
+        dict(link, evidence_turn_ids=["T1"]),
+        dict(link, evidence_turn_ids=["T2", "T3"]),
+        dict(link, evidence_turn_ids=["T2", "T4"]),
+        dict(link, evidence=["agent"], quote="收到"),
+        dict(link, evidence=["person", "agent"]),
+        dict(link, evidence=[mid]),
+        dict(link, evidence=mid),
+        link, turns=3,
+    )
+    assert result.rejected == 7 and result.source_link_changes == 1
+    assert '"source_links":[{' in prompt
+    assert c.call("history_read", ref="source:1")["subjects"][0]["evidence"] == mid
+    c.turn("d", "弄错了，应该是新站。")
+    c.turn("e", "弄错了，应该是新站。")
+    result, _ = c.review(dict(operation="correct", sources=["source:1"], subject="新站",
+                              old_subject_id="s:1", evidence_turn_ids=["T1", "T2"],
+                              evidence=["person"], quote="应该是新站"), turns=2)
+    assert result.rejected == 1 and not result.source_link_changes
+    assert c.call("history_read", ref="source:1")["subjects"] == [
+        dict(subject_ref="s:1", name="旧站", evidence=mid)]
 
 
 def test_group_subject_and_reread_older_than_review_directory(case):
@@ -162,9 +196,9 @@ def test_group_subject_and_reread_older_than_review_directory(case):
     c.review(session="room", turns=2)
     read = c.call("history_read", ref="source:1", session="room")
     c.db.log("room", "tool", json.dumps(read), "alice", "history_read", "r", {"turn_id": "c"})
-    msg = c.turn("c", "刚才打开的这张是东院。", session="room")
+    c.turn("c", "刚才打开的这张是东院。", session="room")
     result, prompt = c.review(dict(operation="bind", sources=["source:1"], subject="东院",
-                                   evidence=msg, quote="这张是东院"), session="room")
+                                   **person_quote("这张是东院")), session="room")
     assert result.source_link_changes == 1 and "source:1 " in prompt and "重查于T1" in prompt
     files = c.call(subject_ref="s:1", session="room", person="bob")["messages"]
     assert [f["ref"] for f in files] == ["source:1"]
@@ -181,8 +215,8 @@ def test_association_uses_the_identified_revision_not_latest(case, tmp_path):
                                        _original_digest=preserve(tmp_path, data)), user_id="alice")
 
     save("a", b"v1")
-    msg = c.turn("a", "第一版是春展的。")
-    c.review(dict(operation="bind", sources=["source:1"], evidence=msg, quote="第一版是春展的",
+    c.turn("a", "第一版是春展的。")
+    c.review(dict(operation="bind", sources=["source:1"], **person_quote("第一版是春展的"),
                   subject="春展"))
     save("b", b"v2")
     files = c.call(subject_ref="s:1")["messages"]

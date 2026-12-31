@@ -42,11 +42,12 @@ _REVIEW_UNITS = """\
 # 调用: memory/review.py — 自动按 Person + Session 每三轮触发；CLI 可手动触发
 SOURCE_LINK_REVIEW = """
 若本批对方原话能明确指认哪份资料涉及哪个对象，可在输出 JSON 顶层另填 source_links 数组。
-每项填 operation、sources（原样复制上列 source: 编号的数组）、evidence（本批对方 msg: 编号）、quote（该句连续原话）。
+每项填 operation、sources（原样复制上列 source: 编号的数组）。证据与对方告知的认知相同：evidence_turn_ids 填本批指认资料的轮次，evidence 固定为 ["person"]，quote 摘能唯一定位指认的连续原话。上传和指认可以在不同会话；引用指认的那一轮，不填消息编号。
 bind：已有对象填 subject_id（s:编号），未建对象填 subject（名称），明确同名新对象另填 subject_id="new"。
 unbind：撤回指定关联，填该资料已列出的 subject_id。correct：更正时另填 old_subject_id 指定撤回哪一个，新对象同 bind。
 一份资料可涉及多个对象，分别关联；同一对象的多份资料可放在同一项。不能确定哪份对应谁时先不关联。
 仅同场出现、文件名或 Agent 的猜测不能确立关联。关联不证明文件内容，不必为关联另造经历或认知，可返回 actions=[]。
+仅示范结构：{"actions":[],"source_links":[{"operation":"bind","sources":["source:8"],"subject":"春季展览","evidence_turn_ids":["T2"],"evidence":["person"],"quote":"第一张是春季展览的海报"}]}
 """
 
 TURN_BATCH_MEMORY_REVIEW_PROMPT = """回顾和{user_name}的对话，从原话和经历中整理出下次判断或行动需要的认知。

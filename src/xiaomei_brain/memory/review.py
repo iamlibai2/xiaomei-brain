@@ -267,7 +267,7 @@ class TurnBatchMemoryReviewer:
 
         conn = self.short_term._get_conn()
         updates, rejected = source_subjects.apply_review(
-            conn, scope, batch, materials, objects, source_links,
+            conn, scope, batch, materials, objects, source_links, evidence_by_turn=evidence_by_turn,
         )
         counts["rejected"] += rejected
         touched = subjects.touched(conn, scope, memory_ids, batch["messages"]) if memory_ids or links else set()

@@ -6,6 +6,7 @@ import json
 import time
 
 from . import history, subjects
+from .evidence import quoted_source, resolve_evidence
 from .scope import MemoryScope
 
 
@@ -151,40 +152,40 @@ def review_prompt(files, turns):
     return "\n【可辨认的部分资料，未核实内容】\n" + "\n".join(lines)
 
 
-def apply_review(conn, owner, batch, files, objects, changes):
+def apply_review(conn, owner, batch, files, objects, changes, *, evidence_by_turn):
     """One atomic set per identification. A failed correction keeps the old link."""
     if not changes:
         return 0, 0
-    statements = {f"msg:{m['id']}": m for m in batch["messages"] if m["role"] == "user"}
+    statements = {("message", str(m["id"])): m["content"] for m in batch["messages"] if m["role"] == "user"}
     allowed = {o["id"] for o in objects}
     allowed.update(s["subject_ref"] for f in files.values() for s in f.get("subjects", []))
     applied = rejected = 0
     for change in changes:
         try:
+            if not isinstance(change, dict) or change.get("evidence") != ["person"]:
+                raise ValueError("identification requires a person statement")
+            evidence = resolve_evidence(change, evidence_by_turn=evidence_by_turn)
+            statement = quoted_source(evidence, statements, change.get("quote"))
+            if statement is None:
+                raise ValueError("identification requires a unique quote in the selected turns")
             with subjects.writing(conn):
                 params = history.access(conn, batch["person_id"], batch["session_id"], "",
                                         expected_owner=owner.key)
-                applied += _identify(conn, params, owner, change, files, allowed, statements)
+                applied += _identify(conn, params, owner, change, files, allowed, int(statement[1]))
         except ValueError:
             rejected += 1
     return applied, rejected
 
 
-def _identify(conn, params, owner, change, files, allowed, statements):
-    if not isinstance(change, dict):
-        raise ValueError("invalid identification")
-    refs, evidence, quote = (change.get(k) for k in ("sources", "evidence", "quote"))
+def _identify(conn, params, owner, change, files, allowed, mid):
+    refs = change.get("sources")
     if (not isinstance(refs, list) or not refs or len(refs) > len(files)
-            or any(not isinstance(ref, str) or ref not in files for ref in refs)
-            or not isinstance(evidence, str) or evidence not in statements
-            or not isinstance(quote, str) or not quote.strip()
-            or quote not in statements[evidence]["content"]):
-        raise ValueError("missing material or statement")
-    mid = statements[evidence]["id"]
+            or any(not isinstance(ref, str) or ref not in files for ref in refs)):
+        raise ValueError("missing material")
     row = conn.execute(history._DIALOGUE + """
         AND m.session_id=:current AND m.role='user' AND m.user_id=:person AND m.id=:mid
     """, dict(params, mid=mid)).fetchone()
-    if not row or quote not in history.visible_message_text(row["content"], "user"):
+    if not row or change["quote"].strip() not in history.visible_message_text(row["content"], "user"):
         raise ValueError("statement no longer visible")
     ids = [int(ref[7:]) for ref in dict.fromkeys(refs)]
     found = conn.execute(history._FILES + " AND f.id IN (SELECT value FROM json_each(:ids))",
