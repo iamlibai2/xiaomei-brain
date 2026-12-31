@@ -510,8 +510,10 @@ def dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, now
             WHERE memory_layer='short_term' AND memory_id IN (SELECT value FROM json_each(?))
             ORDER BY id""", (json.dumps([m["id"] for m in rows]),)):
         links[mid].append((kind, key))
+    # Automatic discovery searches person statements only. Checking exact
+    # citations also needs the Agent's replies, under the same access scope.
     visible = source_history.visible_originals(
-        conn, params, {link for group in links.values() for link in group}, before_id)
+        conn, dict(params, role=""), {link for group in links.values() for link in group}, before_id)
     result = []
     for m in rows:
         sources = links[m["id"]]

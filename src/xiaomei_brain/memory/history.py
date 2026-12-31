@@ -284,7 +284,7 @@ def visible_originals(conn, params, links, before_id):
     """
     result = {}
     queries = {
-        "message": ("msg", _DIALOGUE + " AND m.role='user' AND m.id<:before", "m"),
+        "message": ("msg", _DIALOGUE + " AND m.id<:before", "m"),
         "tool_result": ("tool", _TOOLS + " AND m.id<:before", "m"),
         "source_file": ("source", _FILES + " AND f.digest IS NOT NULL", "f"),
     }

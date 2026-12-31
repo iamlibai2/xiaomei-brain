@@ -67,13 +67,16 @@ def test_read_only_react_and_citations(snapshot):
         choose(),
         NormalizedResponse("", [call("history_search", query="设备", source="both")]),
         NormalizedResponse("", [call("history_read", ref="source:1")]),
-        answer(candidate("msg:1", "msg:2", "source:1"), candidate("msg:1", "msg:3"),
+        answer(candidate("msg:1", "msg:2", "source:1"),
+               dict(candidate("msg:1", "msg:3"), aspect="交互", content="我提出过猜想"),
                candidate("msg:1", "msg:4"), candidate("msg:1", "msg:2", sid="s:2")),
     ]
     digest = hashlib.sha256(snapshot.read_bytes()).digest()
     report = Dream2(llm).run(snapshot, person_id="alice", session_id="new")
     assert hashlib.sha256(snapshot.read_bytes()).digest() == digest
-    assert len(report.candidates) == 1 and len(report.rejected) == 3
+    assert [item["aspect"] for item in report.candidates] == ["沿革", "交互"]
+    assert len(report.rejected) == 2
+    assert report.rejected[0]["candidate"]["supports"] == ["msg:1", "msg:4"]
     assert report.subject_id == "s:1" and report.calls == 4
     assert llm.chat.call_args_list[0].kwargs["tools"] is None
     final = llm.chat.call_args.kwargs
@@ -83,7 +86,7 @@ def test_read_only_react_and_citations(snapshot):
     received = str(final["messages"])
     assert "sample" in received and "设备的更正" in received
     assert "不公开" not in received and "群内" not in received
-    assert report.exploration[0]["sources"] == ["msg:1", "msg:2"]
+    assert report.exploration[0]["sources"] == ["msg:1", "msg:2", "msg:3"]
     assert report.exploration[1]["sources"] == ["source:1"]
 
 
@@ -95,6 +98,23 @@ def test_cannot_borrow_session_or_cite_unread_sources(snapshot):
     llm.chat.side_effect = [choose(), answer(candidate("msg:1", "msg:2"))]
     report = Dream2(llm).run(snapshot, person_id="alice", session_id="new")
     assert not report.candidates and report.rejected
+
+
+def test_cli_explains_unread_missing_and_repeated_sources(snapshot, caplog):
+    llm = Mock()
+    llm.chat.side_effect = [
+        choose(), NormalizedResponse("", [call("history_read", ref="msg:3")]),
+        answer(candidate("msg:3", "msg:1"), candidate("msg:3", "msg:999"), candidate("msg:3", "msg:3")),
+    ]
+    lines = []
+    with trace_dream(lines.append):
+        report = Dream2(llm).run(snapshot, person_id="alice", session_id="new")
+    assert not report.candidates and len(report.rejected) == 3
+    lines = [line for line in lines if "未采纳综合认知" in line]
+    assert len(lines) == 3
+    assert "msg:1" in lines[0] and "msg:999" in lines[1] and "两份不同" in lines[2]
+    assert all("沿革" in line for line in lines)
+    assert "沿革" not in caplog.text
 
 
 def test_model_chooses_one_object_and_can_follow_a_different_object(snapshot):
@@ -167,6 +187,10 @@ def test_budget_finish_once_with_evidence_and_no_extra_call(snapshot, steps):
 
 
 def test_source_metadata_and_failed_reads_are_not_evidence():
+    reply = dict(ref="msg:3", source="agent", text="这是我的回答")
+    assert _citations("memory_evidence", json.dumps({"memories": [{"sources": [reply]}]})) == {"msg:3"}
+    for extra in (dict(seen=True), dict(purpose="仅作线索"), dict(text=" ")):
+        assert not _citations("history_read", json.dumps(dict(reply, **extra)))
     header = dict(ref="source:1", name="doc.txt", source="attachment")
     assert not _citations("history_read", json.dumps(header))
     assert not _citations("history_search", json.dumps({"messages": [header]}))
@@ -221,6 +245,38 @@ def test_cycle_stages_scoped_evidence_and_skips_unchanged_input(snapshot):
 def _only_alice(db):
     with db._get_conn() as conn:
         conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id IN ('other','shared')")
+
+
+def test_agent_replies_alone_can_support_a_scoped_inference(snapshot):
+    from xiaomei_brain.memory import history, synthesis
+    from xiaomei_brain.memory.history_read import read_source
+
+    with closing(ConversationDB(snapshot)) as db:
+        _only_alice(db)
+        earlier = db.log("old", "assistant", "<think>隐藏内容</think>设备待核对", "alice")
+        db.log("old", "assistant", "设备内部调用", "alice", metadata={"tool_calls": [{"id": "t"}]})
+        db.log("old", "assistant", "<memory>设备内部记忆</memory>", "alice")
+        refs = ["msg:3", f"msg:{earlier}"]
+        llm = Mock()
+        llm.chat.side_effect = [
+            choose(), NormalizedResponse("", [call("history_search", query="设备", source="agent")]),
+            answer(dict(candidate(*refs), content="我对设备的解释有过保留")),
+        ]
+        result = Dream2(llm).review(db, time.time())
+        assert result["written"] == 1 and result["sources"] == 2
+        conn = db._get_conn()
+        owner = MemoryScope.from_key("alice")
+        params = history.access(conn, "alice", "new", "")
+        row, = conn.execute("SELECT basis,status,belief_level FROM memories0 WHERE formation_source='dream2'")
+        assert tuple(row) == ("inferred", "staged", "synthesis")
+        assert synthesis.prior_understanding(conn, owner, 1, params)["m0:1"]["original_refs"] == refs
+        ctx = SimpleNamespace(person_id="alice", session_id="new", turn_id="now")
+        originals = [read_source(SimpleNamespace(conversation_db=db), ctx, ref) for ref in refs]
+        assert [(m["source"], m["text"]) for m in originals] == [
+            ("agent", "设备猜想"), ("agent", "设备待核对")]
+        with conn:
+            conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='old'")
+        assert not synthesis.prior_understanding(conn, owner, 1, params)
 
 
 def test_dream2_recent_speaker_beats_old_subjects_and_can_decline(snapshot):

@@ -103,10 +103,12 @@ def test_synthesis_is_only_visible_with_both_originals(case, tmp_path):
     with conn:
         synthesis.stage(conn, ALICE, Meaning("belief", "inferred", BELIEF["subject"], "概况",
                                              "current", "s:1", belief_level="synthesis"),
-                        "需要再核验", evidence_refs=[("message", "1"), ("message", "3")])
+                        "需要再核验", evidence_refs=[("message", "1"), ("message", "2"), ("message", "3")])
     result = rpc("item", "m0:2")["result"]
     assert result["item"]["section"] == "synthesis"
-    assert [entry["ref"] for entry in result["sources"]] == ["msg:1", "msg:3"]
+    assert [entry["ref"] for entry in result["sources"]] == ["msg:1", "msg:2", "msg:3"]
+    assert result["sources"][1]["source"] == "agent"
+    assert result["sources"][1]["text"] == "我记录了这次确认。"
     with conn:
         conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='a'")
     assert "error" in rpc("item", "m0:2")

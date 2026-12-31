@@ -503,6 +503,25 @@ def test_dream2_context_separates_inferences_and_preserves_fact_budget(case):
     assert limited == shown[1:]
 
 
+def test_dream2_auto_recall_checks_both_speakers_without_widening_search(case):
+    from xiaomei_brain.memory import history
+    db, service, _ = case
+    reviewed_turn(case, "one", "冬展周五开放。", [
+        dict(BELIEF, subject="冬展", aspect="时间", content="冬展周五开放。"),
+    ])
+    reply = db.log("a", "assistant", "冬展：我会再核实。", "alice")
+    _dream2_note(db, "冬展", "我答应过核实，未确认结果。", [1, reply])
+    now = db.log("a", "user", "冬展进展如何？", "alice")
+    clues = []
+    service.short_term.complete_window(
+        [], [], "冬展进展如何？", person_id="alice", session_id="a", before_id=now, clues=clues)
+    view, = [row for row in clues if row.get("kind") == "synthesis"]
+    assert view["original_refs"] == ["msg:1", f"msg:{reply}"]
+    assert view["basis"] == "inferred"
+    page = history.search_history(db._get_conn(), person_id="alice", session_id="a", turn_id="", query="冬展")
+    assert page["messages"] and all(m["source"] == "person" for m in page["messages"])
+
+
 def test_dream2_context_follows_only_visible_object_and_evidence_links(case):
     db, service, _ = case
     conn = db._get_conn()

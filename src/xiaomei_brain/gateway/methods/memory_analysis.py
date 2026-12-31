@@ -202,7 +202,7 @@ class MemoryInspector:
         kind, number = ref.split(":")
         if kind == "msg":
             page = history.search_history(self.conn, person_id=self.owner.id, session_id=self.session,
-                                          turn_id="", around=ref)
+                                          turn_id="", around=ref, source="both")
             item = next((m for m in page["messages"] if m["ref"] == ref), dict(ref=ref))
             item["attachments"] = item.pop("files", [])
             return item
