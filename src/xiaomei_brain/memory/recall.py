@@ -9,7 +9,7 @@ import time
 import unicodedata
 from collections import defaultdict
 
-from . import evidence, history as source_history, subjects
+from . import evidence, history as source_history, source_subjects, subjects
 from .evolution import search_text
 from .scope import MemoryScope, WORLD
 
@@ -684,15 +684,17 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         if neighbours:
             _hint_branches(selected, roots, neighbours, branch_edges)
         if (clues is not None and session_id and owner.kind == "person" and ids
-                and not ambiguous and not subject_ref):
+                and not ambiguous):
             try:
                 params = source_history.access(conn, owner.id, session_id, turn_id, source="person",
                                                expected_owner=owner.id)
-                refs = [evidence.memory_ref(m["id"], short=m["memory_layer"] == "short_term")
-                        for m in selected if (m["scope_type"], m["scope_id"]) == owner
-                        and any(s["id"] in roots for s in m.get("subjects", ()))]
-                shared = evidence.shared_messages(conn, owner, refs[:20], now)
-                clues.extend(_evidence_clues(conn, owner, ids, selected, query, now, params, before_id, shared))
+                clues.extend(source_subjects.directory(conn, params, ids, before_id))
+                if not subject_ref:
+                    refs = [evidence.memory_ref(m["id"], short=m["memory_layer"] == "short_term")
+                            for m in selected if (m["scope_type"], m["scope_id"]) == owner
+                            and any(s["id"] in roots for s in m.get("subjects", ()))]
+                    shared = evidence.shared_messages(conn, owner, refs[:20], now)
+                    clues.extend(_evidence_clues(conn, owner, ids, selected, query, now, params, before_id, shared))
             except ValueError:
                 pass  # No active session matching the current memory owner.
             except sqlite3.Error:
@@ -701,14 +703,14 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
                 # Only automatic dialogue assembly supplies the current message ID.
                 # A memory_search (including one inside a dream) must not feed
                 # the model its own inferences as new evidence.
-                if before_id:
+                if before_id and not subject_ref:
                     try:
                         clues.extend(dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, now))
                     except sqlite3.Error:
                         logger.warning("Dream2 overview unavailable; retaining facts", exc_info=True)
                 # Preserve overflow branches and strong semantic seeds as pointers only.
                 seen = {m.get("memory_uid") for m in selected + clues}
-                for m in candidates:
+                for m in (() if subject_ref else candidates):
                     sid = m.get("via_relation") or subjects.primary_ref(m)
                     if (not sid or m.get("memory_uid") in seen or m.get("nature") != "belief"
                             or (m["scope_type"], m["scope_id"]) != owner
@@ -778,6 +780,8 @@ def clue_lines(clues, *, budget, omitted=(), shown=None):
     for row in clues:
         if row.get("belief_level") == "synthesis":
             continue  # Only the dedicated overview section may render inferences.
+        if row.get("source_subject"):
+            continue
         if not row.get("memory_uid"):
             originals.append(row["origin_ref"])
         elif row.get("nature") != "event":
@@ -820,6 +824,10 @@ def clue_lines(clues, *, budget, omitted=(), shown=None):
             if shown is not None:
                 shown.append(m)
     budget += reserve
+    for row in clues:
+        if sid := row.get("source_subject"):
+            add(f'资料线索（非内容核实）{sid} {row["name"]}：'
+                f'{"、".join(row["sources"])}。history_read 可重读，全部查 history_search(subject_ref="{sid}")。')
     heading = "【未展开，归属需核实】memory_search 传 subject_ref：\n"
     details = [f'- {sid} {name}：{"、".join(dict.fromkeys(aspects))}' for (sid, name), aspects in index.items()]
     if details and estimate_tokens(heading + "\n".join(details)) + 2 * len(details) > budget:

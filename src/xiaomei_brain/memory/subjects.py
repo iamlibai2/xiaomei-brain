@@ -49,10 +49,8 @@ def similarity(query_terms: set[str], value: str) -> float:
     return (coverage + dice) / 2
 
 
-def ensure_subjects(conn: sqlite3.Connection, table: str) -> None:
-    """Index explicitly typed rows once per tier. Never infer a subject from prose."""
-    if table not in ("memories", "memories0"):
-        raise ValueError("unknown memory table")
+def ensure_identities(conn: sqlite3.Connection) -> None:
+    """Sources and memories can each be initialized first, or independently."""
     conn.execute("""CREATE TABLE IF NOT EXISTS subjects (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         scope_type TEXT NOT NULL, scope_id TEXT NOT NULL,
@@ -67,6 +65,13 @@ def ensure_subjects(conn: sqlite3.Connection, table: str) -> None:
     )""")
     conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_alias
                     ON subject_aliases(subject_id,name_key) WHERE retired_at IS NULL""")
+
+
+def ensure_subjects(conn: sqlite3.Connection, table: str) -> None:
+    """Index explicitly typed rows once per tier. Never infer a subject from prose."""
+    if table not in ("memories", "memories0"):
+        raise ValueError("unknown memory table")
+    ensure_identities(conn)
     conn.execute("""CREATE TABLE IF NOT EXISTS memory_subjects (
         memory_uid TEXT NOT NULL, subject_id INTEGER NOT NULL REFERENCES subjects(id),
         evidence_id INTEGER, created_at REAL NOT NULL, retired_at REAL, retired_by INTEGER

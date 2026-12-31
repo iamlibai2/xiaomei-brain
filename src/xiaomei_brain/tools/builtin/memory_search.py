@@ -37,7 +37,7 @@ def _search_window(longterm, short, query, user_id, top_k, subject_ref, **discov
         # No vector fallback: an invalid or foreign object must not open a
         # similarly named branch. resolve() checks the runtime owner in SQLite.
         return short.complete_window([], [], query, person_id=user_id, subject_ref=subject_ref,
-                                     include_calculated=True)
+                                     include_calculated=True, **discovery)
     vector = None
     if short and callable(getattr(type(longterm), "_vector_recall", None)):
         try:

@@ -1,0 +1,238 @@
+"""Scoped identifications of original materials, independent of memory rows."""
+
+from __future__ import annotations
+
+import json
+import time
+
+from . import history, subjects
+from .scope import MemoryScope
+
+
+def scope(params):
+    key = params["owner"]
+    if params["scope"] == "conversation":
+        key = "conversation:" + key
+    return MemoryScope.from_key(key)
+
+
+# An association is visible only while BOTH its version and its identifying
+# statement are visible. The source and statement can be in different sessions.
+_LINKS = f"""
+    SELECT f.*, s.id AS sid, s.name AS subject_name, l.evidence_id
+    FROM ({history._FILES}) f
+    JOIN source_subjects l ON l.source_id=f.id AND l.retired_at IS NULL
+    JOIN subjects s ON s.id=l.subject_id AND s.scope_type='person' AND s.scope_id=:key
+    JOIN ({history._DIALOGUE}) m ON m.id=l.evidence_id AND m.role='user'
+"""
+
+
+def visible(conn, params, where, **bindings):
+    return conn.execute(_LINKS + " WHERE " + where,
+                        dict(params, role="user", key=scope(params).id, **bindings))
+
+
+def for_sources(conn, params, ids):
+    if not ids:
+        return {}
+    result = {}
+    for row in visible(conn, params, "f.id IN (SELECT value FROM json_each(:ids)) ORDER BY s.id",
+                       ids=json.dumps(list(ids))):
+        result.setdefault(row["id"], []).append({
+            "subject_ref": f"s:{row['sid']}", "name": row["subject_name"],
+            "evidence": f"msg:{row['evidence_id']}",
+        })
+    return result
+
+
+def for_subject(conn, params, sid, *, offset=0, limit=8):
+    rows = visible(conn, params, """
+        s.id=:sid ORDER BY f.occurred_at DESC,f.id DESC LIMIT :size OFFSET :offset
+    """, sid=sid, size=limit + 1, offset=offset).fetchall()
+    files = [dict(history.file_header(row), subject_ref=f"s:{sid}",
+                  evidence=f"msg:{row['evidence_id']}") for row in rows[:limit]]
+    result = {"messages": files, "has_more": len(rows) > limit}
+    if result["has_more"]:
+        result["next_offset"] = offset + limit
+    return result
+
+
+def directory(conn, params, sids, before_id):
+    """Give only a few actionable pointers per root, never file contents."""
+    items = []
+    for sid in sids:
+        rows = visible(conn, params, """
+            s.id=:sid AND (:before IS NULL OR
+                (m.id < :before AND (f.message_id IS NULL OR f.message_id < :before)))
+            ORDER BY f.occurred_at DESC,f.id DESC LIMIT 3
+        """, sid=sid, before=before_id).fetchall()
+        if rows:
+            items.append(dict(source_subject=f"s:{sid}", name=rows[0]["subject_name"],
+                              sources=[f"source:{r['id']}" for r in rows]))
+    return items
+
+
+def review_materials(conn, batch, owner, objects, outputs):
+    """Expose identities, not file contents. A later turn can identify an old upload."""
+    if not conn.execute("SELECT 1 FROM source_files LIMIT 1").fetchone():
+        return {}
+    try:
+        params = history.access(conn, batch["person_id"], batch["session_id"], "",
+                                expected_owner=owner.key)
+    except ValueError:
+        return {}
+    messages = [m["id"] for m in batch["messages"] if m["role"] == "user"]
+    tools = {int(mid): tid for tid, turn in outputs.items() for _, mid in turn.get("tool_result", ())}
+    reread = conn.execute(f"""
+        SELECT json_extract(content,'$.ref'), id FROM ({history._TOOLS})
+        WHERE tool_name='history_read' AND session_id=:current
+          AND id IN (SELECT value FROM json_each(:tools))
+          AND CASE WHEN json_valid(content) THEN json_extract(content,'$.error') IS NULL END
+        ORDER BY id
+    """, dict(params, tools=json.dumps(list(tools))))
+    # VISIBLE_TOOL requires an exact source:<id>. Preserve which reviewed
+    # turn reopened the file, not just its original upload date.
+    ids = {int(ref[7:]): tools[mid] for ref, mid in reread}
+    current = conn.execute(history._FILES + """
+        AND ((f.session_id=:current AND (f.message_id IN (SELECT value FROM json_each(:messages))
+             OR f.turn_id IN (SELECT value FROM json_each(:turns))))
+             OR f.id IN (SELECT value FROM json_each(:refs)))
+        ORDER BY f.id LIMIT 64
+    """, dict(params, messages=json.dumps(messages), turns=json.dumps(batch["turn_ids"]),
+              refs=json.dumps(list(ids))))
+    rows = {row["id"]: row for row in current}
+    # Keep a small directory of earlier materials. Only a new statement can
+    # establish a relationship; proximity and filenames do not authorize one.
+    before = min(m["created_at"] for m in batch["messages"])
+    previous = conn.execute(history._FILES + """
+        AND f.received_at < :before ORDER BY f.received_at DESC,f.id DESC LIMIT 6
+    """, dict(params, before=before))
+    for row in previous:
+        rows.setdefault(row["id"], row)
+    if objects:
+        related = visible(conn, params, """
+            s.id IN (SELECT value FROM json_each(:ids)) AND f.received_at < :before
+            ORDER BY f.received_at DESC,f.id DESC LIMIT 8
+        """, ids=json.dumps([int(o["id"][2:]) for o in objects]), before=before)
+        for row in related:
+            rows.setdefault(row["id"], row)
+    files = {}
+    known = for_sources(conn, params, rows)
+    positions = dict(conn.execute("""
+        SELECT f.id, a.key+1 FROM source_files f JOIN messages m ON m.id=f.message_id
+        JOIN json_each(CASE WHEN json_valid(m.metadata) THEN m.metadata END,'$.attachments') a
+        WHERE f.id IN (SELECT value FROM json_each(?)) AND f.kind='attachment'
+          AND CASE WHEN a.type='object' THEN json_extract(a.value,'$.id')=f.attachment_id END
+    """, (json.dumps(list(rows)),)))
+    for fid in sorted(rows):
+        row = rows[fid]
+        files[fid] = history.file_header(row)
+        if fid in ids:
+            files[fid]["revisited"] = ids[fid]
+        if fid in positions:
+            files[fid]["attached_to"] = f"msg:{row['message_id']} 附件{positions[fid]}"
+    for fid, links in known.items():
+        files[fid]["subjects"] = links
+    return {entry["ref"]: entry for entry in files.values()}
+
+
+def review_prompt(files, turns):
+    if not files:
+        return ""
+    lines = []
+    for ref, item in files.items():
+        origin = item.get("attached_to", item["source"])
+        if item.get("revisited") in turns:
+            origin += " 重查于" + turns[item["revisited"]]
+        names = [f'{s["subject_ref"]} {s["name"]}' for s in item.get("subjects", [])]
+        linked = " 已关联：" + json.dumps(names, ensure_ascii=False) if names else ""
+        name = json.dumps(item["name"][:120], ensure_ascii=False)
+        lines.append(f'{ref} {item["time"]} {origin} {name}{linked}')
+    return "\n【可辨认的部分资料，未核实内容】\n" + "\n".join(lines)
+
+
+def apply_review(conn, owner, batch, files, objects, changes):
+    """One atomic set per identification. A failed correction keeps the old link."""
+    if not changes:
+        return 0, 0
+    statements = {f"msg:{m['id']}": m for m in batch["messages"] if m["role"] == "user"}
+    allowed = {o["id"] for o in objects}
+    allowed.update(s["subject_ref"] for f in files.values() for s in f.get("subjects", []))
+    applied = rejected = 0
+    for change in changes:
+        try:
+            with subjects.writing(conn):
+                params = history.access(conn, batch["person_id"], batch["session_id"], "",
+                                        expected_owner=owner.key)
+                applied += _identify(conn, params, owner, change, files, allowed, statements)
+        except ValueError:
+            rejected += 1
+    return applied, rejected
+
+
+def _identify(conn, params, owner, change, files, allowed, statements):
+    if not isinstance(change, dict):
+        raise ValueError("invalid identification")
+    refs, evidence, quote = (change.get(k) for k in ("sources", "evidence", "quote"))
+    if (not isinstance(refs, list) or not refs or len(refs) > len(files)
+            or any(not isinstance(ref, str) or ref not in files for ref in refs)
+            or not isinstance(evidence, str) or evidence not in statements
+            or not isinstance(quote, str) or not quote.strip()
+            or quote not in statements[evidence]["content"]):
+        raise ValueError("missing material or statement")
+    mid = statements[evidence]["id"]
+    row = conn.execute(history._DIALOGUE + """
+        AND m.session_id=:current AND m.role='user' AND m.user_id=:person AND m.id=:mid
+    """, dict(params, mid=mid)).fetchone()
+    if not row or quote not in history.visible_message_text(row["content"], "user"):
+        raise ValueError("statement no longer visible")
+    ids = [int(ref[7:]) for ref in dict.fromkeys(refs)]
+    found = conn.execute(history._FILES + " AND f.id IN (SELECT value FROM json_each(:ids))",
+                         dict(params, ids=json.dumps(ids)))
+    if len(list(found)) != len(ids):
+        raise ValueError("source no longer visible")
+    op = change.get("operation")
+    if op not in ("bind", "unbind", "correct"):
+        raise ValueError("unknown operation")
+    ref = change.get("subject_id", "")
+    name = change.get("subject", "")
+    if (not isinstance(ref, str) or not isinstance(name, str)
+            or (ref and ref != "new" and ref not in allowed)):
+        raise ValueError("unexposed subject")
+    prior = change.get("old_subject_id") if op == "correct" else ref if op == "unbind" else None
+    if op != "bind":
+        if not isinstance(prior, str) or not all(
+            any(s["subject_ref"] == prior for s in files[k].get("subjects", [])) for k in refs
+        ):
+            raise ValueError("old association was not shown")
+    if name.strip():
+        sid = subjects.identify(conn, owner, name.strip(), ref, create=op != "unbind")
+    else:
+        sid = subjects.resolve(conn, owner, ref)
+    if not sid or (op == "correct" and prior == f"s:{sid}"):
+        raise ValueError("ambiguous or unchanged subject")
+    stamp = time.time()
+    changed = 0
+    for fid in ids:
+        if prior:
+            previous = next(s for s in files[f"source:{fid}"]["subjects"] if s["subject_ref"] == prior)
+            old = visible(conn, params, "f.id=:fid AND s.id=:old", fid=fid, old=int(prior[2:])).fetchone()
+            if (not old or previous["evidence"] != f"msg:{old['evidence_id']}"
+                    or old["evidence_id"] >= mid):
+                raise ValueError("stale correction")
+            conn.execute("""
+                UPDATE source_subjects SET retired_at=?,retired_by=?
+                WHERE source_id=? AND subject_id=? AND retired_at IS NULL
+            """, (stamp, mid, fid, old["sid"]))
+            changed += 1
+        if op != "unbind":
+            if conn.execute("""
+                SELECT 1 FROM source_subjects WHERE source_id=? AND subject_id=?
+                  AND (evidence_id>=? OR retired_by>=?) AND retired_at IS NOT NULL
+            """, (fid, sid, mid, mid)).fetchone():
+                raise ValueError("cannot replay an obsolete identification")
+            changed += conn.execute("""
+                INSERT OR IGNORE INTO source_subjects(source_id,subject_id,evidence_id,created_at)
+                VALUES (?,?,?,?)
+            """, (fid, sid, mid, stamp)).rowcount
+    return changed

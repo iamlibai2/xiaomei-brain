@@ -9,6 +9,7 @@ from .templates_v2 import *  # noqa: F401, F403
 __all__ = [
     # Memory
     "TURN_BATCH_MEMORY_REVIEW_PROMPT",
+    "SOURCE_LINK_REVIEW",
     "DREAM_EXTRACT_PROMPT",
     "TASK_COMPLETION_PROMPT",
     "MEMORY_DECISION_PROMPT",

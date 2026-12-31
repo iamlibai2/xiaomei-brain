@@ -94,6 +94,11 @@ def read_source(agent, execution, ref, *, offset=0, limit=4000, section="", ques
         return missing
     item = file_header(row)
     item["links"] = _links(conn, params, row)
+    from .source_subjects import for_sources
+
+    identified = for_sources(conn, params, [row["id"]])
+    if identified:
+        item["subjects"] = identified[row["id"]]
     if not row["digest"]:
         return {**item, "notice":"仅有远端引用，尚未取得原件。"}
     if details_only:

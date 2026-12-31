@@ -189,14 +189,14 @@ def recall_messages(conn, params, names, shared_ids, before_id=None):
 def search_history(conn: sqlite3.Connection, *, person_id: str, session_id: str, turn_id: str,
                    query: str | list[str] = "", start: str = "", end: str = "", around: str = "",
                    offset: int = 0, limit: int = 8, text_offset: int = 0, source: str = "person",
-                   kind: str | list[str] = "message") -> dict:
+                   kind: str | list[str] = "message", subject_ref: str = "") -> dict:
     """Return chronological pages or only the neighbors in an authorized anchor's session."""
     if not all(isinstance(value, str) for value in (start, end, around)):
         raise ValueError("起止时间和消息编号应为字符串。")
     if source not in ("person", "agent", "both"):
         raise ValueError("source 只能是 person、agent 或 both。")
     terms = _search_terms(query)
-    if not (terms or start or end or around):
+    if not (terms or start or end or around or subject_ref):
         raise ValueError("请提供关键词 query、起止时间 start/end 或消息编号 around。")
     if (type(limit) is not int or not 1 <= limit <= MAX_PAGE
             or type(offset) is not int or not 0 <= offset < maxsize - limit):
@@ -209,6 +209,15 @@ def search_history(conn: sqlite3.Connection, *, person_id: str, session_id: str,
     if not isinstance(kinds, list) or not kinds or any(k not in KINDS for k in kinds):
         raise ValueError("未知的来源类型。")
     params = access(conn, person_id, session_id, turn_id, source)
+    if subject_ref:
+        from . import source_subjects, subjects
+
+        if terms or start or end or around or kind != "message":
+            raise ValueError("按对象找资料时只传 subject_ref 和可选的 offset、limit。")
+        sid = subjects.resolve(conn, source_subjects.scope(params), subject_ref)
+        if not sid:
+            return {"messages": [], "has_more": False}
+        return source_subjects.for_subject(conn, params, sid, offset=offset, limit=limit)
     group = params["scope"] == "conversation"
     observations = " UNION ALL " + _GROUP if group and source != "agent" else ""
     sql = "WITH visible AS NOT MATERIALIZED (" + _DIALOGUE + observations + ")"

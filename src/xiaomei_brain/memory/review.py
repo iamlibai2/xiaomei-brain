@@ -19,11 +19,11 @@ from typing import Any
 
 from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.llm.usage import usage_context
-from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
+from xiaomei_brain.prompts import SOURCE_LINK_REVIEW, TURN_BATCH_MEMORY_REVIEW_PROMPT
 from .evidence import (artifact_snapshot_name, episode_sources, memory_ref, person_evidence_time,
                        prior_statements, speaker_name)
 from .evolution import Revision, revise_belief
-from . import subjects
+from . import source_subjects, subjects
 from .recall import active_relations, expand, reply_only
 from .scope import WORLD, MemoryScope, conversation_owner
 
@@ -51,6 +51,7 @@ class MemoryReviewResult:
     isolated_subjects: tuple[str, ...] = ()
     memory_ids: tuple[int, ...] = ()
     processed: bool = False
+    source_link_changes: int = 0
 
     @property
     def changed_count(self) -> int:
@@ -72,6 +73,7 @@ class MemoryReviewResult:
             "isolated_subjects": list(self.isolated_subjects),
             "count": self.changed_count,
             "memory_ids": list(self.memory_ids),
+            "source_link_changes": self.source_link_changes,
             "processed": self.processed,
         }
 
@@ -124,7 +126,7 @@ class TurnBatchMemoryReviewer:
             excerpt = original[:REVIEW_MESSAGE_CHARS]
             visible.append(dict(message, content=excerpt, truncated=excerpt != original))
         batch = dict(batch, messages=visible)
-        messages_text, evidence_by_turn = self._format_batch(batch, outputs)
+        messages_text, evidence_by_turn, turn_labels = self._format_batch(batch, outputs)
         statements = [str(m["content"]) for m in batch["messages"] if m["role"] == "user"]
         query = "\n".join(statements)
         embedder = self._embedding_batch
@@ -158,13 +160,15 @@ class TurnBatchMemoryReviewer:
             for mid in reply_only(self.short_term._get_conn(), selected, short=layer == "m0:"):
                 candidates.pop(f"{layer}{mid}", None)
         objects = self._include_objects(candidates, set(direct), scope, statements)
+        materials = source_subjects.review_materials(self.db._get_conn(), batch, scope, objects, outputs)
         prior = self._prior_sources(candidates, direct, scope, batch)
         # Batches already contain one speaker in one session, including in group chats.
         first = next(m for m in batch["messages"] if m["role"] == "user")
         speaker = speaker_name(self.db._get_conn(), scope, session_id, first["id"])
         prompt = TURN_BATCH_MEMORY_REVIEW_PROMPT.format(
             user_name=speaker or (user_name if owner == person_id else "") or "对方",
-            messages=messages_text,
+            messages=messages_text + source_subjects.review_prompt(materials, turn_labels),
+            source_link_review=SOURCE_LINK_REVIEW if materials else "",
             review_objects=subjects.label({"subjects": objects}) or "（无）",
             **self._format_candidates(candidates, set(direct)),
         )
@@ -184,6 +188,9 @@ class TurnBatchMemoryReviewer:
         links = parsed.get("subject_links", [])
         if not isinstance(links, list):
             raise MemoryReviewProtocolError("memory review subject_links must be a list")
+        source_links = parsed.get("source_links", [])
+        if not isinstance(source_links, list):
+            raise MemoryReviewProtocolError("memory review source_links must be a list")
 
         allowed_target_ids = {int(ref[3:]) for ref in candidates if ref.startswith("m0:")}
         counts = {
@@ -259,6 +266,10 @@ class TurnBatchMemoryReviewer:
                                 batch, scope, counts)
 
         conn = self.short_term._get_conn()
+        updates, rejected = source_subjects.apply_review(
+            conn, scope, batch, materials, objects, source_links,
+        )
+        counts["rejected"] += rejected
         touched = subjects.touched(conn, scope, memory_ids, batch["messages"]) if memory_ids or links else set()
         connected = active_relations(conn, scope, touched, time.time())
         isolated = tuple(f"s:{sid}" for sid in sorted(touched.difference(connected)))
@@ -274,12 +285,14 @@ class TurnBatchMemoryReviewer:
             turn_count=int(batch["turn_count"]),
             memory_ids=tuple(memory_ids),
             isolated_subjects=isolated,
+            source_link_changes=updates,
             processed=True,
             **counts,
         )
         logger.info(
             "[MemoryReview] person=%s session=%s turns=%d add=%d update=%d "
-            "merge=%d reinforce=%d noop=%d rejected=%d rejected_relations=%d isolated=%d refs=%s",
+            "merge=%d reinforce=%d noop=%d rejected=%d rejected_relations=%d "
+            "source_link_changes=%d isolated=%d refs=%s",
             person_id,
             session_id,
             result.turn_count,
@@ -290,6 +303,7 @@ class TurnBatchMemoryReviewer:
             result.noop,
             result.rejected,
             result.rejected_relations,
+            result.source_link_changes,
             len(isolated),
             ",".join(isolated[:12]) or "-",
         )
@@ -334,7 +348,7 @@ class TurnBatchMemoryReviewer:
 
     def _format_batch(
         self, batch: dict[str, Any], outputs: dict,
-    ) -> tuple[str, dict[str, tuple[tuple[str, str], ...]]]:
+    ) -> tuple[str, dict[str, tuple[tuple[str, str], ...]], dict[str, str]]:
         grouped: dict[str, list[dict[str, Any]]] = {turn_id: [] for turn_id in batch["turn_ids"]}
         for message in batch["messages"]:
             turn_id = message["turn_id"]
@@ -343,12 +357,14 @@ class TurnBatchMemoryReviewer:
         statements: list[str] = []
         replies: list[str] = []
         evidence: dict[str, tuple[tuple[str, str], ...]] = {}
+        turn_labels = {}
         for number, turn_id in enumerate(batch["turn_ids"], 1):
             # Short, batch-local handles keep the model from copying long opaque IDs.
             # Accept original references for recorded responses without shadowing one.
             label = f"T{number}"
             while label in grouped:
                 label = f"_{label}"
+            turn_labels[turn_id] = label
             statements.append(f'<turn id="{label}">')
             refs: list[tuple[str, str]] = []
             for message in grouped.get(turn_id, []):
@@ -360,7 +376,7 @@ class TurnBatchMemoryReviewer:
                 suffix = "（仅展示开头）" if message.get("truncated") else ""
                 line = f"[{timestamp} {speaker}]{suffix} {content}"
                 if speaker == "person":
-                    statements.append(line)
+                    statements.append(f"msg:{message['id']} {line}")
                 else:
                     replies.append(f"{label} {line}")
                 refs.append((speaker, str(message["id"])))
@@ -384,7 +400,7 @@ class TurnBatchMemoryReviewer:
         if replies:
             statements.append("\n【Agent 回复，按轮次对应。可用于理解指代、记录自身经历，不是对方的陈述】")
             statements.extend(replies)
-        return "\n".join(statements), evidence
+        return "\n".join(statements), evidence, turn_labels
 
     def _read_observations(self, session_id, tool_ids):
         from .history import tool_text

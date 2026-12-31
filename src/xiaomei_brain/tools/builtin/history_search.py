@@ -29,6 +29,7 @@ def create_history_search_tool(agent: Any) -> Tool:
         name="history_search",
         description=(
             "回查过去的对话原文和附件，不需要记忆编号。也可按 kind 找文件、工具结果或投递记录。"
+            "已知对象编号时，只传 subject_ref 分页找关联资料，关联不代表已核实文件内容。"
             "结果中的 files 列出随附原件，用 history_read 读取文件内容。"
             "私聊查同一人物各会话，群聊只查本群。默认只查人物原话。多词查询任一命中即可，"
             "matched_terms 只列返回片段或名称中实际出现的查询词。"
@@ -37,7 +38,7 @@ def create_history_search_tool(agent: Any) -> Tool:
     )
     def history_search(query: str | list[str] = "", start: str = "", end: str = "", around: str = "",
                        offset: int = 0, limit: int = 8, text_offset: int = 0, source: str = "person",
-                       kind: str | list[str] = "message") -> dict:
+                       kind: str | list[str] = "message", subject_ref: str = "") -> dict:
         execution = current_tool_execution()
         db = getattr(agent, "conversation_db", None)
         if not execution or not execution.session_id or not execution.person_id or db is None:
@@ -47,6 +48,7 @@ def create_history_search_tool(agent: Any) -> Tool:
                 db._get_conn(), person_id=execution.person_id, session_id=execution.session_id,
                 turn_id=execution.turn_id, query=query, start=start, end=end, around=around,
                 offset=offset, limit=limit, text_offset=text_offset, source=source, kind=kind,
+                subject_ref=subject_ref,
             )
         except ValueError as exc:
             return {"error": str(exc)}
@@ -86,6 +88,7 @@ def create_history_search_tool(agent: Any) -> Tool:
     schema = history_search.parameters
     schema["additionalProperties"] = False
     fields = schema["properties"]
+    fields["subject_ref"]["description"] = "对象编号 s:数字，返回已关联的原件及指认依据。仅与 offset、limit 合用。"
     fields["query"] = {
         "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string", "minLength": 1},
                                        "minItems": 1, "maxItems": MAX_TERMS}],

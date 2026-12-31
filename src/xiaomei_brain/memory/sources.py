@@ -67,6 +67,9 @@ def record_download(conn, mid, session_id, user_id, metadata, call, stamp, downl
 
 
 def initialize(conn: sqlite3.Connection) -> None:
+    from .subjects import ensure_identities
+
+    ensure_identities(conn)
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS source_files (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -95,6 +98,19 @@ def initialize(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS source_session_time ON source_files(session_id,occurred_at);
         CREATE INDEX IF NOT EXISTS source_call ON source_files(session_id,turn_id,tool_call_id);
         CREATE INDEX IF NOT EXISTS source_previous ON source_files(previous_id);
+        -- A material can be identified long before it yields any memories.
+        -- Bind one occurrence/revision, never a mutable path, digest or artifact ID.
+        CREATE TABLE IF NOT EXISTS source_subjects (
+            source_id INTEGER NOT NULL REFERENCES source_files(id) ON DELETE CASCADE,
+            subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+            evidence_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            created_at REAL NOT NULL,
+            retired_at REAL,
+            retired_by INTEGER REFERENCES messages(id) ON DELETE SET NULL,
+            PRIMARY KEY(source_id,subject_id,evidence_id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS source_subject_current
+            ON source_subjects(subject_id,source_id) WHERE retired_at IS NULL;
         CREATE VIEW IF NOT EXISTS artifact_revisions AS
             SELECT artifact_row AS id,session_id,user_id,turn_id,received_at AS updated_at,
                    artifact_id,name,id AS source_id

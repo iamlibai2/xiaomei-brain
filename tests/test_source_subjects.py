@@ -1,0 +1,192 @@
+"""Integration: ordinary three-turn review, real archive, scoped tools, no LLM calls."""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from xiaomei_brain.memory.conversation_db import ConversationDB
+from xiaomei_brain.memory.formation import MemoryFormationService
+from xiaomei_brain.memory.review import TurnBatchMemoryReviewer
+from xiaomei_brain.memory.short_term import ShortTermMemoryStore
+from xiaomei_brain.memory.sources import preserve
+from xiaomei_brain.people.store import PeopleStore
+from xiaomei_brain.tools.builtin.memory_search import create_memory_search_tools
+from xiaomei_brain.tools.execution_context import bind_tool_execution
+from xiaomei_brain.tools.registry import ToolRegistry
+
+
+@pytest.fixture
+def case(tmp_path):
+    path = tmp_path / "brain.db"
+    people = PeopleStore(path)
+    for sid, scope in [("old", "alice"), ("later", "alice"), ("new", "alice"), ("bob", "bob")]:
+        people.ensure_session(sid, "person", scope)
+    people.ensure_session("room", "conversation", "wall")
+    db = ConversationDB(path)
+    short = ShortTermMemoryStore(str(path))
+    service = MemoryFormationService(short_term=short, long_term=None, conversation_db=db)
+    agent = SimpleNamespace(conversation_db=db, short_term_memory=short)
+    registry = ToolRegistry()
+    for tool in create_memory_search_tools(agent):
+        registry.register(tool)
+
+    def turn(tid, text, *contents, session="old", person="alice"):
+        files = [dict(id=str(i), name="同名.txt", size=len(data), mime_type="text/plain",
+                      _original_digest=preserve(tmp_path, data)) for i, data in enumerate(contents)]
+        mid = db.log(session, "user", text, person, metadata=dict(turn_id=tid, attachments=files))
+        db.log(session, "assistant", "收到", person, metadata=dict(turn_id=tid))
+        return f"msg:{mid}"
+
+    def review(*links, session="old", turns=1):
+        calls = []
+
+        def chat(**kwargs):
+            calls.append(kwargs["messages"][0]["content"])
+            return SimpleNamespace(content=json.dumps(dict(actions=[], source_links=links)))
+
+        reviewer = TurnBatchMemoryReviewer(llm_client=SimpleNamespace(chat=chat),
+            conversation_db=db, formation_service=service, longterm_memory=None)
+        result = reviewer.review_next(person_id="alice", session_id=session, batch_turns=turns)
+        assert len(calls) == 1
+        return result, calls[0]
+
+    def call(tool="history_search", *, session="new", person="alice", **args):
+        with bind_tool_execution(tool_call_id="call", tool_name=tool, arguments=args,
+                                 artifact_callback=None, person_id=person, session_id=session, turn_id="now"):
+            answer = registry.execute(tool, **args)
+        return answer if tool == "memory_search" else json.loads(answer)
+
+    try:
+        yield SimpleNamespace(db=db, people=people, short=short, turn=turn, review=review, call=call)
+    finally:
+        for store in (short, db, people):
+            store.close()
+
+
+def test_late_identification_without_any_memory(case):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+
+    c = case
+    c.turn("a", "两张旧照，先存好。", b"one", b"two")
+    c.review()
+    assert "subjects" not in c.call("history_read", ref="source:1")
+    msg = c.turn("b", "上次两张都是老屋。", session="later")
+    c.turn("c", "第一张是客厅。", session="later")
+    c.turn("d", "回头再看。", session="later")
+    result, prompt = c.review(dict(operation="bind", subject="老屋", evidence=msg, quote="都是老屋",
+                                   sources=["source:1", "source:2"]), session="later", turns=3)
+    assert result.processed and result.rejected == 0
+    assert result.source_link_changes == 2 and result.changed_count == 0
+    assert not c.short.list_active() and not result.memory_ids
+    assert "source:1" in prompt and "source:2" in prompt and "source_links" in prompt
+    assert prompt.index("source:1") < prompt.index("source:2")
+    assert "msg:1 附件1" in prompt and "msg:1 附件2" in prompt
+    clues = []
+    c.short.complete_window([], [], "老屋的照片", person_id="alice", session_id="new",
+                            before_id=100, clues=clues)
+    view = "\n".join(_render_memory_view(SimpleNamespace(memory=SimpleNamespace(recall_clues=clues))))
+    assert "source:1" in view and "资料线索" in view and "history_read" in view
+    item = c.call("history_read", ref="source:1")
+    assert item["text"] == "one"
+    assert item["subjects"] == [dict(subject_ref="s:1", name="老屋", evidence=msg)]
+    first = c.call(subject_ref="s:1", limit=1)
+    second = c.call(subject_ref="s:1", limit=1, offset=first["next_offset"])
+    assert [m["ref"] for m in first["messages"] + second["messages"]] == ["source:2", "source:1"]
+    assert not second["has_more"]
+    for ref in ("", "s:1"):
+        found = c.call("memory_search", query="老屋", subject_ref=ref)
+        assert "source:1" in found and "s:1" in found
+    for ctx in [dict(session="bob", person="bob"), dict(session="room")]:
+        assert not c.call(subject_ref="s:1", **ctx)["messages"]
+        assert "error" in c.call("history_read", ref="source:1", **ctx)
+    c.people.delete_session("later", "person", "alice")
+    assert not c.call(subject_ref="s:1")["messages"]
+    assert "subjects" not in c.call("history_read", ref="source:1")
+    assert "source:1" not in c.call("memory_search", query="老屋")
+
+
+def test_correct_one_of_several_subjects_without_rewriting_history(case):
+    c = case
+    before = c.turn("a", "照片里有老屋和阿宁", b"image")
+    template = dict(operation="bind", sources=["source:1"], quote="照片里有老屋和阿宁", evidence=before)
+    c.review(dict(template, subject="老屋"), dict(template, subject="阿宁"))
+    assert len(c.call("history_read", ref="source:1")["subjects"]) == 2
+    after = c.turn("b", "弄错了，是旧车站，不是老屋。")
+    result, prompt = c.review(dict(operation="correct", old_subject_id="s:1", subject="旧车站",
+                                   sources=["source:1"], evidence=after, quote="是旧车站，不是老屋"))
+    assert not result.rejected and "s:1" in prompt
+    assert not c.call(subject_ref="s:1")["messages"]
+    item = c.call("history_read", ref="source:1")
+    assert [s["name"] for s in item["subjects"]] == ["阿宁", "旧车站"]
+    assert item["subjects"][1]["evidence"] == after
+    removal = c.turn("c", "也不是阿宁。")
+    c.review(dict(operation="unbind", subject_id="s:2", sources=["source:1"],
+                  evidence=removal, quote="不是阿宁"))
+    rows = c.db._get_conn().execute("""
+        SELECT subject_id,evidence_id,retired_by FROM source_subjects ORDER BY subject_id
+    """)
+    assert [tuple(r) for r in rows] == [(1, 1, 3), (2, 1, 5), (3, 3, None)]
+    c.people.delete_session("old", "person", "alice")
+    assert not c.call(subject_ref="s:3")["messages"]
+
+
+def test_unseen_refs_forged_evidence_and_ambiguous_target_cannot_reassign(case):
+    c = case
+    c.turn("a", "不应跨身份", b"secret", person="bob", session="bob")
+    msg = c.turn("b", "这两份是不同的两处北库。", b"A", b"B")
+    first = dict(operation="bind", subject="北库", evidence=msg, quote="不同的两处北库",
+                 sources=["source:2"])
+    result, prompt = c.review(first, dict(first, subject_id="new", sources=["source:3"]),
+                              dict(first, sources=["source:1"]), dict(first, evidence="msg:1"),
+                              dict(first, quote="未经确认"), dict(first, subject_id="s:99"))
+    assert result.rejected == 4
+    assert "source:1" not in prompt
+    assert [f["ref"] for f in c.call(subject_ref="s:1")["messages"]] == ["source:2"]
+    assert [f["ref"] for f in c.call(subject_ref="s:2")["messages"]] == ["source:3"]
+    msg = c.turn("c", "是新仓的。", b"C")
+    c.review(dict(operation="bind", subject="新仓", sources=["source:4"], evidence=msg, quote="新仓"))
+    msg = c.turn("d", "好像也是北库的，等核实。")
+    correction = dict(operation="correct", subject="北库", sources=["source:4"],
+                      evidence=msg, quote="好像也是北库的", old_subject_id="s:3")
+    result, _ = c.review(correction, dict(correction, sources=["source:4", "source:2"], subject="旧仓"))
+    assert result.rejected == 2
+    assert c.call(subject_ref="s:3")["messages"][0]["ref"] == "source:4"
+    assert not c.db._get_conn().execute("SELECT 1 FROM subjects WHERE name='旧仓'").fetchone()
+
+
+def test_group_subject_and_reread_older_than_review_directory(case):
+    c = case
+    c.turn("a", "先留一下", b"old", session="room")
+    c.turn("b", "其他文件", *([b"later"] * 15), session="room")
+    c.review(session="room", turns=2)
+    read = c.call("history_read", ref="source:1", session="room")
+    c.db.log("room", "tool", json.dumps(read), "alice", "history_read", "r", {"turn_id": "c"})
+    msg = c.turn("c", "刚才打开的这张是东院。", session="room")
+    result, prompt = c.review(dict(operation="bind", sources=["source:1"], subject="东院",
+                                   evidence=msg, quote="这张是东院"), session="room")
+    assert result.source_link_changes == 1 and "source:1 " in prompt and "重查于T1" in prompt
+    files = c.call(subject_ref="s:1", session="room", person="bob")["messages"]
+    assert [f["ref"] for f in files] == ["source:1"]
+    assert not c.call(subject_ref="s:1")["messages"]
+    assert not c.call(subject_ref="s:1", session="bob", person="bob")["messages"]
+
+
+def test_association_uses_the_identified_revision_not_latest(case, tmp_path):
+    c = case
+
+    def save(tid, data):
+        c.db.save_artifact("old", dict(id="draft", turn_id=tid, name="draft.txt",
+                                       mime_type="text/plain", size=len(data),
+                                       _original_digest=preserve(tmp_path, data)), user_id="alice")
+
+    save("a", b"v1")
+    msg = c.turn("a", "第一版是春展的。")
+    c.review(dict(operation="bind", sources=["source:1"], evidence=msg, quote="第一版是春展的",
+                  subject="春展"))
+    save("b", b"v2")
+    files = c.call(subject_ref="s:1")["messages"]
+    assert [f["ref"] for f in files] == ["source:1"]
+    assert c.call("history_read", ref="source:1")["text"] == "v1"
+    newer = c.call("history_read", ref="source:2")
+    assert newer["text"] == "v2" and "subjects" not in newer

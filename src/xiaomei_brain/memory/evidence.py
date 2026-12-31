@@ -323,6 +323,9 @@ def tool_result_excerpt(content: str, tool_name: str, limit: int) -> tuple[str, 
     if content.lstrip().startswith(("{", "[")):
         try:
             data = json.loads(content)
+            if tool_name == "history_read" and isinstance(data, dict):
+                # Identifications may have been withdrawn since this read.
+                data.pop("subjects", None)
             if tool_name == "present_artifacts" and isinstance(data, dict):
                 data = {k: data[k] for k in ("delivered", "count", "message", "error") if k in data}
             text = json.dumps(sanitize_model_payload(data), ensure_ascii=False)
