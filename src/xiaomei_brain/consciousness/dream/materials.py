@@ -6,6 +6,7 @@ import json
 import re
 from collections import defaultdict
 
+from ...memory import history
 from ...memory.evidence import artifact_snapshot_name, tool_result_excerpt, visible_message_text
 from ...memory.sources import VISIBLE_TOOL
 
@@ -134,8 +135,10 @@ def collect_sources(reviewer, owner, ids, new_ids, cutoff, *, include_work=False
         sid, turn, mid = row["session_id"], row["turn_id"], row["id"]
         session = sessions.setdefault(sid, len(sessions) + 1)
         is_new = mid in new_ids
-        add(f"msg:{mid}", "person", visible_message_text(row["content"], "user")[:1600],
-            ("message", str(mid)))
+        statement = visible_message_text(row["content"], "user")
+        add(f"msg:{mid}", "person", statement[:1600], ("message", str(mid)))
+        if len(statement) > 1600 and f"msg:{mid}" in sources:
+            sources[f"msg:{mid}"]["truncated"] = True
         if not turn or (sid, turn) in turns:
             continue
         evidence = db.get_turn_evidence(sid, turn, owner.id, include_outputs=True)
@@ -163,3 +166,36 @@ def collect_sources(reviewer, owner, ids, new_ids, cutoff, *, include_work=False
             if stamp <= cutoff:
                 add(f"artifact:{aid}", "artifact", artifact_snapshot_name(conn, sid, link[1]), link)
     return sources, links
+
+
+def prior_evidence(reviewer, owner, session_id, missing, cutoff):
+    """Bounded read-only originals. Never add these to the review cursor or write scope."""
+    conn = reviewer.db._get_conn()
+    params = history.access(conn, owner.id, session_id, "", expected_owner=owner.id)
+    extra = {}
+    # Bound the extra material, not the number of beliefs that can share it.
+    for kind in ("message", "tool_result"):
+        ids = [mid for tag, mid in missing if tag == kind][:16 - len(extra)]
+        if not ids:
+            continue
+        query = (f"SELECT id, session_id, created_at, content FROM ({_MESSAGES}) WHERE owner=:identity"
+                 if kind == "message" else
+                 f"SELECT id, session_id, created_at FROM ({history._TOOLS}) WHERE created_at<=:cutoff")
+        rows = conn.execute(f"""
+            SELECT * FROM ({query}) WHERE id IN (SELECT value FROM json_each(:ids))
+        """, dict(params, identity=owner.id, cutoff=cutoff, ids=json.dumps(ids)))
+        for row in rows:
+            mid = str(row["id"])
+            if kind == "message":
+                text = visible_message_text(row["content"], "user")
+                key, source = f"msg:{mid}", "person"
+            else:
+                excerpt = next(reviewer._read_observations(row["session_id"], [mid]), None)
+                if not excerpt:
+                    continue
+                text = json.loads(excerpt[1])
+                key, source = f"tool:{mid}", "tool_result"
+            if text.strip() and len(text) <= 1600:
+                extra[(kind, mid)] = dict(ref=key, source=source, text=text,
+                    time=reviewer._format_timestamp(row["created_at"]))
+    return extra

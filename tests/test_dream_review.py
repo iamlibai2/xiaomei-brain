@@ -211,6 +211,71 @@ def test_failed_reflection_does_not_skip_evidence(case):
     assert not db.get_memory_review_checkpoint("alice", "a")["last_message_id"]
 
 
+def test_dream0_cross_batch_revision_needs_the_old_record_and_preserves_checkpoint(case):
+    db, extractor = case
+    db.advance_memory_review_checkpoint("alice", "a", last_message_id=1, reviewed_turn_count=1,
+                                        review_type="dream0")
+    query = db.log("b", "user", "还记得东区设备R7吗？", "alice")
+    llm = Mock()
+    review = DreamReview(llm, extractor.formation_service)
+    change = dict(subject_id="s:1", aspect="位置", content="只能确认有人询问过设备",
+                  message_id=query, quote="还记得东区设备R7吗", corrects="m0:1", reason="只看到询问")
+    llm.chat.return_value = reply([change, dict(change, checked_sources=["msg:99"]),
+                                   dict(change, checked_sources=["msg:1"], message_id=1, quote="东区")])
+    metrics, _ = review.check(time.time())
+    data = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+    assert metrics["rejected"] == 3 and metrics["written"] == 0
+    assert data["已有经历和认知"]["m0:1"]["sources"] == ["msg:1"]
+    assert data["补充原证据"][0]["text"] == "设备R7位于东区"
+    assert [m["id"] for m in data["原话"]] == [query]
+    assert db.get_memory_review_checkpoint("alice", "a", review_type="dream0")["reviewed_turn_count"] == 1
+    moved = db.log("b", "user", "东区设备R7已搬到西区", "alice")
+    llm.chat.return_value = reply([dict(subject_id="s:1", aspect="位置", content="设备R7现位于西区",
+        message_id=moved, quote="已搬到西区", reason="设备从东区搬到了西区",
+        checked_sources=["msg:1"], supersedes="m0:1")])
+    assert review.check(time.time())[0]["revised"] == 1
+    assert db._get_conn().execute("SELECT state FROM memories0 WHERE id=1").fetchone()[0] == "superseded"
+
+
+def test_dream0_inaccessible_old_evidence_keeps_belief_read_only(case):
+    db, extractor = case
+    conn = db._get_conn()
+    conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='a'")
+    conn.commit()
+    mid = db.log("b", "user", "还有东区设备R7吗？", "alice")
+    llm = Mock()
+    llm.chat.return_value = reply([dict(subject_id="s:1", aspect="位置", content="位置待查",
+        message_id=mid, quote="还有东区设备R7吗", corrects="m0:1", checked_sources=["msg:1"], reason="猜测")])
+    metrics, _ = DreamReview(llm, extractor.formation_service).check(time.time())
+    data = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+    assert "补充原证据" not in data
+    assert "只读" in data["已有经历和认知"]["m0:1"]
+    assert metrics["rejected"] == 1 and metrics["written"] == 0
+    assert conn.execute("SELECT status FROM memories0 WHERE id=1").fetchone()[0] == "active"
+
+
+def test_dream0_rechecks_prior_session_before_saving(case):
+    db, extractor = case
+    db.advance_memory_review_checkpoint("alice", "a", last_message_id=1, reviewed_turn_count=1,
+                                        review_type="dream0")
+    mid = db.log("b", "user", "东区设备R7已搬到西区", "alice")
+    conn = db._get_conn()
+
+    def remove_session(**kwargs):
+        conn.execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='a'")
+        conn.commit()
+        return reply([dict(subject_id="s:1", aspect="位置", content="设备R7现位于西区",
+            message_id=mid, quote="已搬到西区", reason="已搬迁",
+            checked_sources=["msg:1"], supersedes="m0:1")])
+
+    llm = Mock()
+    llm.chat.side_effect = remove_session
+    with pytest.raises(ValueError, match="prior evidence changed"):
+        DreamReview(llm, extractor.formation_service).check(time.time())
+    assert conn.execute("SELECT state FROM memories0 WHERE id=1").fetchone()[0] == "current"
+    assert db.get_memory_review_checkpoint("alice", "b", review_type="dream0")["last_message_id"] == 0
+
+
 def test_dream_details_only_show_saved_changes_on_the_local_console(case, caplog):
     from xiaomei_brain.consciousness.dream.diagnostics import trace_dream
     db, extractor = case
@@ -291,6 +356,29 @@ def test_followup_after_promotion_reopens_older_evidence_and_separates_owners(ca
     data = [json.loads(call.kwargs["messages"][1]["content"]) for call in llm.chat.call_args_list]
     assert [[m["id"] for m in batch["原话"]] for batch in data] == [[2], [1, 2]]
     assert "m1:1" in data[1]["已有经历和认知"]
+    assert data[0]["补充原证据"][0]["ref"] == "msg:1"
+
+
+def test_explore_sees_other_objects_from_recent_statements_without_expanding_write_scope(case):
+    db, extractor = case
+    recent = db.log("b", "user", "周五验收，参加人三位。", "alice")
+    formation = extractor.formation_service
+    formation.short_term.remember(ShortTermMemoryCandidate(
+        content="验收在周五", scope_type="person", scope_id="alice", session_id="b",
+        meaning=Meaning("belief", "stated", "验收", "日期", "current"),
+        evidence_refs=(("message", str(recent)),),
+    ))
+    llm = Mock()
+    llm.chat.return_value = reply([dict(subject_id="s:2", aspect="日期", corrects="m0:2",
+        content="有三位参加", message_id=recent, quote="参加人三位")])
+    review = DreamReview(llm, formation)
+    metrics = review.explore(time.time(), "alice", [1], [recent])
+    data = json.loads(llm.chat.call_args.kwargs["messages"][1]["content"])
+    outside = data["已有经历和认知"]["m0:2"]
+    assert outside["content"] == "验收在周五" and "只读" in outside
+    assert outside["sources"] == [f"msg:{recent}"]
+    assert [item["id"] for item in data["对象"]] == ["s:1"]
+    assert metrics["written"] == 0 and metrics["rejected"] == 1
 
 
 def test_failed_review_does_not_consume_cursor_or_prevent_maintenance(case):
