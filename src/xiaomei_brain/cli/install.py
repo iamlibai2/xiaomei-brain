@@ -12,6 +12,8 @@ import sys
 from rich.console import Console
 from rich.table import Table
 
+from xiaomei_brain.runtime_services.catalog import SENSEVOICE_SOURCE, cached_model_path, get_model_spec
+
 console = Console()
 
 # ── 模型清单 ──────────────────────────────────────────────────────────
@@ -26,10 +28,10 @@ ALL_MODELS = [
         "hf_id": "speechbrain/spkrec-ecapa-voxceleb",
     },
     {
-        "name": "iic/SenseVoiceSmall",
+        "name": SENSEVOICE_SOURCE,
         "desc": "语音识别 STT",
-        "size": "~400 MB",
-        "ms_id": "iic/SenseVoiceSmall",
+        "size": "~0.9 GB",
+        "ms_id": SENSEVOICE_SOURCE,
         "hf_id": None,
     },
     {
@@ -115,6 +117,9 @@ def _download_one(model: dict) -> bool:
 
 def _is_cached(model: dict) -> bool:
     """快速检查模型是否已在本地缓存。"""
+    if model["ms_id"] == SENSEVOICE_SOURCE:
+        return bool(cached_model_path(get_model_spec("stt", "sensevoice-small")))
+
     # 检查 ModelScope 缓存
     if model["ms_id"]:
         ms_dir = os.path.join(

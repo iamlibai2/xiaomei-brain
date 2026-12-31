@@ -24,6 +24,7 @@ from .catalog import (
     get_service_spec,
     list_model_specs,
     missing_dependencies,
+    sensevoice_model_path,
 )
 from .selection import ModelSelectionStore, base_dir_for_runtime
 
@@ -533,7 +534,11 @@ class LocalAIRuntimeManager:
     def _completed_model_path(self, service_id: str, model_id: str) -> str:
         try:
             value = json.loads(self._model_record_path(service_id, model_id).read_text(encoding="utf-8"))
-            model_path = Path(str(value.get("model_path") or ""))
+            if not value.get("model_path"):
+                return ""
+            model_path = Path(str(value["model_path"]))
+            if service_id == "stt" and model_id == "sensevoice-small":
+                return sensevoice_model_path(model_path)
             return str(model_path) if model_path.is_dir() else ""
         except (OSError, ValueError):
             return ""

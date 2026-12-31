@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,6 +43,17 @@ def _home(value: str) -> str:
     return str(Path.home() / value)
 
 
+_MS_CACHE = Path(os.environ.get("MODELSCOPE_CACHE") or _home(".cache/modelscope")).expanduser()
+_HF_HOME = Path(os.environ.get("HF_HOME") or _home(".cache/huggingface")).expanduser()
+_HF_HUB = Path(os.environ.get("HF_HUB_CACHE") or _HF_HOME / "hub").expanduser()
+SENSEVOICE_SOURCE = "iic/SenseVoiceSmall"
+_SENSEVOICE_CACHES = (
+    str(_MS_CACHE / "models/iic--SenseVoiceSmall/snapshots/master"),
+    str(_MS_CACHE / "hub/models/iic/SenseVoiceSmall"),
+    str(_HF_HUB / "models--FunAudioLLM--SenseVoiceSmall"),
+)
+
+
 SERVICE_SPECS: tuple[RuntimeServiceSpec, ...] = (
     RuntimeServiceSpec(
         service_id="embedding",
@@ -64,16 +76,13 @@ SERVICE_SPECS: tuple[RuntimeServiceSpec, ...] = (
         service_id="stt",
         name="语音识别",
         description="将本机或远端身体收到的语音转换为文字",
-        model="iic/SenseVoiceSmall",
+        model=SENSEVOICE_SOURCE,
         expected_size="约 0.9 GB",
         endpoint="http://127.0.0.1:18767",
         required=False,
         controllable=True,
         dependencies=("funasr", "soundfile"),
-        cache_candidates=(
-            _home(".cache/modelscope/hub/models/iic/SenseVoiceSmall"),
-            _home(".cache/huggingface/hub/models--FunAudioLLM--SenseVoiceSmall"),
-        ),
+        cache_candidates=_SENSEVOICE_CACHES,
         downloadable=True,
         expected_size_bytes=940_019_161,
     ),
@@ -159,13 +168,10 @@ MODEL_SPECS: tuple[RuntimeModelSpec, ...] = (
         service_id="stt",
         model_id="sensevoice-small",
         name="SenseVoice Small",
-        source="iic/SenseVoiceSmall",
+        source=SENSEVOICE_SOURCE,
         expected_size="约 0.9 GB",
         expected_size_bytes=940_019_161,
-        cache_candidates=(
-            _home(".cache/modelscope/hub/models/iic/SenseVoiceSmall"),
-            _home(".cache/huggingface/hub/models--FunAudioLLM--SenseVoiceSmall"),
-        ),
+        cache_candidates=_SENSEVOICE_CACHES,
         dependencies=("funasr", "soundfile"),
         recommended_device="cpu",
     ),
@@ -264,9 +270,51 @@ def missing_dependencies(spec: RuntimeServiceSpec | RuntimeModelSpec) -> list[st
     return [name for name in spec.dependencies if importlib.util.find_spec(name) is None]
 
 
+def sensevoice_model_path(path: Path) -> str:
+    """Return an actual FunASR directory, never a Hub repository or blob cache."""
+    if not path.is_dir():
+        return ""
+    # Hugging Face keeps model files in a revision directory, not the cache root.
+    snapshots = path / "snapshots"
+    if snapshots.is_dir():
+        try:
+            revision = (path / "refs/main").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            revision = ""
+        try:
+            candidates = sorted(snapshots.iterdir(), key=lambda p: (p.name != revision, p.name))
+        except OSError:
+            return ""
+    else:
+        candidates = [path]
+    spec = get_model_spec("stt", "sensevoice-small")
+    required = (
+        "config.yaml",
+        "configuration.json",
+        "am.mvn",
+        "chn_jpn_yue_eng_ko_spectok.bpe.model",
+    )
+    for directory in candidates:
+        try:
+            weights = directory / "model.pt"
+            if not weights.is_file() or weights.stat().st_size < spec.expected_size_bytes * 0.85:
+                continue
+            files = (directory / name for name in required)
+            if all(file.is_file() and file.stat().st_size for file in files):
+                return str(directory.absolute())
+        except OSError:
+            continue
+    return ""
+
+
 def cached_model_path(spec: RuntimeServiceSpec | RuntimeModelSpec) -> str:
+    source = spec.source if isinstance(spec, RuntimeModelSpec) else spec.model
     for candidate in spec.cache_candidates:
         path = Path(candidate)
+        if source == SENSEVOICE_SOURCE:
+            if local_path := sensevoice_model_path(path):
+                return local_path
+            continue
         if path.is_dir() and _directory_size(path) >= spec.expected_size_bytes * 0.85:
             return str(path)
     return ""

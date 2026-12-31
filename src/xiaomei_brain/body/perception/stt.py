@@ -4,7 +4,7 @@ SenseVoice (阿里达摩院):
   - 中文 CER < 2%，超 Whisper
   - 非自回归架构，CPU 上毫秒级推理
   - 自带情感识别（高兴/悲伤/愤怒/中性）和声学事件检测
-  - 模型 236MB，首次运行自动下载到 ModelScope cache
+  - 仅从本机加载，模型由「本机 AI 能力」或 CLI 安装
 
 用法：
     stt = STT()
@@ -14,27 +14,32 @@ SenseVoice (阿里达摩院):
 
 from __future__ import annotations
 
+import base64
+import io
+import json
 import logging
 import os
-import io
-import base64
-import json
 import threading
 import urllib.request
 import warnings
 import wave
-import numpy as np
+from pathlib import Path
 from typing import Any
+
+import numpy as np
+
+from xiaomei_brain.runtime_services.catalog import (
+    SENSEVOICE_SOURCE,
+    cached_model_path,
+    get_model_spec,
+    sensevoice_model_path,
+)
 
 # pydub (funasr 依赖) 在 Python 3.13 下报 SyntaxWarning
 warnings.filterwarnings("ignore", category=SyntaxWarning, module="pydub")
 
 logger = logging.getLogger(__name__)
 
-# 国内镜像
-os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-
-_MODEL_NAME = "iic/SenseVoiceSmall"
 _EMOTION_MAP = {
     "HAPPY": "开心",
     "SAD": "悲伤",
@@ -55,11 +60,10 @@ class STT:
     _model: Any = None
     _loaded: bool = False
     # Several bodies may request the first transcription concurrently.
-    # Loading must be single-flight because model initialization temporarily
-    # changes process-wide logging streams and consumes substantial memory.
+    # Loading must be single-flight because initialization consumes substantial memory.
     _load_lock = threading.Lock()
 
-    def __init__(self, model: str = _MODEL_NAME, device: str = "cpu") -> None:
+    def __init__(self, model: str = SENSEVOICE_SOURCE, device: str = "cpu") -> None:
         self._model_name = model
         self._device = device
         self._server_url = os.environ.get(
@@ -80,29 +84,39 @@ class STT:
             self._load_model()
 
     def _load_model(self) -> None:
-        import sys
-        import logging as _logging
+        if self._model_name == SENSEVOICE_SOURCE:
+            path = cached_model_path(get_model_spec("stt", "sensevoice-small"))
+        else:
+            path = sensevoice_model_path(Path(self._model_name).expanduser())
+        if not path:
+            raise FileNotFoundError(
+                f"本地 SenseVoice 模型缺失或不完整：{self._model_name}，"
+                "请在「设置 → 本机 AI 能力」中下载语音识别模型。"
+            )
+
         from funasr import AutoModel
-        logger.info("加载 SenseVoice: %s (device=%s) ...", self._model_name, self._device)
-        # 抑制 funasr 版本检查 + 下载日志 + root logger WARNING 刷屏
-        _root_level = _logging.getLogger().level
-        _stderr, _stdout = sys.stderr, sys.stdout
+
+        logger.info("加载本地 SenseVoice: %s (device=%s) ...", path, self._device)
+        # FunASR 即使读取本地配置也会用 root.info 宣称正在下载。
+        # 只过滤加载线程的 root 信息，保留告警及其他线程的日志。
+        loader_thread = threading.get_ident()
+
+        def keep_log(record: logging.LogRecord) -> bool:
+            return record.thread != loader_thread or record.levelno >= logging.WARNING
+
+        root = logging.getLogger()
+        root.addFilter(keep_log)
         try:
-            _logging.getLogger().setLevel(_logging.ERROR)
-            sys.stderr = open(os.devnull, "w")
-            sys.stdout = open(os.devnull, "w")
             STT._model = AutoModel(
-                model=self._model_name,
+                model=path,
+                model_path=path,
                 device=self._device,
                 disable_pbar=True,
                 disable_update=True,
                 disable_log=True,
             )
         finally:
-            sys.stderr.close()
-            sys.stdout.close()
-            sys.stderr, sys.stdout = _stderr, _stdout
-            _logging.getLogger().setLevel(_root_level)
+            root.removeFilter(keep_log)
         STT._loaded = True
         logger.info("SenseVoice 就绪")
 
