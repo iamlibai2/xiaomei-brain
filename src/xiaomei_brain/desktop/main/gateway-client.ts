@@ -40,6 +40,13 @@ export class GatewayClient extends EventEmitter {
     return this._connected;
   }
 
+  get httpOrigin(): string {
+    if (!this.ws || !this.connected) throw new Error("Gateway disconnected");
+    const url = new URL(this.ws.url);
+    url.protocol = url.protocol === "wss:" ? "https:" : "http:";
+    return url.origin;
+  }
+
   connect(host: string, port: number): Promise<void> {
     return new Promise((resolve, reject) => {
       this._closed = false;

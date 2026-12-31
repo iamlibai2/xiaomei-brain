@@ -5756,6 +5756,21 @@ body.is-resizing-artifact-workspace {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  max-height: 176px;
+  overflow-y: auto;
+}
+
+.attachment-preview progress {
+  width: 100%;
+  height: 4px;
+  margin-top: 3px;
+  accent-color: var(--ui-color-text-secondary);
+}
+
+.attachment-preview > button.upload-retry {
+  align-self: center;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .attachment-preview {

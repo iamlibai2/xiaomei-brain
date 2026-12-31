@@ -12,8 +12,9 @@ from typing import Any
 from ..attachments import (
     AttachmentError,
     MAX_REFERENCED_ARTIFACT_BYTES,
-    MAX_TOTAL_BYTES,
-    MAX_VIDEO_TOTAL_BYTES,
+    MAX_FILES,
+    UPLOAD_TOTAL_BYTES,
+    UPLOAD_VIDEO_TOTAL_BYTES,
     attachment_fingerprint,
     cleanup_attachments,
     prepare_attachments,
@@ -21,6 +22,7 @@ from ..attachments import (
 )
 from ..artifacts import ArtifactError, managed_artifact_path, read_stored_artifact
 from ..connection import cm
+from ..uploads import Uploads
 from ..protocol import ErrorCode, build_error, build_response
 from ..schemas import (
     ChatAbortParams,
@@ -36,8 +38,9 @@ logger = logging.getLogger(__name__)
 
 
 class ChatMethods:
-    def __init__(self, living: Any) -> None:
+    def __init__(self, living: Any, uploads: Uploads | None = None) -> None:
         self._living = living
+        self.uploads = uploads or Uploads(getattr(living, "_agent_id", "default"))
         self._receipts_lock = threading.Lock()
         self._receipts: OrderedDict[
             tuple[str, str], tuple[str, str, str, dict[str, Any]]
@@ -55,6 +58,15 @@ class ChatMethods:
         }
 
     def handle_send(self, conn_id: str, req_id: str, params: dict) -> dict:
+        claimed = []
+        response = None
+        try:
+            response = self._send(conn_id, req_id, params, claimed)
+            return response
+        finally:
+            self.uploads.finish(claimed, bool(response and response.get("result", {}).get("accepted")))
+
+    def _send(self, conn_id: str, req_id: str, params: dict, claimed: list) -> dict:
         try:
             parsed = ChatSendParams.model_validate(params)
         except Exception as exc:
@@ -72,9 +84,9 @@ class ChatMethods:
             len(parsed.attachments)
             + len(parsed.attachment_refs)
             + len(parsed.artifact_references)
-            > 4
+            > MAX_FILES
         ):
-            return build_error(req_id, ErrorCode.INVALID_PARAMS, "一次最多发送 4 个附件")
+            return build_error(req_id, ErrorCode.INVALID_PARAMS, f"一次最多发送 {MAX_FILES} 个附件")
         if len(parsed.attachment_refs) != len(set(parsed.attachment_refs)):
             return build_error(req_id, ErrorCode.INVALID_PARAMS, "附件引用不能重复")
         artifact_keys = [
@@ -181,6 +193,8 @@ class ChatMethods:
             )
             referenced = []
             for attachment_id in parsed.attachment_refs:
+                if attachment_id in self.uploads.pending:
+                    continue
                 metadata = db.get_attachment_metadata(session_id, attachment_id) if db else None
                 if metadata is None:
                     raise AttachmentError("引用附件不属于该会话或不存在")
@@ -188,6 +202,13 @@ class ChatMethods:
             restored, restored_images = restore_attachment_refs(
                 getattr(living, "_agent_id", "default"), session_id, referenced,
             )
+            if len(restored) != len(parsed.attachment_refs):
+                by_id = {item["id"]: item for item in restored}
+                restored = [
+                    by_id.get(ident) or self.uploads.claim((user_id, session_id), ident, claimed)
+                    for ident in parsed.attachment_refs
+                ]
+                restored_images = [item["local_path"] for item in restored if item["kind"] == "image"]
             artifact_attachments: list[dict[str, Any]] = []
             artifact_images: list[str] = []
             for reference in parsed.artifact_references:
@@ -291,11 +312,9 @@ class ChatMethods:
             if len(combined_ids) != len(set(combined_ids)):
                 raise AttachmentError("附件标识不能重复")
             combined_limit = (
-                MAX_REFERENCED_ARTIFACT_BYTES
-                if parsed.artifact_references
-                else MAX_VIDEO_TOTAL_BYTES
+                UPLOAD_VIDEO_TOTAL_BYTES
                 if any(item.get("kind") == "video" for item in combined)
-                else MAX_TOTAL_BYTES
+                else UPLOAD_TOTAL_BYTES
             )
             if sum(int(item.get("size", 0)) for item in combined) > combined_limit:
                 raise AttachmentError(

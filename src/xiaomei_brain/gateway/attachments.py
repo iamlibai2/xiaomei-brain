@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..memory.sources import preserve
+from ..memory.sources import preserve, preserve_file
 
 
 MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
@@ -19,6 +19,13 @@ MAX_TOTAL_BYTES = 8 * 1024 * 1024
 MAX_VIDEO_ATTACHMENT_BYTES = 20 * 1024 * 1024
 MAX_VIDEO_TOTAL_BYTES = 32 * 1024 * 1024
 MAX_REFERENCED_ARTIFACT_BYTES = 20 * 1024 * 1024
+
+# Separate from legacy inline WebSocket limits.
+MAX_FILES = 20
+UPLOAD_BYTES = 50 * 1024 * 1024
+UPLOAD_VIDEO_BYTES = 200 * 1024 * 1024
+UPLOAD_TOTAL_BYTES = 200 * 1024 * 1024
+UPLOAD_VIDEO_TOTAL_BYTES = 500 * 1024 * 1024
 
 IMAGE_MIMES = {
     "image/jpeg": ".jpg",
@@ -52,6 +59,8 @@ TEXT_EXTENSIONS = {
     ".rb", ".php", ".swift", ".sql", ".sh", ".bash", ".zsh",
     ".ps1", ".bat", ".cmd", ".ini", ".cfg", ".conf", ".log",
 }
+# Stored as originals, not implicitly sent to a document parser.
+FILE_EXTENSIONS = {".xls", ".doc", ".ppt", ".dwg", ".dxf", ".zip"}
 DOCUMENT_TYPES = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -117,6 +126,8 @@ def prepare_attachments(
 
     try:
         for values in values_list:
+            if str(values["id"]).startswith("up_"):
+                raise AttachmentError("已上传的附件仅可通过 attachment_refs 引用")
             name = Path(str(values["name"])).name
             mime_type = str(values["mime_type"]).lower().split(";", 1)[0].strip()
             declared_size = int(values["size"])
@@ -281,12 +292,12 @@ def public_attachment_metadata(attachments: list[dict[str, Any]]) -> list[dict[s
     return [{key: item[key] for key in keys if key in item} for item in attachments]
 
 
-def read_stored_attachment(
+def stored_attachment_path(
     agent_id: str,
     session_id: str,
     attachment: dict[str, Any],
-) -> dict[str, Any]:
-    """Read a session-owned attachment without accepting a filesystem path."""
+) -> Path:
+    """Resolve only session-owned descriptors, never a path from a client."""
     attachment_id = str(attachment.get("id", ""))
     name = Path(str(attachment.get("name", ""))).name
     mime_type = str(attachment.get("mime_type", "")).lower()
@@ -297,9 +308,9 @@ def read_stored_attachment(
     max_bytes = (
         MAX_REFERENCED_ARTIFACT_BYTES
         if isinstance(attachment.get("source_artifact"), dict)
-        else MAX_VIDEO_ATTACHMENT_BYTES
+        else UPLOAD_VIDEO_BYTES
         if kind == "video"
-        else MAX_ATTACHMENT_BYTES
+        else UPLOAD_BYTES
     )
     if not name or declared_size <= 0 or declared_size > max_bytes:
         raise AttachmentError("附件元数据无效")
@@ -312,6 +323,8 @@ def read_stored_attachment(
         suffix = VIDEO_MIMES[mime_type]
     elif kind == "document" and Path(name).suffix.lower() in DOCUMENT_TYPES:
         suffix = Path(name).suffix.lower()
+    elif kind == "file" and Path(name).suffix.lower() in FILE_EXTENSIONS:
+        suffix = Path(name).suffix.lower()
     elif kind == "text" and (
         mime_type.startswith("text/") or Path(name).suffix.lower() in TEXT_EXTENSIONS
     ):
@@ -320,17 +333,47 @@ def read_stored_attachment(
         raise AttachmentError("附件类型无效")
 
     attachment_path = _stored_attachment_path(agent_id, session_id, attachment_id, suffix)
+    root = _agent_root(agent_id)
+    if attachment_path.resolve() != root.resolve() / attachment_path.relative_to(root):
+        raise AttachmentError("附件保存位置无效")
     try:
-        data = attachment_path.read_bytes()
+        actual_size = attachment_path.stat().st_size
     except FileNotFoundError as exc:
         raise AttachmentError("附件文件不存在或已被移除") from exc
-    if len(data) != declared_size or len(data) > max_bytes:
+    if actual_size != declared_size or not attachment_path.is_file():
         raise AttachmentError("附件文件与会话记录不一致")
+    return attachment_path
+
+
+def read_stored_attachment(
+    agent_id: str, session_id: str, attachment: dict[str, Any],
+) -> dict[str, Any]:
+    path = stored_attachment_path(agent_id, session_id, attachment)
+    data = path.read_bytes()
 
     return {
         **public_attachment_metadata([attachment])[0],
         "data_base64": base64.b64encode(data).decode("ascii"),
     }
+
+
+def prepared_file(attachment: dict[str, Any], path: Path, digest: str) -> dict[str, Any]:
+    item = {**public_attachment_metadata([attachment])[0],
+            "local_path": str(path), "_original_digest": digest}
+    if item["kind"] == "file":
+        item["managed_artifact_relative_path"] = path.relative_to(path.parents[3]).as_posix()
+    elif item["kind"] == "text":
+        # Do not inline multi-megabyte logs/CSVs into the model prompt.
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as stream:
+                text = stream.read(16_385)
+        except UnicodeDecodeError as exc:
+            raise AttachmentError(f"文本附件 {item['name']} 不是 UTF-8 编码") from exc
+        if len(text) > 16_384:
+            item["managed_artifact_relative_path"] = path.relative_to(path.parents[3]).as_posix()
+            text = text[:16_384] + "\n[仅展示开头，完整内容见 workspace_path]"
+        item["text_content"] = text
+    return item
 
 
 def restore_attachment_refs(
@@ -339,60 +382,32 @@ def restore_attachment_refs(
     attachments: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Restore Agent-owned attachments for a new turn without rewriting files."""
-    if len(attachments) > 4:
-        raise AttachmentError("一次最多引用 4 个附件")
+    if len(attachments) > MAX_FILES:
+        raise AttachmentError(f"一次最多引用 {MAX_FILES} 个附件")
     prepared: list[dict[str, Any]] = []
     image_paths: list[str] = []
     total = 0
     seen: set[str] = set()
     max_total_bytes = (
-        MAX_REFERENCED_ARTIFACT_BYTES
-        if any(isinstance(item.get("source_artifact"), dict) for item in attachments)
-        else MAX_VIDEO_TOTAL_BYTES
+        UPLOAD_VIDEO_TOTAL_BYTES
         if any(item.get("kind") == "video" for item in attachments)
-        else MAX_TOTAL_BYTES
+        else UPLOAD_TOTAL_BYTES
     )
     for attachment in attachments:
         attachment_id = str(attachment.get("id", ""))
         if attachment_id in seen:
             raise AttachmentError("附件引用不能重复")
         seen.add(attachment_id)
-        stored = read_stored_attachment(agent_id, session_id, attachment)
-        data = base64.b64decode(stored["data_base64"], validate=True)
-        total += len(data)
+        local_path = stored_attachment_path(agent_id, session_id, attachment)
+        total += attachment["size"]
         if total > max_total_bytes:
             raise AttachmentError(
                 f"引用附件合计不能超过 {max_total_bytes // (1024 * 1024)} MB"
             )
 
-        name = str(stored["name"])
-        mime_type = str(stored["mime_type"])
-        kind = str(stored["kind"])
-        if kind == "image":
-            suffix = IMAGE_MIMES[mime_type]
-        elif kind == "audio":
-            suffix = AUDIO_MIMES[mime_type]
-        elif kind == "video":
-            suffix = VIDEO_MIMES[mime_type]
-        else:
-            suffix = Path(name).suffix.lower()
-        local_path = _stored_attachment_path(
-            agent_id, session_id, attachment_id, suffix,
-        )
-        item = {
-            **public_attachment_metadata([stored])[0],
-            "local_path": str(local_path),
-            "_original_digest": preserve(_agent_root(agent_id), data),
-        }
-        if kind == "image":
+        item = prepared_file(attachment, local_path, preserve_file(_agent_root(agent_id), local_path))
+        if item["kind"] == "image":
             image_paths.append(str(local_path))
-        elif kind in {"audio", "video"}:
-            pass
-        elif kind == "text":
-            try:
-                item["text_content"] = data.decode("utf-8-sig")
-            except UnicodeDecodeError as exc:
-                raise AttachmentError(f"文本附件 {name} 不是 UTF-8 编码") from exc
         prepared.append(item)
     return prepared, image_paths
 
@@ -414,7 +429,7 @@ def _stored_attachment_path(
 def append_text_attachments(content: str, attachments: list[dict[str, Any]]) -> str:
     context_items = [
         item for item in attachments
-        if item.get("kind") in {"text", "document", "image", "video"}
+        if item.get("kind") in {"text", "document", "image", "video", "file"}
     ]
     if not context_items:
         return content
@@ -552,7 +567,14 @@ def append_text_attachments(content: str, attachments: list[dict[str, Any]]) -> 
                     "preserve unrelated content and formatting, then present the same artifact again.\n"
                     "</document_annotation>"
                 )
-        if item.get("kind") == "document":
+        if item.get("kind") == "file":
+            safe_id = html.escape(str(item.get("id", "")), quote=True)
+            sections.append(
+                f'\n<attached_file id="{safe_id}" name="{safe_name}"{path_attribute}>'
+                "已保存原件，尚未解析。"
+                "</attached_file>"
+            )
+        elif item.get("kind") == "document":
             safe_id = html.escape(str(item.get("id", "")), quote=True)
             safe_mime = html.escape(str(item.get("mime_type", "")), quote=True)
             sections.append(

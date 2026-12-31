@@ -375,6 +375,13 @@ class ExecutionEnvironmentSaveParams(ExecutionEnvironmentTestParams):
 
 # ── Chat ─────────────────────────────────────
 
+class AttachmentUploadParams(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=256)
+    name: str = Field(..., min_length=1, max_length=255)
+    mime_type: str = Field(..., min_length=1, max_length=128)
+    size: int = Field(..., ge=1)
+
+
 class ChatAttachment(BaseModel):
     id: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
     name: str = Field(..., min_length=1, max_length=255)
@@ -441,10 +448,10 @@ class ChatSendParams(BaseModel):
     client_request_id: str = Field(..., min_length=1, max_length=128)
     session_id: str = ""
     attachments: list[ChatAttachment] = Field(default_factory=list, max_length=4)
-    attachment_refs: list[str] = Field(default_factory=list, max_length=4)
+    attachment_refs: list[str] = Field(default_factory=list, max_length=20)
     artifact_references: list[ChatArtifactReference] = Field(
         default_factory=list,
-        max_length=4,
+        max_length=20,
     )
     invocation: ChatInvocation | None = None
     retry_of_message_id: int | None = Field(default=None, ge=1)

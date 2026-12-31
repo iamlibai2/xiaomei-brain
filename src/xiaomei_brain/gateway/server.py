@@ -12,8 +12,8 @@ import uuid
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from .connection import ConnectionManager, cm
 from .protocol import (
@@ -45,6 +45,66 @@ PING_TIMEOUT = 30  # 秒
 async def _capture_loop() -> None:
     from .ws_adapter import WSAdapter
     WSAdapter.set_loop(asyncio.get_running_loop())
+    if _method_router:
+        uploads = _method_router.uploads
+        await asyncio.to_thread(uploads.clean_orphans)
+
+        async def expire_uploads():
+            while True:
+                await asyncio.sleep(60)
+                uploads.purge()
+
+        app.state.upload_cleanup = asyncio.create_task(expire_uploads())
+
+
+@app.on_event("shutdown")
+async def _stop_upload_cleanup() -> None:
+    task = getattr(app.state, "upload_cleanup", None)
+    if task:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@app.api_route("/uploads/{attachment_id}", methods=["PUT", "OPTIONS"])
+async def upload_file(attachment_id: str, request: Request):
+    # Only this endpoint accepts renderer-origin PUTs. The one-use bearer is
+    # obtained over the authenticated socket, never through cookies or URLs.
+    origin = request.headers.get("origin")
+    if origin and origin not in {"null", "file://", "http://localhost:5173"}:
+        return Response(status_code=403)
+    headers = {"Access-Control-Allow-Origin": origin or "null", "Vary": "Origin",
+               "Access-Control-Allow-Methods": "PUT",
+               "Access-Control-Allow-Headers": "Authorization, Content-Type",
+               "Cache-Control": "no-store"}
+    if request.method == "OPTIONS":
+        return Response(status_code=204, headers=headers)
+    if not _method_router:
+        return Response(status_code=503, headers=headers)
+    try:
+        return JSONResponse(await _method_router.uploads.receive(attachment_id, request), headers=headers)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=headers)
+
+
+@app.get("/attachments")
+async def download_file(request: Request):
+    if not _method_router:
+        return Response(status_code=503)
+    grants = _method_router.uploads.downloads
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer":
+        return Response(status_code=403)
+    try:
+        grant = grants.resolve(token)
+    except MediaAccessError:
+        return Response(status_code=403)
+    grants.revoke(token)
+    return StreamingResponse(
+        iter_media_range(grant.path, 0, grant.size - 1),
+        media_type="application/octet-stream",
+        headers={"Content-Length": str(grant.size), "Cache-Control": "private, no-store",
+                 "Content-Disposition": "attachment"},
+    )
 
 
 @app.get("/health")

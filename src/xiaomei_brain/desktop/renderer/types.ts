@@ -97,8 +97,12 @@ export interface ChatAttachment {
   name: string;
   mimeType: string;
   size: number;
-  kind: "image" | "text" | "document" | "video";
-  dataBase64?: string;
+  kind: "image" | "text" | "document" | "video" | "file";
+  file: File;
+  status: "uploading" | "ready" | "failed";
+  progress: number;
+  attachmentId?: string;
+  error?: string;
 }
 
 export interface ArtifactTextSelection {
@@ -153,10 +157,6 @@ export interface ChatArtifactReference {
   description?: string;
 }
 
-export interface AttachmentPickResult {
-  attachments: ChatAttachment[];
-  error?: string;
-}
 
 export interface LocalAgentInfo {
   agentId: string;
@@ -759,7 +759,7 @@ export interface GatewayBridge {
     agentId: string;
     sessionId: string;
     clientRequestId: string;
-    attachments: ChatAttachment[];
+    attachmentRefs: string[];
     artifactReferences?: ChatArtifactReference[];
     invocation?: ChatInvocationSelection;
   }): Promise<JsonRpcResponse>;
@@ -782,7 +782,10 @@ export interface GatewayBridge {
     agentId: string;
     enabled: boolean;
   }): Promise<JsonRpcResponse>;
-  pickAttachments(): Promise<AttachmentPickResult>;
+  beginUpload(args: {
+    agentId: string; sessionId: string; name: string; mimeType: string; size: number;
+  }): Promise<{ url: string; token: string; attachmentId: string }>;
+  cancelUpload(args: { agentId: string; sessionId: string; attachmentId: string }): Promise<JsonRpcResponse>;
   getAttachment(args: { agentId: string; sessionId: string; attachmentId: string }): Promise<JsonRpcResponse>;
   openAttachment(args: { agentId: string; sessionId: string; attachmentId: string }): Promise<{ ok: boolean; error?: string }>;
   getArtifact(args: { agentId: string; sessionId: string; artifactId: string }): Promise<JsonRpcResponse>;

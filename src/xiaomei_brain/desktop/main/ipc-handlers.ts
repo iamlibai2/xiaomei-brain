@@ -24,9 +24,6 @@ const connectionSessionSwitchers = new Map<
   (sessionId: string) => Promise<Record<string, unknown>>
 >();
 const activeNotifications = new Set<Notification>();
-const attachmentCache = new Map<string, {
-  id: string; name: string; mimeType: string; size: number; kind: string; dataBase64: string;
-}>();
 const artifactCache = new Map<string, {
   id: string; name: string; mimeType: string; size: number; kind: string; description: string; dataBase64: string;
 }>();
@@ -65,35 +62,10 @@ type InspectedCapabilityPackageSource = {
 const inspectedCapabilityPackages = new Map<string, InspectedCapabilityPackageSource>();
 const MAX_CACHED_ATTACHMENTS = 32;
 const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
-const MAX_VIDEO_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const MAX_VIDEO_TOTAL_ATTACHMENT_BYTES = 32 * 1024 * 1024;
 // Conversation documents remain limited by the Agent. Generated video clips
 // have a larger server-side allowance and still pass exact metadata checks.
 const MAX_ARTIFACT_BYTES = 128 * 1024 * 1024;
-const MAX_TOTAL_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const MAX_CAPABILITY_PACKAGE_BYTES = 8 * 1024 * 1024;
-const IMAGE_MIMES: Record<string, string> = {
-  ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-  ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
-};
-const VIDEO_MIMES: Record<string, string> = {
-  ".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime",
-  ".webm": "video/webm", ".mkv": "video/x-matroska",
-  ".avi": "video/x-msvideo", ".mpeg": "video/mpeg", ".mpg": "video/mpeg",
-};
-const TEXT_EXTENSIONS = new Set([
-  ".txt", ".md", ".markdown", ".json", ".jsonl", ".yaml", ".yml", ".toml",
-  ".csv", ".tsv", ".xml", ".html", ".htm", ".css", ".js", ".jsx", ".ts",
-  ".tsx", ".py", ".java", ".kt", ".kts", ".c", ".h", ".cc", ".cpp", ".hpp",
-  ".cs", ".go", ".rs", ".rb", ".php", ".swift", ".sql", ".sh", ".bash", ".zsh",
-  ".ps1", ".bat", ".cmd", ".ini", ".cfg", ".conf", ".log",
-]);
-const OFFICE_MIMES: Record<string, string> = {
-  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  ".pdf": "application/pdf",
-  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-};
 
 async function ensureImmutableCacheFile(cachePath: string, data: Buffer): Promise<void> {
   try {
@@ -525,49 +497,67 @@ export function registerIpcHandlers(
   }
 
   async function fetchAttachment(agentId: string, sessionId: string, attachmentId: string) {
-    const cacheKey = `${agentId}\u0000${sessionId}\u0000${attachmentId}`;
-    const cached = attachmentCache.get(cacheKey);
-    if (cached) {
-      attachmentCache.delete(cacheKey);
-      attachmentCache.set(cacheKey, cached);
-      return { attachment: cached };
-    }
     const client = getClient(agentId);
-    if (!client) return { error: { code: -32099, message: `Agent ${agentId} not connected` } };
+    if (!client) throw new Error("Agent not connected");
+    const origin = client.httpOrigin;
     const response = await client.rpc("attachment.get", {
-      session_id: sessionId,
-      attachment_id: attachmentId,
+      session_id: sessionId, attachment_id: attachmentId, stream: true,
     });
-    if (response.error) return { error: response.error };
-    const raw = response.result?.attachment;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      return { error: { code: -32603, message: "Agent returned an invalid attachment" } };
+    if (response.error) throw new Error(response.error.message);
+    const value = response.result?.attachment as Record<string, unknown> | undefined;
+    if (!value || value.id !== attachmentId || typeof value.name !== "string"
+        || typeof value.size !== "number" || value.size <= 0
+        || value.size > (value.kind === "video" ? 200 : 50) * 1024 * 1024) {
+      throw new Error("Invalid attachment descriptor");
     }
-    const value = raw as Record<string, unknown>;
-    const dataBase64 = typeof value.data_base64 === "string" ? value.data_base64 : "";
-    const data = Buffer.from(dataBase64, "base64");
-    const size = typeof value.size === "number" ? value.size : -1;
-    const attachmentLimit = String(value.mime_type || "").startsWith("video/")
-      ? MAX_VIDEO_ATTACHMENT_BYTES
-      : MAX_ATTACHMENT_BYTES;
-    if (value.id !== attachmentId || !dataBase64 || size !== data.length || size > attachmentLimit) {
-      return { error: { code: -32603, message: "Agent returned inconsistent attachment data" } };
+    const size = value.size;
+    const name = path.basename(value.name).replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
+    if (!name || name === "." || name === "..") throw new Error("Invalid attachment name");
+    const dir = path.join(app.getPath("temp"), "xiaomei-brain", "attachments");
+    await fs.mkdir(dir, { recursive: true });
+    const temp = path.join(dir, randomUUID() + ".part");
+    const hash = createHash("sha256");
+    try {
+      if (typeof value.download_token === "string") {
+        const result = await fetch(origin + "/attachments", {
+          headers: { Authorization: "Bearer " + value.download_token },
+          redirect: "error", signal: AbortSignal.timeout(600_000),
+        });
+        if (!result.ok || !result.body || Number(result.headers.get("content-length")) !== size) {
+          throw new Error("Attachment download failed");
+        }
+        let received = 0;
+        const reader = result.body.getReader();
+        const file = await fs.open(temp, "wx");
+        try {
+          while (true) {
+            const chunk = await reader.read();
+            if (chunk.done) break;
+            received += chunk.value.length;
+            if (received > size) throw new Error("Invalid attachment size");
+            hash.update(chunk.value);
+            await file.writeFile(chunk.value);
+          }
+        } finally {
+          await file.close();
+          reader.releaseLock();
+        }
+        if (received !== size) throw new Error("Incomplete attachment");
+      } else {
+        // Older gateways still reply inline.
+        const bytes = Buffer.from(String(value.data_base64 || ""), "base64");
+        if (bytes.length !== size) throw new Error("Invalid attachment size");
+        hash.update(bytes);
+        await fs.writeFile(temp, bytes, { flag: "wx" });
+      }
+      const cacheDir = path.join(dir, hash.digest("hex"));
+      await fs.mkdir(cacheDir, { recursive: true });
+      const cachePath = path.join(cacheDir, name);
+      await fs.rename(temp, cachePath);
+      return { cachePath, mimeType: String(value.mime_type || ""), kind: String(value.kind || "") };
+    } finally {
+      await fs.unlink(temp).catch(() => {});
     }
-    const attachment = {
-      id: attachmentId,
-      name: typeof value.name === "string" ? path.basename(value.name) : attachmentId,
-      mimeType: typeof value.mime_type === "string" ? value.mime_type : "application/octet-stream",
-      size,
-      kind: typeof value.kind === "string" ? value.kind : "file",
-      dataBase64,
-    };
-    attachmentCache.set(cacheKey, attachment);
-    while (attachmentCache.size > MAX_CACHED_ATTACHMENTS) {
-      const oldest = attachmentCache.keys().next().value as string | undefined;
-      if (!oldest) break;
-      attachmentCache.delete(oldest);
-    }
-    return { attachment };
   }
 
   async function fetchArtifact(agentId: string, sessionId: string, artifactId: string) {
@@ -958,7 +948,7 @@ export function registerIpcHandlers(
       agentId: string;
       sessionId: string;
       clientRequestId: string;
-      attachments?: Array<{ id: string; name: string; mimeType: string; size: number; dataBase64?: string }>;
+      attachmentRefs?: string[];
       artifactReferences?: Array<{
         artifactId: string;
         sessionId: string;
@@ -1007,13 +997,7 @@ export function registerIpcHandlers(
         content: args.content,
         client_request_id: args.clientRequestId,
         session_id: args.sessionId || connectionSessions.get(args.agentId) || "",
-        attachments: (args.attachments || []).map((attachment) => ({
-          id: attachment.id,
-          name: attachment.name,
-          mime_type: attachment.mimeType,
-          size: attachment.size,
-          data_base64: attachment.dataBase64 || "",
-        })),
+        attachment_refs: args.attachmentRefs || [],
         artifact_references: (args.artifactReferences || []).map((reference) => ({
           artifact_id: reference.artifactId,
           session_id: reference.sessionId,
@@ -1221,91 +1205,47 @@ export function registerIpcHandlers(
     );
   });
 
-  ipcMain.handle("gateway:pickAttachments", async () => {
-    const win = getWindow();
-    const result = win
-      ? await dialog.showOpenDialog(win, {
-          properties: ["openFile", "multiSelections"],
-          filters: [
-            { name: "Supported files", extensions: [
-              "jpg", "jpeg", "png", "gif", "webp", "bmp", "txt", "md", "json", "yaml", "yml",
-              "toml", "csv", "tsv", "xml", "html", "css", "js", "jsx", "ts", "tsx", "py", "java",
-              "c", "h", "cpp", "cs", "go", "rs", "rb", "php", "swift", "sql", "sh", "ps1", "log",
-              "docx", "pptx", "pdf", "xlsx",
-              "mp4", "m4v", "mov", "webm", "mkv", "avi", "mpeg", "mpg",
-            ] },
-          ],
-        })
-      : await dialog.showOpenDialog({ properties: ["openFile", "multiSelections"] });
-    if (result.canceled) return { attachments: [] };
-    if (result.filePaths.length > 4) return { attachments: [], error: "一次最多选择 4 个附件" };
-
-    const attachments = [];
-    let total = 0;
-    for (const filePath of result.filePaths) {
-      const stat = await fs.stat(filePath);
-      const name = path.basename(filePath);
-      const extension = path.extname(filePath).toLowerCase();
-      if (stat.size === 0) return { attachments: [], error: `${name} 是空文件` };
-      const videoMime = VIDEO_MIMES[extension];
-      const itemLimit = videoMime ? MAX_VIDEO_ATTACHMENT_BYTES : MAX_ATTACHMENT_BYTES;
-      if (stat.size > itemLimit) {
-        return { attachments: [], error: `${name} 超过 ${itemLimit / 1024 / 1024} MB` };
-      }
-      total += stat.size;
-      const selectedHasVideo = Boolean(videoMime)
-        || attachments.some((item) => item.kind === "video");
-      const totalLimit = selectedHasVideo
-        ? MAX_VIDEO_TOTAL_ATTACHMENT_BYTES
-        : MAX_TOTAL_ATTACHMENT_BYTES;
-      if (total > totalLimit) {
-        return { attachments: [], error: `附件合计不能超过 ${totalLimit / 1024 / 1024} MB` };
-      }
-      const imageMime = IMAGE_MIMES[extension];
-      const officeMime = OFFICE_MIMES[extension];
-      if (!imageMime && !videoMime && !officeMime && !TEXT_EXTENSIONS.has(extension)) {
-        return { attachments: [], error: `暂不支持 ${name} 的文件类型` };
-      }
-      const data = await fs.readFile(filePath);
-      attachments.push({
-        id: crypto.randomUUID(),
-        name,
-        mimeType: imageMime || videoMime || officeMime || "text/plain",
-        size: stat.size,
-        kind: imageMime ? "image" : videoMime ? "video" : officeMime ? "document" : "text",
-        dataBase64: data.toString("base64"),
-      });
-    }
-    return { attachments };
+  ipcMain.handle("gateway:beginUpload", async (_event, args: {
+    agentId: string; sessionId: string; name: string; mimeType: string; size: number;
+  }) => {
+    const client = getClient(args.agentId);
+    if (!client) throw new Error("Agent not connected");
+    const origin = client.httpOrigin;
+    const response = await client.rpc("attachment.upload", {
+      session_id: args.sessionId, name: args.name, mime_type: args.mimeType, size: args.size,
+    });
+    if (response.error) throw new Error(response.error.message);
+    const attachmentId = response.result?.attachment_id;
+    const token = response.result?.token;
+    if (typeof attachmentId !== "string" || !/^up_[a-f0-9]{32}$/.test(attachmentId)
+      || typeof token !== "string" || !token) throw new Error("Invalid upload grant");
+    return { url: origin + "/uploads/" + attachmentId, token, attachmentId };
   });
+
+  ipcMain.handle("gateway:cancelUpload", (_event, args: {
+    agentId: string; sessionId: string; attachmentId: string;
+  }) => getClient(args.agentId)?.rpc("attachment.cancel", {
+    session_id: args.sessionId, attachment_id: args.attachmentId,
+  }));
 
   ipcMain.handle("gateway:getAttachment", async (_event, args: {
     agentId: string; sessionId: string; attachmentId: string;
   }) => {
-    const result = await fetchAttachment(args.agentId, args.sessionId, args.attachmentId);
-    if (result.error) return { error: result.error };
-    return { result: { attachment: result.attachment } };
+    try {
+      const item = await fetchAttachment(args.agentId, args.sessionId, args.attachmentId);
+      if (!["image", "audio"].includes(item.kind)) throw new Error("Not a preview attachment");
+      const bytes = await fs.readFile(item.cachePath);
+      return { result: { attachment: { mimeType: item.mimeType, bytes } } };
+    } catch (error) {
+      return { error: { code: -32603, message: String(error) } };
+    }
   });
 
   ipcMain.handle("gateway:openAttachment", async (_event, args: {
     agentId: string; sessionId: string; attachmentId: string;
   }) => {
-    const result = await fetchAttachment(args.agentId, args.sessionId, args.attachmentId);
-    if (result.error) return { ok: false, error: result.error.message };
     try {
-      const attachment = result.attachment;
-      const data = Buffer.from(attachment.dataBase64, "base64");
-      const contentHash = createHash("sha256").update(data).digest("hex").slice(0, 16);
-      const cacheKey = createHash("sha256")
-        .update(`${args.agentId}\u0000${args.sessionId}\u0000${args.attachmentId}\u0000${contentHash}`)
-        .digest("hex")
-        .slice(0, 24);
-      const safeName = path.basename(attachment.name)
-        .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_") || attachment.id;
-      const cacheDir = path.join(app.getPath("temp"), "xiaomei-brain", "attachments", cacheKey);
-      await fs.mkdir(cacheDir, { recursive: true });
-      const cachePath = path.join(cacheDir, safeName);
-      await ensureImmutableCacheFile(cachePath, data);
+      const { cachePath } = await fetchAttachment(args.agentId, args.sessionId, args.attachmentId);
       const error = await shell.openPath(cachePath);
       return error ? { ok: false, error } : { ok: true };
     } catch (error) {

@@ -27,10 +27,9 @@ import {
 } from "../../embodiment";
 import { setLiveVoiceActive } from "../../message-sound";
 
-const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
-const MAX_TOTAL_ATTACHMENT_BYTES = 8 * 1024 * 1024;
-const MAX_VIDEO_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-const MAX_VIDEO_TOTAL_ATTACHMENT_BYTES = 32 * 1024 * 1024;
+const MAX_VOICE_BYTES = 5 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+const MAX_VIDEO_ATTACHMENT_BYTES = 200 * 1024 * 1024;
 const IMAGE_TYPES: Record<string, string> = {
   ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
   ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
@@ -46,6 +45,7 @@ const OFFICE_TYPES: Record<string, string> = {
   ".pdf": "application/pdf",
   ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 };
+const FILE_EXTENSIONS = new Set([".xls", ".doc", ".ppt", ".dwg", ".dxf", ".zip"]);
 const TEXT_EXTENSIONS = new Set([
   ".txt", ".md", ".markdown", ".json", ".jsonl", ".yaml", ".yml", ".toml",
   ".csv", ".tsv", ".xml", ".html", ".htm", ".css", ".js", ".jsx", ".ts",
@@ -57,6 +57,8 @@ const TEXT_EXTENSIONS = new Set([
 interface ChatInputProps {
   onSend: (text: string, artifactReferences?: ChatArtifactReference[]) => void;
   sending: boolean;
+  aborting?: boolean;
+  abortError?: string;
   onAbort: () => void;
   continueTurnId?: string;
   onContinue: (turnId: string) => void;
@@ -65,6 +67,8 @@ interface ChatInputProps {
 export function ChatInput({
   onSend,
   sending,
+  aborting,
+  abortError,
   onAbort,
   continueTurnId,
   onContinue,
@@ -158,7 +162,9 @@ export function ChatInput({
     const sessionId = agentId ? s.activeSessionByAgent[agentId] : null;
     return s.attachmentErrorByConversation[`${agentId}\u0000${sessionId || "new"}`] || "";
   });
-  const pickAttachments = useCoreStore((s) => s.pickAttachments);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const retryUpload = useCoreStore(s => s.retryUpload);
+  const waitingForFiles = attachments.some(item => item.status !== "ready");
   const addAttachments = useCoreStore((s) => s.addAttachments);
   const addArtifactReference = useCoreStore((s) => s.addArtifactReference);
   const removeArtifactReference = useCoreStore((s) => s.removeArtifactReference);
@@ -436,7 +442,7 @@ export function ChatInput({
 
   const handleSend = async () => {
     const text = input.trim();
-    if (!text && attachments.length === 0 && artifactReferences.length === 0) return;
+    if (waitingForFiles || (!text && attachments.length === 0 && artifactReferences.length === 0)) return;
 
     if (
       attachments.length === 0
@@ -521,7 +527,7 @@ export function ChatInput({
 
   const selectArtifactReference = (reference: ChatArtifactReference) => {
     if (!artifactMention) return;
-    if (attachments.length + artifactReferences.length >= 4) {
+    if (attachments.length + artifactReferences.length >= 20) {
       setAttachmentError(t("home.maxAttachments"));
       setDismissedMentionInput(input);
       return;
@@ -532,31 +538,10 @@ export function ChatInput({
     window.requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
-  const handleDrop = async (event: React.DragEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    setDragging(false);
-    if (!connected || sending) return;
-    const files = Array.from(event.dataTransfer.files);
-    if (!files.length) return;
-    if (attachments.length + files.length > 4) {
-      setAttachmentError(t("home.maxAttachments"));
-      return;
-    }
-    const totalSize = attachments.reduce((sum, item) => sum + item.size, 0)
-      + files.reduce((sum, file) => sum + file.size, 0);
-    const hasVideo = attachments.some((item) => item.kind === "video")
-      || files.some((file) => VIDEO_TYPES[fileExtension(file.name)]);
-    const totalLimit = hasVideo
-      ? MAX_VIDEO_TOTAL_ATTACHMENT_BYTES
-      : MAX_TOTAL_ATTACHMENT_BYTES;
-    if (totalSize > totalLimit) {
-      setAttachmentError(t("home.attachmentTotalLimit", { size: totalLimit / 1024 / 1024 }));
-      return;
-    }
+  const addFiles = (files: File[]) => {
+    if (!connected || sending || !files.length) return;
     try {
-      const dropped: ChatAttachment[] = [];
-      for (const file of files) dropped.push(await droppedAttachment(file));
-      addAttachments(dropped);
+      addAttachments(files.map(draftAttachment));
     } catch (error) {
       setAttachmentError(error instanceof Error ? error.message : String(error));
     }
@@ -620,8 +605,8 @@ export function ChatInput({
     blob: Blob,
     agentId: string,
   ) => {
-    if (!blob.size || blob.size > MAX_ATTACHMENT_BYTES) {
-      if (blob.size > MAX_ATTACHMENT_BYTES) showVoiceHint(t("home.voiceTooLarge"));
+    if (!blob.size || blob.size > MAX_VOICE_BYTES) {
+      if (blob.size > MAX_VOICE_BYTES) showVoiceHint(t("home.voiceTooLarge"));
       return;
     }
     pendingVoiceRef.current += 1;
@@ -846,7 +831,7 @@ export function ChatInput({
   }, [listening, toggleVoiceRecording]);
 
   const captureCamera = async () => {
-    if (!connected || sending || mediaBusy || attachments.length >= 4) return;
+    if (!connected || sending || mediaBusy || attachments.length >= 20) return;
     setAttachmentError("");
     setMediaBusy(true);
     let stream: MediaStream | null = null;
@@ -881,17 +866,11 @@ export function ChatInput({
       if (!context) throw new Error(t("home.cameraUnavailable"));
       context.drawImage(video, 0, 0);
       const blob = await canvasToBlob(canvas, "image/jpeg", 0.9);
-      if (blob.size > MAX_ATTACHMENT_BYTES) {
-        throw new Error(t("home.cameraImageTooLarge"));
-      }
-      addAttachments([{
-        id: crypto.randomUUID(),
-        name: `camera-${new Date().toISOString().replace(/[:.]/g, "-")}.jpg`,
-        mimeType: "image/jpeg",
-        size: blob.size,
-        kind: "image",
-        dataBase64: await blobToBase64(blob),
-      }]);
+      if (activeAgentId !== useCoreStore.getState().activeAgentId ||
+          !activeAgentId || activeSessionId !== useCoreStore.getState().activeSessionByAgent[activeAgentId]) return;
+      addFiles([new File([blob], `camera-${new Date().toISOString().replace(/[:.]/g, "-")}.jpg`, {
+        type: "image/jpeg",
+      })]);
     } catch (error) {
       setAttachmentError(
         error instanceof Error ? error.message : t("home.mediaPermissionDenied"),
@@ -925,8 +904,20 @@ export function ChatInput({
         if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
         setDragging(false);
       }}
-      onDrop={(event) => { void handleDrop(event); }}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDragging(false);
+        addFiles(Array.from(event.dataTransfer.files));
+      }}
     >
+      <input ref={fileInput} type="file" hidden multiple
+        accept={[...Object.keys(IMAGE_TYPES), ...Object.keys(VIDEO_TYPES),
+          ...Object.keys(OFFICE_TYPES), ...TEXT_EXTENSIONS, ...FILE_EXTENSIONS].join(",")}
+        onChange={event => {
+          addFiles(Array.from(event.currentTarget.files || []));
+          event.currentTarget.value = "";
+        }}
+      />
       {dragging && <div className="attachment-drop-hint">{t("home.dropToAttach")}</div>}
       {slashMenuOpen && activeAgentId && (
         <SlashInvocationMenu
@@ -971,19 +962,26 @@ export function ChatInput({
         <div className="attachment-preview-list">
           {attachments.map((attachment) => (
             <div className="attachment-preview" key={attachment.id}>
-              {attachment.kind === "image" && attachment.dataBase64 ? (
-                <img
-                  src={`data:${attachment.mimeType};base64,${attachment.dataBase64}`}
-                  alt={attachment.name}
-                />
+              {attachment.kind === "image" ? (
+                <DraftImage file={attachment.file} />
               ) : (
                 <span className="attachment-file-icon">{attachment.name.split(".").pop()?.slice(0, 4).toUpperCase() || "FILE"}</span>
               )}
               <div className="attachment-preview-meta">
                 <span>{attachment.name}</span>
-                <small>{formatFileSize(attachment.size)}</small>
+                <small title={attachment.error}>
+                  {formatFileSize(attachment.size)} · {attachment.status === "ready"
+                    ? t("home.uploadReady") : attachment.status === "failed"
+                      ? t("home.uploadFailed") : `${attachment.progress}%`}
+                </small>
+                {attachment.status === "uploading" && <progress max={100} value={attachment.progress} />}
               </div>
-              <button type="button" onClick={() => removeAttachment(attachment.id)} title={t("home.removeAttachment")}>×</button>
+              {attachment.status === "failed" && (
+                <button type="button" className="upload-retry" onClick={() => retryUpload(attachment.id)}
+                  title={attachment.error}>{t("home.uploadRetry")}</button>
+              )}
+              <button type="button" onClick={() => removeAttachment(attachment.id)}
+                title={t(attachment.status === "uploading" ? "home.cancelUpload" : "home.removeAttachment")}>×</button>
             </div>
           ))}
         </div>
@@ -1010,6 +1008,7 @@ export function ChatInput({
       )}
       {!listening && voiceStatus && <div className="embodiment-media-status">{voiceStatus}</div>}
       {modelError && <div className="chat-model-error">{modelError}</div>}
+      {abortError && <div className="chat-model-error" role="alert">{abortError}</div>}
       {commandStatus && <div className="composer-command-status">{commandStatus}</div>}
       {invocation && (
         <div className="composer-invocation-chip">
@@ -1050,8 +1049,8 @@ export function ChatInput({
             type="button"
             className="chat-input-btn"
             title={t("home.addAttachment")}
-            onClick={() => { void pickAttachments(); }}
-            disabled={!connected || sending}
+            onClick={() => fileInput.current?.click()}
+            disabled={!connected || sending || attachments.length + artifactReferences.length >= 20}
           >
             <Icon name="plus" size={18} />
           </button>
@@ -1077,7 +1076,7 @@ export function ChatInput({
             className="chat-input-btn"
             title={t("home.cameraCapture")}
             onClick={() => { void captureCamera(); }}
-            disabled={!connected || sending || mediaBusy || attachments.length >= 4}
+            disabled={!connected || sending || mediaBusy || attachments.length + artifactReferences.length >= 20}
           >
             <Icon name="camera" size={18} />
           </button>
@@ -1087,8 +1086,8 @@ export function ChatInput({
                 <i aria-hidden="true" />
                 {t("home.processing")}
               </span>
-              <button className="chat-input-abort" onClick={onAbort}>
-                {t("home.abort")}
+              <button className="chat-input-abort" onClick={onAbort} disabled={aborting}>
+                {t(aborting ? "home.aborting" : "home.abort")}
               </button>
             </>
           ) : continueTurnId
@@ -1111,7 +1110,7 @@ export function ChatInput({
                 !input.trim()
                 && attachments.length === 0
                 && artifactReferences.length === 0
-              ) || !connected}
+              ) || !connected || waitingForFiles}
               title={t("home.send")}
             >
               <Icon name="arrow-up" size={16} />
@@ -1138,12 +1137,23 @@ function formatFileSize(size: number): string {
   return `${(size / 1024 / 1024).toFixed(1)} MB`;
 }
 
-async function droppedAttachment(file: File): Promise<ChatAttachment> {
+function DraftImage({ file }: { file: File }) {
+  const [src, setSrc] = useState("");
+  useEffect(() => {
+    const url = URL.createObjectURL(file);
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+  return src ? <img src={src} alt={file.name} /> : null;
+}
+
+function draftAttachment(file: File): ChatAttachment {
   const extension = fileExtension(file.name);
   const imageMime = IMAGE_TYPES[extension];
   const videoMime = VIDEO_TYPES[extension];
   const officeMime = OFFICE_TYPES[extension];
-  if (!imageMime && !videoMime && !officeMime && !TEXT_EXTENSIONS.has(extension)) {
+  const storedFile = FILE_EXTENSIONS.has(extension);
+  if (!imageMime && !videoMime && !officeMime && !storedFile && !TEXT_EXTENSIONS.has(extension)) {
     throw new Error(i18n.t("home.unsupportedFile", { name: file.name }));
   }
   if (file.size === 0) throw new Error(i18n.t("home.emptyFile", { name: file.name }));
@@ -1151,14 +1161,15 @@ async function droppedAttachment(file: File): Promise<ChatAttachment> {
   if (file.size > itemLimit) {
     throw new Error(i18n.t("home.fileTooLarge", { name: file.name, size: itemLimit / 1024 / 1024 }));
   }
-  const dataBase64 = await readFileBase64(file);
   return {
     id: crypto.randomUUID(),
     name: file.name,
-    mimeType: imageMime || videoMime || officeMime || "text/plain",
+    mimeType: imageMime || videoMime || officeMime || (storedFile ? "application/octet-stream" : "text/plain"),
     size: file.size,
-    kind: imageMime ? "image" : videoMime ? "video" : officeMime ? "document" : "text",
-    dataBase64,
+    kind: imageMime ? "image" : videoMime ? "video" : officeMime ? "document" : storedFile ? "file" : "text",
+    file,
+    status: "uploading",
+    progress: 0,
   };
 }
 
@@ -1167,19 +1178,6 @@ function fileExtension(name: string): string {
   return index >= 0 ? name.slice(index).toLowerCase() : "";
 }
 
-function readFileBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error(i18n.t("home.readFileFailed", { name: file.name })));
-    reader.onload = () => {
-      const result = typeof reader.result === "string" ? reader.result : "";
-      const separator = result.indexOf(",");
-      if (separator < 0) reject(new Error(i18n.t("home.readFileFailed", { name: file.name })));
-      else resolve(result.slice(separator + 1));
-    };
-    reader.readAsDataURL(file);
-  });
-}
 
 function blobToBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {

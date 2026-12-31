@@ -108,11 +108,12 @@ export function HomePage({
   const continueTurnId = latestUserMessage?.deliveryStatus === "interrupted"
     ? latestUserMessage.turnId
     : undefined;
-  const sending = useCoreStore((s) => {
+  const run = useCoreStore((s) => {
     const agentId = s.activeAgentId || "";
     const sessionId = agentId ? s.activeSessionByAgent[agentId] : null;
-    return s.sendingByConversation[`${agentId}\u0000${sessionId || "new"}`] || false;
+    return s.sendingByConversation[`${agentId}\u0000${sessionId || "new"}`];
   });
+  const sending = Boolean(run);
   const agentName = useCoreStore((s) => {
     const agentId = s.activeAgentId;
     if (!agentId) return t("home.defaultAgentName");
@@ -983,6 +984,8 @@ export function HomePage({
             <ChatInput
               onSend={sendComposerMessage}
               sending={sending}
+              aborting={run?.aborting}
+              abortError={run?.abortError}
               onAbort={abortMessage}
               continueTurnId={continueTurnId}
               onContinue={(turnId) => { void continueTurn(turnId); }}
@@ -1128,7 +1131,7 @@ function MessageRow({
   const agentSending = useCoreStore((s) => {
     const agentId = s.activeAgentId || "";
     const sessionId = agentId ? s.activeSessionByAgent[agentId] : null;
-    return s.sendingByConversation[`${agentId}\u0000${sessionId || "new"}`] || false;
+    return Boolean(s.sendingByConversation[`${agentId}\u0000${sessionId || "new"}`]);
   });
 
   useEffect(() => () => window.clearTimeout(messageCopyTimerRef.current), []);
@@ -1467,6 +1470,11 @@ function MessageAttachment({
   useEffect(() => {
     setPreviewUrl(attachment.previewUrl || "");
     setError("");
+    if (attachment.file) {
+      const local = URL.createObjectURL(attachment.file);
+      setPreviewUrl(local);
+      return () => URL.revokeObjectURL(local);
+    }
     if (
       (attachment.kind !== "image" && attachment.kind !== "audio")
       || attachment.previewUrl
@@ -1474,6 +1482,7 @@ function MessageAttachment({
       || !sessionId
     ) return;
     let cancelled = false;
+    let objectUrl = "";
     void window.gateway.getAttachment({
       agentId,
       sessionId,
@@ -1490,18 +1499,21 @@ function MessageAttachment({
         return;
       }
       const item = value as Record<string, unknown>;
-      const dataBase64 = typeof item.dataBase64 === "string" ? item.dataBase64 : "";
       const mimeType = typeof item.mimeType === "string" ? item.mimeType : attachment.mimeType;
-      if (!dataBase64) {
+      if (!(item.bytes instanceof Uint8Array) || !item.bytes.byteLength) {
         setError(t("home.emptyAttachment"));
         return;
       }
-      setPreviewUrl(`data:${mimeType};base64,${dataBase64}`);
+      objectUrl = URL.createObjectURL(new Blob([new Uint8Array(item.bytes)], { type: mimeType }));
+      setPreviewUrl(objectUrl);
     }).catch((reason) => {
       if (!cancelled) setError(String(reason));
     });
-    return () => { cancelled = true; };
-  }, [agentId, attachment.id, attachment.kind, attachment.mimeType, attachment.previewUrl, sessionId]);
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [agentId, attachment.id, attachment.kind, attachment.mimeType, attachment.previewUrl, attachment.file, sessionId]);
 
   useEffect(() => () => {
     audioRef.current?.pause();

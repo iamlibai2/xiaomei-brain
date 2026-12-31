@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { produce } from "immer";
 import i18n from "../i18n";
+import { cancelAllUploads, releaseAttachment, uploadAttachment } from "./attachment-upload";
 import type { AgentCreationResult, AgentEntry, AgentLifecycleAction, ChatArtifactReference, ChatAttachment, ChatInvocationSelection, LocalAgentInfo, SessionEntry } from "../types";
 import { playMessageSound } from "../message-sound";
 import { cancelEmbodimentCommand, executeEmbodimentCommand } from "../embodiment/command-registry";
@@ -81,6 +82,16 @@ function responsePhaseForStream(content: string): DisplayMessage["responsePhase"
     : undefined;
 }
 
+function attachmentLimitError(files: ChatAttachment[], references: ChatArtifactReference[]) {
+  if (files.length + references.length > 20) return i18n.t("home.maxAttachments");
+  const all = [...files, ...references];
+  const limit = all.some(item => item.kind === "video") ? 500 : 200;
+  if (all.reduce((total, item) => total + (item.size || 0), 0) > limit * 1024 * 1024) {
+    return i18n.t("home.attachmentTotalLimit", { size: limit });
+  }
+  return "";
+}
+
 function attachmentDraftKey(agentId: string, sessionId: string | null | undefined): string {
   return `${agentId}\u0000${sessionId || "new"}`;
 }
@@ -114,17 +125,40 @@ function readMessagesForSession(
     : state.messagesByConversation[conversationStateKey(agentId, sessionId)] || [];
 }
 
+interface ConversationRun {
+  turnId?: string;
+  aborting?: boolean;
+  abortError?: string;
+}
+
 function setSessionSending(
   state: CoreState,
   agentId: string,
   sessionId: string,
   sending: boolean,
+  turnId?: string,
 ): void {
+  const key = conversationStateKey(agentId, sessionId);
+  const current = state.sendingByConversation[key];
+  // A queued/steering send must not replace the executing turn. A late
+  // completion from a previous turn must not end its successor either.
+  if (!sending && turnId && current?.turnId && current.turnId !== turnId) return;
   touchConversationState(state, agentId, sessionId);
-  state.sendingByConversation[conversationStateKey(agentId, sessionId)] = sending;
+  if (!sending) {
+    delete state.sendingByConversation[key];
+  } else if (!current || (turnId !== undefined && current.turnId !== turnId)) {
+    state.sendingByConversation[key] = { turnId };
+  }
   const prefix = `${agentId}\u0000`;
   state.sendingByAgent[agentId] = Object.entries(state.sendingByConversation)
     .some(([key, value]) => key.startsWith(prefix) && value);
+}
+
+function clearPendingSend(state: CoreState, agentId: string, sessionId: string): void {
+  // A failed follow-up request says nothing about the turn already running.
+  if (!state.sendingByConversation[conversationStateKey(agentId, sessionId)]?.turnId) {
+    setSessionSending(state, agentId, sessionId, false);
+  }
 }
 
 function touchConversationState(state: CoreState, agentId: string, sessionId: string): void {
@@ -148,6 +182,7 @@ function touchConversationState(state: CoreState, agentId: string, sessionId: st
     delete state.messagesByConversation[oldest];
     delete state.draftByConversation[oldest];
     delete state.unreadByConversation[oldest];
+    for (const item of state.attachmentsByConversation[oldest] || []) releaseAttachment(item.id);
     delete state.attachmentsByConversation[oldest];
     delete state.artifactReferencesByConversation[oldest];
     delete state.attachmentErrorByConversation[oldest];
@@ -174,7 +209,7 @@ function displayAttachments(values: unknown): DisplayAttachment[] {
           ? "audio"
           : item.kind === "video"
             ? "video"
-            : "text";
+            : item.kind === "file" ? "file" : "text";
     const rawAnnotation = item.annotation;
     const annotation = rawAnnotation && typeof rawAnnotation === "object" && !Array.isArray(rawAnnotation)
       ? rawAnnotation as Record<string, unknown>
@@ -278,18 +313,6 @@ function upsertArtifact(state: CoreState, agentId: string, artifact: ArtifactSna
 
 function clearAgentStreams(agentId: string): void {
   const prefix = `${agentId}\u0000`;
-  for (const key of Object.keys(_streamingByTurn)) {
-    if (key.startsWith(prefix)) delete _streamingByTurn[key];
-  }
-  for (const key of Object.keys(_streamRenderTimers)) {
-    if (!key.startsWith(prefix)) continue;
-    window.clearTimeout(_streamRenderTimers[key]);
-    delete _streamRenderTimers[key];
-  }
-}
-
-function clearSessionStreams(agentId: string, sessionId: string): void {
-  const prefix = `${agentId}\u0000${sessionId || "legacy"}\u0000`;
   for (const key of Object.keys(_streamingByTurn)) {
     if (key.startsWith(prefix)) delete _streamingByTurn[key];
   }
@@ -752,6 +775,18 @@ function resumeMessages(result: Record<string, unknown> | undefined, sessionId: 
   return [...history, ...inflightMessages];
 }
 
+function restoreConversationRun(
+  state: CoreState,
+  agentId: string,
+  sessionId: string,
+  resume: Record<string, unknown> | undefined,
+): void {
+  const inflight = resume?.inflight as Record<string, unknown> | undefined;
+  const running = resume?.state === "running" || resume?.state === "waiting_user";
+  setSessionSending(state, agentId, sessionId, running,
+    typeof inflight?.turn_id === "string" ? inflight.turn_id : "");
+}
+
 function restoreStreamFromResume(
   agentId: string,
   sessionId: string,
@@ -949,7 +984,8 @@ export interface DisplayAttachment {
   name: string;
   mimeType: string;
   size: number;
-  kind: "image" | "audio" | "video" | "text" | "document";
+  kind: "image" | "audio" | "video" | "text" | "document" | "file";
+  file?: File;
   previewUrl?: string;
   annotation?: {
     selectedText: string;
@@ -1632,7 +1668,7 @@ interface CoreState {
   agentStateByAgent: Record<string, AgentStateSnapshot>;
   speakingByAgent: Record<string, { body: string; startedAt: number }>;
   sendingByAgent: Record<string, boolean>;
-  sendingByConversation: Record<string, boolean>;
+  sendingByConversation: Record<string, ConversationRun | undefined>;
   draftByAgent: Record<string, string>;
   draftByConversation: Record<string, string>;
   attachmentsByConversation: Record<string, ChatAttachment[]>;
@@ -1672,7 +1708,7 @@ interface CoreActions {
     artifactReferences?: ChatArtifactReference[],
     options?: { preserveComposer?: boolean },
   ) => void;
-  pickAttachments: () => Promise<void>;
+  retryUpload: (id: string) => void;
   addAttachments: (attachments: ChatAttachment[]) => void;
   addArtifactReference: (reference: ChatArtifactReference) => void;
   removeArtifactReference: (artifactId: string, sessionId: string) => void;
@@ -1810,7 +1846,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
             delete s.agentStateByAgent[agentId];
             delete s.speakingByAgent[agentId];
             for (const key of Object.keys(s.sendingByConversation)) {
-              if (key.startsWith(`${agentId}\u0000`)) s.sendingByConversation[key] = false;
+              if (key.startsWith(`${agentId}\u0000`)) delete s.sendingByConversation[key];
             }
             s.sendingByAgent[agentId] = false;
           }
@@ -1832,7 +1868,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
             delete s.agentStateByAgent[agent.id];
             delete s.speakingByAgent[agent.id];
             for (const key of Object.keys(s.sendingByConversation)) {
-              if (key.startsWith(`${agent.id}\u0000`)) s.sendingByConversation[key] = false;
+              if (key.startsWith(`${agent.id}\u0000`)) delete s.sendingByConversation[key];
             }
             s.sendingByAgent[agent.id] = false;
           }
@@ -1986,12 +2022,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
           s.historyPaginationByAgent[agentId][sessionId] = pagination;
         }
         if (sessionId) {
-          setSessionSending(
-            s,
-            agentId,
-            sessionId,
-            resume?.state === "running" || resume?.state === "waiting_user",
-          );
+          restoreConversationRun(s, agentId, sessionId, resume);
         }
       }));
       restoreStreamFromResume(agentId, sessionId, resume);
@@ -2073,12 +2104,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
           s.historyPaginationByAgent[agentId][sessionId] = pagination;
         }
         if (sessionId) {
-          setSessionSending(
-            s,
-            agentId,
-            sessionId,
-            resume?.state === "running" || resume?.state === "waiting_user",
-          );
+          restoreConversationRun(s, agentId, sessionId, resume);
         }
       }));
       restoreStreamFromResume(agentId, sessionId, resume);
@@ -2153,6 +2179,11 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
       for (const key of Object.keys(s.draftByConversation)) {
         if (key.startsWith(`${agentId}\u0000`)) delete s.draftByConversation[key];
       }
+      for (const [key, items] of Object.entries(s.attachmentsByConversation)) {
+        if (!key.startsWith(`${agentId}\u0000`)) continue;
+        for (const item of items) releaseAttachment(item.id);
+        delete s.attachmentsByConversation[key];
+      }
       for (const key of Object.keys(s.artifactReferencesByConversation)) {
         if (key.startsWith(`${agentId}\u0000`)) delete s.artifactReferencesByConversation[key];
       }
@@ -2208,6 +2239,12 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
       : (get().attachmentsByConversation[draftKey] || []);
     const invocation = get().invocationByConversation[draftKey];
     if (!text.trim() && attachments.length === 0 && composerReferences.length === 0) return;
+    if (attachments.some(item => item.status !== "ready" || !item.attachmentId)) return;
+    const limitError = attachmentLimitError(attachments, composerReferences);
+    if (limitError) {
+      get().setAttachmentError(limitError);
+      return;
+    }
     const clientRequestId = crypto.randomUUID();
 
     set(produce((s: CoreState) => {
@@ -2219,14 +2256,13 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
         invocation: invocation ? { ...invocation } : undefined,
         attachments: [
           ...attachments.map((attachment) => ({
-          id: attachment.id,
-          name: attachment.name,
-          mimeType: attachment.mimeType,
-          size: attachment.size,
-          kind: attachment.kind,
-          previewUrl: attachment.kind === "image" && attachment.dataBase64
-            ? `data:${attachment.mimeType};base64,${attachment.dataBase64}`
-            : undefined,
+            id: attachment.attachmentId!,
+            name: attachment.name,
+            mimeType: attachment.mimeType,
+            size: attachment.size,
+            kind: attachment.kind,
+            // Preview using the local file until the server commits the message.
+            file: attachment.kind === "image" ? attachment.file : undefined,
           })),
           ...composerReferences.map((reference) => ({
             id: reference.artifactId,
@@ -2275,16 +2311,50 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
       }
     }));
 
+    const failSend = (message: string, reusable = false) => {
+      let restored = false;
+      set(produce((s: CoreState) => {
+        const sessionMessages = messagesForSession(s, agentId, sessionId);
+        const pendingIndex = sessionMessages
+          .findIndex((entry) => entry.id === pendingRequestResponseId(clientRequestId));
+        if (pendingIndex >= 0) sessionMessages.splice(pendingIndex, 1);
+        const userMessage = sessionMessages.find(entry => entry.id === `user-${clientRequestId}`);
+        if (!userMessage) return; // The conversation or account may have changed.
+        userMessage.deliveryStatus = "failed";
+        userMessage.deliveryError = message;
+        if (attachments.length && !s.draftByConversation[draftKey]
+            && !s.attachmentsByConversation[draftKey]?.length
+            && !s.artifactReferencesByConversation[draftKey]?.length && !s.invocationByConversation[draftKey]) {
+          restored = true;
+          s.draftByConversation[draftKey] = text;
+          if (s.activeSessionByAgent[agentId] === sessionId) s.draftByAgent[agentId] = text;
+          s.attachmentsByConversation[draftKey] = attachments.map(item => (
+            reusable ? item : { ...item, attachmentId: undefined, status: "failed", progress: 0, error: message }
+          ));
+          s.artifactReferencesByConversation[draftKey] = composerReferences;
+          if (invocation) s.invocationByConversation[draftKey] = invocation;
+        }
+        sessionMessages.push({
+          id: `send-error-${Date.now()}`, role: "agent", content: `Error: ${message}`, streaming: false,
+        });
+        clearPendingSend(s, agentId, sessionId);
+      }));
+      if (!restored || !reusable) {
+        for (const item of attachments) releaseAttachment(item.id);
+      }
+    };
+
     void window.gateway.sendMessage({
       content: text,
       agentId,
       sessionId,
       clientRequestId,
-      attachments,
+      attachmentRefs: attachments.map(item => item.attachmentId!),
       artifactReferences: composerReferences,
       invocation,
     }).then((res) => {
       if (!res.error && res.result?.accepted !== false) {
+        for (const item of attachments) releaseAttachment(item.id, false);
         set(produce((s: CoreState) => {
           const userMessage = messagesForSession(s, agentId, sessionId)
             .find((message) => message.id === `user-${clientRequestId}`);
@@ -2308,6 +2378,10 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
           const localPendingIndex = messagesForSession(s, agentId, sessionId)
             .findIndex((message) => message.id === localPendingId);
           if (res.result?.status === "steering") {
+            const run = s.sendingByConversation[conversationStateKey(agentId, sessionId)];
+            if (run && !run.turnId && typeof res.result.active_turn_id === "string") {
+              setSessionSending(s, agentId, sessionId, true, res.result.active_turn_id);
+            }
             if (localPendingIndex >= 0) {
               messagesForSession(s, agentId, sessionId).splice(localPendingIndex, 1);
             }
@@ -2361,52 +2435,14 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
         return;
       }
 
-      const message = res.error?.message || "Message was not accepted";
-      set(produce((s: CoreState) => {
-        const sessionMessages = messagesForSession(s, agentId, sessionId);
-        const pendingIndex = sessionMessages
-          .findIndex((entry) => entry.id === pendingRequestResponseId(clientRequestId));
-        if (pendingIndex >= 0) sessionMessages.splice(pendingIndex, 1);
-        const userMessage = sessionMessages
-          .find((entry) => entry.id === `user-${clientRequestId}`);
-        if (userMessage) {
-          userMessage.deliveryStatus = "failed";
-          userMessage.deliveryError = message;
-        }
-        sessionMessages.push({
-          id: `send-error-${Date.now()}`,
-          role: "agent",
-          content: `Error: ${message}`,
-          streaming: false,
-        });
-        setSessionSending(s, agentId, sessionId, false);
-      }));
-    }).catch((error) => {
-      set(produce((s: CoreState) => {
-        const sessionMessages = messagesForSession(s, agentId, sessionId);
-        const pendingIndex = sessionMessages
-          .findIndex((entry) => entry.id === pendingRequestResponseId(clientRequestId));
-        if (pendingIndex >= 0) sessionMessages.splice(pendingIndex, 1);
-        const userMessage = sessionMessages
-          .find((entry) => entry.id === `user-${clientRequestId}`);
-        if (userMessage) {
-          userMessage.deliveryStatus = "failed";
-          userMessage.deliveryError = String(error);
-        }
-        sessionMessages.push({
-          id: `send-error-${Date.now()}`,
-          role: "agent",
-          content: `Error: ${error}`,
-          streaming: false,
-        });
-        setSessionSending(s, agentId, sessionId, false);
-      }));
-    });
+      failSend(res.error?.message || "Message was not accepted", !res.error && res.result?.accepted === false);
+    }).catch((error) => failSend(String(error)));
   },
 
   // Person-scoped data must never survive a Desktop account switch. Agent
   // discovery and lifecycle state are host-scoped and intentionally remain.
   resetIdentityState: () => {
+    cancelAllUploads();
     for (const agentId of Object.keys(get().connectionByAgent)) {
       clearAgentStreams(agentId);
     }
@@ -2448,61 +2484,38 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
     }));
   },
 
-  pickAttachments: async () => {
-    const agentId = get().activeAgentId;
-    if (!agentId) return;
-    const sessionId = get().activeSessionByAgent[agentId];
-    const draftKey = attachmentDraftKey(agentId, sessionId);
-    let result;
-    try {
-      result = await window.gateway.pickAttachments();
-    } catch (error) {
-      set(produce((s: CoreState) => {
-        s.attachmentErrorByConversation[draftKey] = String(error);
-      }));
-      return;
-    }
-    if (result.error) {
-      get().setAttachmentError(result.error);
-      return;
-    }
-    get().addAttachments(result.attachments);
-  },
-
   addAttachments: (attachments) => {
     const agentId = get().activeAgentId;
-    if (!agentId || attachments.length === 0) return;
-    const draftKey = attachmentDraftKey(agentId, get().activeSessionByAgent[agentId]);
+    const sessionId = agentId && get().activeSessionByAgent[agentId];
+    if (!agentId || !sessionId || !attachments.length) return;
+    const key = attachmentDraftKey(agentId, sessionId);
+    const existing = get().attachmentsByConversation[key] || [];
+    const combined = [...existing, ...attachments];
+    const limitError = attachmentLimitError(combined, get().artifactReferencesByConversation[key] || []);
+    if (limitError) {
+      get().setAttachmentError(limitError);
+      return;
+    }
     set(produce((s: CoreState) => {
-      s.attachmentErrorByConversation[draftKey] = "";
-      const existing = s.attachmentsByConversation[draftKey] || [];
-      const references = s.artifactReferencesByConversation[draftKey] || [];
-      const additions = attachments.filter((item) => !existing.some(
-        (current) => current.name === item.name && current.size === item.size,
-      ));
-      if (existing.length + references.length + additions.length > 4) {
-        s.attachmentErrorByConversation[draftKey] = i18n.t("home.maxAttachments");
-        return;
-      }
-      const combined = [...existing, ...additions];
-      const invalidItem = additions.find((item) => item.size > (
-        item.kind === "video" ? 20 * 1024 * 1024 : 5 * 1024 * 1024
-      ));
-      if (invalidItem) {
-        const limit = invalidItem.kind === "video" ? 20 : 5;
-        s.attachmentErrorByConversation[draftKey] = i18n.t("home.fileTooLarge", { name: invalidItem.name, size: limit });
-        return;
-      }
-      const total = combined.reduce((sum, item) => sum + item.size, 0);
-      const totalLimit = combined.some((item) => item.kind === "video")
-        ? 32 * 1024 * 1024
-        : 8 * 1024 * 1024;
-      if (total > totalLimit) {
-        s.attachmentErrorByConversation[draftKey] = i18n.t("home.attachmentTotalLimit", { size: totalLimit / 1024 / 1024 });
-        return;
-      }
-      s.attachmentsByConversation[draftKey] = combined;
+      delete s.attachmentErrorByConversation[key];
+      s.attachmentsByConversation[key] = combined;
     }));
+    for (const item of attachments) get().retryUpload(item.id);
+  },
+
+  retryUpload: (id) => {
+    const agentId = get().activeAgentId;
+    const sessionId = agentId && get().activeSessionByAgent[agentId];
+    if (!agentId || !sessionId) return;
+    const key = attachmentDraftKey(agentId, sessionId);
+    const item = get().attachmentsByConversation[key]?.find(entry => entry.id === id);
+    if (!item || item.status === "ready") return;
+    const update = (fields: Partial<ChatAttachment>) => set(produce((s: CoreState) => {
+      const target = s.attachmentsByConversation[key]?.find(entry => entry.id === id);
+      if (target) Object.assign(target, fields);
+    }));
+    update({ status: "uploading", progress: 0, error: undefined });
+    void uploadAttachment({ agentId, sessionId }, item, update);
   },
 
   addArtifactReference: (reference) => {
@@ -2515,8 +2528,9 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
         item.artifactId === reference.artifactId && item.sessionId === reference.sessionId
       ))) return;
       const attachments = s.attachmentsByConversation[draftKey] || [];
-      if (attachments.length + existing.length >= 4) {
-        s.attachmentErrorByConversation[draftKey] = i18n.t("home.maxAttachments");
+      const limitError = attachmentLimitError(attachments, [...existing, reference]);
+      if (limitError) {
+        s.attachmentErrorByConversation[draftKey] = limitError;
         return;
       }
       touchConversationState(s, agentId, get().activeSessionByAgent[agentId] || "new");
@@ -2552,6 +2566,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
     const agentId = get().activeAgentId;
     if (!agentId) return;
     const draftKey = attachmentDraftKey(agentId, get().activeSessionByAgent[agentId]);
+    releaseAttachment(attachmentId);
     set(produce((s: CoreState) => {
       s.attachmentsByConversation[draftKey] = (s.attachmentsByConversation[draftKey] || [])
         .filter((attachment) => attachment.id !== attachmentId);
@@ -2564,33 +2579,40 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
   abortMessage: async () => {
     const agentId = get().activeAgentId;
     if (!agentId) return;
-    const sessionId = get().activeSessionByAgent[agentId] || "";
-    const activeResponse = [...(get().messagesByAgent[agentId] || [])]
-      .reverse()
-      .find((message) => message.role === "agent"
-        && Boolean(message.turnId)
-        && Boolean(message.streaming || message.responsePhase));
-    const turnId = activeResponse?.turnId || "";
-    if (!sessionId || !turnId) return;
-
-    const res = await window.gateway.abortMessage({ agentId, sessionId, turnId });
-    if (res.error) {
+    const sessionId = get().activeSessionByAgent[agentId];
+    const key = conversationStateKey(agentId, sessionId);
+    const run = get().sendingByConversation[key];
+    if (!sessionId || !run || run.aborting) return;
+    const turnId = run.turnId;
+    if (!turnId) {
       set(produce((s: CoreState) => {
-        if (!s.messagesByAgent[agentId]) s.messagesByAgent[agentId] = [];
-        s.messagesByAgent[agentId].push({
-          id: `abort-error-${Date.now()}`,
-          role: "agent",
-          content: `Error: ${res.error!.message}`,
-          streaming: false,
-        });
+        const pending = s.sendingByConversation[key];
+        if (pending) pending.abortError = i18n.t("home.abortPending");
       }));
       return;
     }
 
-    if (res.result?.aborted === true) {
-      clearSessionStreams(agentId, sessionId);
-      set(produce((s: CoreState) => { setSessionSending(s, agentId, sessionId, false); }));
+    set(produce((s: CoreState) => {
+      const current = s.sendingByConversation[key]!;
+      current.aborting = true;
+      delete current.abortError;
+    }));
+    let error: string;
+    try {
+      const res = await window.gateway.abortMessage({ agentId, sessionId, turnId });
+      // The RPC acknowledges cancellation; message.complete ends the turn
+      // and finalizes its partial text. Never clear another turn's stream.
+      if (res.result?.aborted === true) return;
+      error = res.error?.message || i18n.t("home.abortRejected");
+    } catch {
+      error = i18n.t("home.abortFailed");
     }
+    set(produce((s: CoreState) => {
+      const current = s.sendingByConversation[key];
+      if (current?.turnId !== turnId) return;
+      current.aborting = false;
+      current.abortError = error;
+    }));
   },
 
   continueTurn: async (turnId) => {
@@ -2634,7 +2656,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
           message.deliveryStatus = "failed";
           message.deliveryError = String(error);
         }
-        setSessionSending(s, agentId, sessionId, false);
+        clearPendingSend(s, agentId, sessionId);
       }));
     }
   },
@@ -2675,7 +2697,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
           const original = s.messagesByAgent[agentId]
             .find((message) => message.sourceMessageId === messageId);
           if (original) original.deliveryError = error;
-          setSessionSending(s, agentId, sessionId, false);
+          clearPendingSend(s, agentId, sessionId);
         }));
         return;
       }
@@ -2693,7 +2715,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
         const original = s.messagesByAgent[agentId]
           .find((message) => message.sourceMessageId === messageId);
         if (original) original.deliveryError = String(error);
-        setSessionSending(s, agentId, sessionId, false);
+        clearPendingSend(s, agentId, sessionId);
       }));
     }
   },
@@ -2734,7 +2756,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
         set(produce((s: CoreState) => {
           s.messagesByAgent[agentId] = (s.messagesByAgent[agentId] || [])
             .filter((message) => message.id !== optimisticId);
-          setSessionSending(s, agentId, sessionId, false);
+          clearPendingSend(s, agentId, sessionId);
         }));
         return error;
       }
@@ -2750,7 +2772,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
       set(produce((s: CoreState) => {
         s.messagesByAgent[agentId] = (s.messagesByAgent[agentId] || [])
           .filter((message) => message.id !== optimisticId);
-        setSessionSending(s, agentId, sessionId, false);
+        clearPendingSend(s, agentId, sessionId);
       }));
       return String(error instanceof Error ? error.message : error);
     }
@@ -2970,12 +2992,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
           connection.agentName = (result.agent_name as string) || agent.name;
           connection.error = "";
         }
-        setSessionSending(
-          s,
-          agentId,
-          sessionId,
-          resume?.state === "running" || resume?.state === "waiting_user",
-        );
+        restoreConversationRun(s, agentId, sessionId, resume);
       }));
       restoreStreamFromResume(agentId, sessionId, resume);
     } catch (error) {
@@ -3015,7 +3032,7 @@ export const useCoreStore = create<CoreState & CoreActions>()((set, get) => ({
 
     const response = await window.gateway.deleteSession({ agentId, sessionId });
     if (response.error) return response.error.message || i18n.t("sidebar.sessionDeleteFailed");
-
+    for (const item of get().attachmentsByConversation[conversationKey] || []) releaseAttachment(item.id);
     set(produce((s: CoreState) => {
       s.sessionsByAgent[agentId] = (s.sessionsByAgent[agentId] || [])
         .filter((session) => session.id !== sessionId);
@@ -3849,12 +3866,7 @@ export function initGatewayEvents(): () => void {
           }
         }
         if (sessionId) {
-          setSessionSending(
-            s,
-            agentId,
-            sessionId,
-            resume?.state === "running" || resume?.state === "waiting_user",
-          );
+          restoreConversationRun(s, agentId, sessionId, resume);
         }
       }));
       restoreStreamFromResume(agentId, sessionId, resume);
@@ -3902,7 +3914,7 @@ export function initGatewayEvents(): () => void {
       stream.ref = "";
       stream.id = pendingResponseId(eventTurnId);
       setState(produce((s: CoreState) => {
-        setSessionSending(s, agentId, eventSessionId, true);
+        setSessionSending(s, agentId, eventSessionId, true, eventTurnId);
         const sessionMessages = eventMessages(s);
         const userMessage = [...sessionMessages]
           .reverse()
@@ -4168,6 +4180,10 @@ export function initGatewayEvents(): () => void {
       setState(produce((s: CoreState) => {
         const sessionMessages = eventMessages(s);
         if (sessionMessages.some((message) => message.tool?.id === toolCallId)) return;
+        const run = s.sendingByConversation[conversationStateKey(agentId, eventSessionId)];
+        if (run && !run.turnId && eventTurnId) {
+          setSessionSending(s, agentId, eventSessionId, true, eventTurnId);
+        }
         if (activeStreamId) {
           const activeMessage = sessionMessages
             .find((message) => message.id === activeStreamId);
@@ -4448,7 +4464,7 @@ export function initGatewayEvents(): () => void {
       delete _streamingByTurn[activeStreamKey];
       cancelPendingStreamRender();
       setState(produce((s: CoreState) => {
-        setSessionSending(s, agentId, eventSessionId, false);
+        setSessionSending(s, agentId, eventSessionId, false, eventTurnId);
         const isBackgroundSession = s.activeSessionByAgent[agentId] !== eventSessionId;
         if (completedText && isBackgroundSession) {
           const key = conversationStateKey(agentId, eventSessionId);
@@ -4483,7 +4499,7 @@ export function initGatewayEvents(): () => void {
         eventMessages(s).push({
           id: "err-" + Date.now(), role: "agent", content: `Error: ${err}`, streaming: false,
         });
-        setSessionSending(s, agentId, eventSessionId, false);
+        setSessionSending(s, agentId, eventSessionId, false, eventTurnId);
       }));
       stream.id = null;
       stream.ref = "";

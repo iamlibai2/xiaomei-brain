@@ -38,7 +38,8 @@ class MediaGrant:
 class MediaAccessRegistry:
     """Issue opaque, expiring read grants without exposing host paths."""
 
-    def __init__(self, *, ttl_seconds: int = 2 * 60 * 60) -> None:
+    def __init__(self, *, ttl_seconds: int = 2 * 60 * 60, attachments: bool = False) -> None:
+        self._attachments = attachments
         self._agent_root: Path | None = None
         self._ttl_seconds = max(60, int(ttl_seconds))
         self._grants: dict[str, MediaGrant] = {}
@@ -75,7 +76,10 @@ class MediaAccessRegistry:
         if size <= 0:
             raise MediaAccessError("Media file is empty")
         resolved_mime = str(mime_type or mimetypes.guess_type(resolved.name)[0] or "")
-        if not (resolved_mime.startswith("audio/") or resolved_mime.startswith("video/")):
+        if self._attachments:
+            if relative.parts[:3] != ("workspace", "inputs", "attachments"):
+                raise MediaAccessError("File is not a conversation attachment")
+        elif not (resolved_mime.startswith("audio/") or resolved_mime.startswith("video/")):
             raise MediaAccessError("File is not a supported audio or video resource")
         now = time.time()
         token = secrets.token_urlsafe(32)

@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import sqlite3
 from uuid import uuid4
 
@@ -131,6 +132,28 @@ def preserve(root: Path, data: bytes) -> str:
     temp = path.with_name(f".{uuid4().hex}.tmp")
     try:
         temp.write_bytes(data)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+    return digest
+
+
+def preserve_file(root: Path, source: Path) -> str:
+    """Archive a file without constructing a second in-memory copy."""
+    with source.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    path = blob_path(root, digest)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        with path.open("rb") as stored:
+            if hashlib.file_digest(stored, "sha256").hexdigest() == digest:
+                return digest
+    temp = path.with_name(f".{uuid4().hex}.tmp")
+    try:
+        shutil.copyfile(source, temp)
+        with temp.open("rb") as copy:
+            if hashlib.file_digest(copy, "sha256").hexdigest() != digest:
+                raise ValueError("Source changed while archiving")
         os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)

@@ -63,13 +63,14 @@ class MethodRouter:
             self._connected_sessions,
             capability_provider=self._capabilities,
         )
-        self._chat_methods = ChatMethods(living)
+        self._attachment_methods = AttachmentMethods(living)
+        self.uploads = self._attachment_methods.uploads
+        self._chat_methods = ChatMethods(living, self.uploads)
         self._config_methods = ConfigMethods(living)
         self._capability_methods = CapabilityMethods(living)
         self._embodiment_methods = EmbodimentMethods(living)
         self._execution_environment_methods = ExecutionEnvironmentMethods(living)
         self._session_methods = SessionMethods(living, self._chat_methods.handle_history)
-        self._attachment_methods = AttachmentMethods(living)
         self._interaction_methods = InteractionMethods(living)
         self._invocation_methods = InvocationMethods(living)
         self._memory_methods = MemoryMethods(living, self._identity_contexts)
@@ -187,6 +188,7 @@ class MethodRouter:
             "session.delete": {"session.delete"},
             "search.unified": {"search.query"},
             "message.attachments": {"chat.send", "attachment.get"},
+            "attachment.upload": {"attachment.upload", "attachment.cancel"},
             "embodiment.desktop": {
                 "embodiment.register",
                 "embodiment.unregister",
