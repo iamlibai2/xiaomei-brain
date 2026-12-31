@@ -155,3 +155,4 @@ def stage(conn, owner, meaning: Meaning, content, *, evidence_refs, replaces=Non
             raise ValueError("Dream2 previous version unavailable")
         conn.execute("""INSERT INTO memory_links(source_uid,target_uid,relation,created_at,reason)
                         VALUES (?,?,'supersedes',?,?)""", (columns[0], old[0], now, reason))
+    return cursor.lastrowid

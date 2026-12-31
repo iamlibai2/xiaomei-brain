@@ -14,6 +14,8 @@ from __future__ import annotations
 import contextvars
 import logging
 import time
+
+from xiaomei_brain.memory.recall_trace import observe
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, TYPE_CHECKING
@@ -281,6 +283,8 @@ def refresh_memory_window(
                 similar_user = list(semantic.get("user") or [])
                 similar_user = [m for m in similar_user if m.get("effective_strength", 0) >= 0.0]
                 similar_user.sort(key=lambda m: m.get("score", 0), reverse=True)
+                observe(similar_user, "semantic")
+                observe(similar_user[8:], reason="rank")
                 for m in similar_user[:8]:
                     mid = m.get("id", "")
                     if mid and mid in seen:
@@ -294,6 +298,8 @@ def refresh_memory_window(
                 similar_attn = list(semantic.get("attention") or [])
                 similar_attn = [m for m in similar_attn if m.get("effective_strength", 0) >= 0.0]
                 similar_attn.sort(key=lambda m: m.get("score", 0), reverse=True)
+                observe(similar_attn, "attention")
+                observe(similar_attn[8:], reason="rank")
                 for m in similar_attn[:8]:
                     mid = m.get("id", "")
                     if mid and mid in seen:
@@ -303,6 +309,7 @@ def refresh_memory_window(
                     merged.append(m)
 
             # 与重要记忆合并去重
+            observe(important_memories, "important")
             for m in important_memories:
                 mid = m.get("id", "")
                 if mid and mid in seen:
@@ -351,6 +358,7 @@ def refresh_memory_window(
         except Exception as e:
             logger.warning("[MemoryWindow] 短期记忆召回失败: %s", e)
 
+        observe(short_term_memories, "short", short=True)
         if callable(getattr(type(short_term), "complete_window", None)):
             try:
                 short_term_memories, recalled_memories = short_term.complete_window(
@@ -546,6 +554,10 @@ def refresh_memory_window(
         except Exception as e:
             logger.warning("[MemoryWindow] 今日小结统计失败: %s", e)
 
+    observe(short_term_memories, "window", short=True)
+    observe(recalled_memories, "window")
+    observe(recall_clues, "clue")
+    observe(experience, "experience")
     # ── 统一推入 SelfImage ──────────────────────────────
     si.contribute_memory_window(
         memories={
@@ -606,4 +618,6 @@ def _deduplicate_memories(memories: list[dict], max_per_tag: int = 2) -> list[di
         if count < max_per_tag:
             kept.append(m)
             tag_counts[primary_tag] = count + 1
+        else:
+            observe([m], reason="tagLimit")
     return kept

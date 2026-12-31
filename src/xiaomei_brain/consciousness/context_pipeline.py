@@ -192,11 +192,13 @@ def build_context(
 ) -> list[dict[str, Any]]:
     """Build a turn while attributing every retrieval to its execution scene."""
     from xiaomei_brain.base.vector_trace import vector_trace_context
+    from xiaomei_brain.memory.recall_trace import capture_recall
     with vector_trace_context(
         person_id=str(getattr(agent, "user_id", "") or ""),
         session_id=str(getattr(agent, "session_id", "") or ""),
         turn_id=str(getattr(agent, "turn_id", "") or ""),
-    ):
+    ), capture_recall(getattr(agent, "turn_id", "") and getattr(agent, "user_id", "")
+                      and getattr(agent, "session_id", "")):
         return _build_context_impl(
             agent,
             user_input,
@@ -436,6 +438,8 @@ def _build_context_impl(
             self_image, mode=mode, user_input=user_input, profile=profile, memory_rows=shown,
         )
         agent.current_memory_references = build_memory_references(shown, limit=len(shown))
+        from xiaomei_brain.memory.recall_trace import observe
+        observe(shown, shown=True)
         consciousness_ms = round((_time.perf_counter() - consciousness_started) * 1000)
         execution_wait_started = _time.perf_counter()
         try:
@@ -520,6 +524,11 @@ def _build_context_impl(
         round((_time.perf_counter() - pipeline_started) * 1000),
     )
 
+    if self_image is not None:
+        from xiaomei_brain.memory.recall_trace import publish_recall
+        publish_recall(self_image, mode=mode, memory_ms=memory_ms, execution_ms=execution_ms,
+                       execution_wait_ms=execution_wait_ms,
+                       ready_ms=round((_time.perf_counter() - pipeline_started) * 1000))
     # 8. 返回最终消息列表
     if system_content:
         return [{"role": "system", "content": system_content}] + agent.messages

@@ -92,7 +92,7 @@ export function ExecutionAnalysisPanel({ onClose }: { onClose: () => void }) {
   );
 }
 
-function TurnExecution({ turn }: { turn: ExecutionTurn }) {
+export function TurnExecution({ turn }: { turn: ExecutionTurn }) {
   const { t } = useTranslation();
   const orderedRecords = orderExecutionRecords(turn.records);
   const firstRecord = orderedRecords.find((record) => executionStepOf(record) === 0)
@@ -190,7 +190,7 @@ function ToolGroup({ label, values }: { label: string; values: string[] }) { ret
 function ChipList({ values, empty, emphasis = false }: { values: string[]; empty: string; emphasis?: boolean }) { return values.length ? <div className={`execution-analysis-chips${emphasis ? " is-emphasis" : ""}`}>{values.map((value) => <code key={value}>{value}</code>)}</div> : <p className="execution-analysis-muted">{empty}</p>; }
 function executionStepOf(record: ModelTraceSummary): number { const value = record.execution_selection?.step ?? record.execution_selection?.tools?.step; return typeof value === "number" && Number.isFinite(value) ? value : -1; }
 function orderExecutionRecords(records: ModelTraceSummary[]): ModelTraceSummary[] { return [...records].sort((left, right) => { const stepDifference = executionStepOf(left) - executionStepOf(right); return stepDifference || left.created_at - right.created_at; }); }
-function groupByTurn(records: ModelTraceSummary[]): ExecutionTurn[] { const groups = new Map<string, ExecutionTurn>(); records.forEach((record) => { const id = record.turn_id || record.id; const group = groups.get(id) || { id, prompt: record.prompt_preview || "", createdAt: record.created_at, status: record.status, records: [] }; group.records.push(record); group.prompt ||= record.prompt_preview || ""; group.createdAt = Math.min(group.createdAt, record.created_at); if (record.status === "running" || (record.status === "failed" && group.status !== "running")) group.status = record.status; groups.set(id, group); }); return [...groups.values()]; }
+export function groupByTurn(records: ModelTraceSummary[]): ExecutionTurn[] { const groups = new Map<string, ExecutionTurn>(); records.forEach((record) => { const id = record.turn_id || record.id; const group = groups.get(id) || { id, prompt: record.prompt_preview || "", createdAt: record.created_at, status: record.status, records: [] }; group.records.push(record); group.prompt ||= record.prompt_preview || ""; group.createdAt = Math.min(group.createdAt, record.created_at); if (record.status === "running" || (record.status === "failed" && group.status !== "running")) group.status = record.status; groups.set(id, group); }); return [...groups.values()]; }
 function unique(values: string[]): string[] { return [...new Set(values.filter(Boolean))]; }
 function uniqueSkills(values: NonNullable<ExecutionSelection["skills"]>): NonNullable<ExecutionSelection["skills"]> { const result = new Map<string, NonNullable<ExecutionSelection["skills"]>[number]>(); values.forEach((item) => { if (item.name && !result.has(item.name)) result.set(item.name, item); }); return [...result.values()]; }
 function fieldOf(value: Record<string, unknown> | null | undefined, key: string): string { const result = value?.[key]; return typeof result === "string" ? result : ""; }

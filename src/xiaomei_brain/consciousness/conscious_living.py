@@ -2055,7 +2055,9 @@ class ConsciousLiving(Living):
                 logger.exception("[ConsciousLiving] Failed to start Dream Activity")
 
         try:
-            report = self._dream_engine.run()
+            from .dream.diagnostics import observe_sleep
+            with observe_sleep(dream_activity_id, getattr(self, "model_trace_store", None)):
+                report = self._dream_engine.run()
             if report.memories_consolidated or getattr(report, "memories_expired", 0):
                 event_hub = getattr(self, "_event_hub", None)
                 if event_hub is not None:

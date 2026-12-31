@@ -10,7 +10,7 @@ from ...memory.evidence import memory_ref
 from ...memory.experience import Experience, ExperienceMemory
 from ...memory.review import TurnBatchMemoryReviewer
 from ...memory.scope import MemoryScope
-from .diagnostics import detail
+from .diagnostics import committed, detail
 from .materials import _MESSAGES, collect_sources
 
 _PROMPT = """回看自己做事的过程，想想下次在什么条件下可以做得更好。
@@ -168,6 +168,7 @@ class DreamExperience:
                 metrics["duplicates"] += 1
                 continue
             mid = self.memory.store_experience(exp, user_id=owner.id, evidence_refs=tuple(links[k] for k in refs))
+            committed(owner.id, memory_ref(mid))
             detail(f"新增经验记忆 [{memory_ref(mid)}] · {owner.id}", exp.to_text())
             seen.add(key)
             metrics["written"] += 1

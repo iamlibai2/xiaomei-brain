@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from .diagnostics import detail
+from .diagnostics import detail, failure
 from .dream0 import Dream0Report, DreamStageResult
 from .emotion_processor import EmotionProcessor
 from .experience import DreamExperience
@@ -68,6 +68,7 @@ class Dream1:
                     metrics=metrics,
                 ))
             except Exception as exc:
+                failure(stage, exc)
                 logger.exception("[Dream1] evidence exploration failed")
                 report.stages.append(DreamStageResult(
                     stage, title, "failed", f"本轮{title}未完成", error=type(exc).__name__,
@@ -94,6 +95,7 @@ class Dream1:
                 metrics=metrics,
             ))
         except Exception as exc:
+            failure("experience", exc)
             logger.warning("[Dream1] experience reflection failed: %s", type(exc).__name__)
             report.stages.append(DreamStageResult(
                 "experience", "经验提炼", "failed", "经验提炼未完成", error=type(exc).__name__,
@@ -138,6 +140,7 @@ class Dream1:
                 metrics={"characters": len(result.full_report)},
             ))
         except Exception as exc:
+            failure("dream1", exc)
             logger.exception("[Dream1] synthesis failed")
             report.stages.append(DreamStageResult(
                 "dream1", title, "failed", str(exc) or exc.__class__.__name__, error=str(exc),
@@ -168,6 +171,7 @@ class Dream1:
                 metrics={"patterns": len(patterns)},
             ))
         except Exception as exc:
+            failure("patterns", exc)
             logger.exception("[Dream1] pattern extraction failed")
             report.stages.append(DreamStageResult(
                 "patterns", title, "failed", str(exc) or exc.__class__.__name__, error=str(exc),
@@ -233,4 +237,5 @@ class Dream1:
                 user_id="global",
             )
         except Exception as exc:
+            failure("narratives", exc)
             logger.debug("[Dream1] store narrative failed: %s", exc)

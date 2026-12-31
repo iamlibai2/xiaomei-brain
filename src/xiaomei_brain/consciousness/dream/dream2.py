@@ -25,7 +25,7 @@ from ...memory.scope import MemoryScope
 from ...memory.short_term import ShortTermMemoryStore
 from ...tools.builtin.memory_search import create_memory_search_tools
 from ...tools.registry import ToolRegistry
-from .diagnostics import detail
+from .diagnostics import committed, detail, focus as observe_focus, lookup
 from .materials import _MESSAGES
 from .priority import PendingOwner, choose_owner, ensure_rotation, record_visit
 
@@ -523,9 +523,8 @@ def _stage(conn, owner, item):
         return False
     meaning = Meaning("belief", "inferred", obj["name"], item["aspect"].strip(), item["state"],
                       item["subject_id"], belief_level="synthesis")
-    synthesis.stage(conn, owner, meaning, content, evidence_refs=item["supports"],
-                    replaces=item.get("replaces"), reason=item.get("reason"))
-    return True
+    return synthesis.stage(conn, owner, meaning, content, evidence_refs=item["supports"],
+                           replaces=item.get("replaces"), reason=item.get("reason"))
 
 
 class Dream2:
@@ -580,14 +579,16 @@ class Dream2:
                 raise ValueError("Dream2 previous understanding changed during exploration")
             for item in report.candidates:
                 links = [originals[ref][0] for ref in item["supports"]]
-                if _stage(conn, owner, dict(item, supports=links)):
-                    written.append(item)
+                mid = _stage(conn, owner, dict(item, supports=links))
+                if mid:
+                    written.append((mid, item))
             # A rejected revision must not consume the underlying evidence.
             if not report.rejected:
                 self._advance(conn, owner, rows, sid, report, started)
                 record_visit(conn, "dream2", owner.id, cutoff)
         # Only display committed changes, including a partial batch.
-        for item in written:
+        for mid, item in written:
+            committed(owner.id, f"m0:{mid}")
             old = item.get("replaces", "")
             label = "修正" if old else "新增"
             state = "待核实" if item["state"] == "pending" else "推断"
@@ -674,6 +675,7 @@ class Dream2:
             if focus is None:
                 return report
             report.subject_id = focus["id"]
+            observe_focus(owner.id, report.subject_id)
             detail("Dream2 · 本次深入回忆", f"{focus['name']} [{focus['id']}] · {owner.id}")
             if report.tokens >= self.token_budget:
                 raise ValueError("Dream2 exploration budget exhausted during selection")
@@ -724,6 +726,7 @@ class Dream2:
                 refs = _citations(name, result)
                 seen.update(refs)
                 report.exploration.append(dict(tool=name, arguments=arguments, sources=sorted(refs)))
+                lookup(name, refs)
 
             def starting(index, call_id, name, arguments):
                 if name == "history_read" and isinstance(arguments, dict):

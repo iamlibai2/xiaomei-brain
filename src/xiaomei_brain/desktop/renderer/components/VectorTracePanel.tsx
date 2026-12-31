@@ -109,7 +109,7 @@ export function VectorTracePanel({ onClose }: { onClose: () => void }) {
   </section>;
 }
 
-function TraceDetail({ trace }: { trace: VectorTraceRecord }) {
+export function TraceDetail({ trace }: { trace: VectorTraceRecord }) {
   const { t } = useTranslation();
   const metadata = trace.metadata || {};
   return <>

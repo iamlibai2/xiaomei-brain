@@ -8,6 +8,8 @@ from typing import Any
 from xiaomei_brain.people.challenge import ChallengeManager
 
 from .method_registry import MethodRegistry
+from .methods.turn_analysis import TurnAnalysisMethods
+from .methods.memory_analysis import MemoryAnalysisMethods
 from .methods import (
     ActivityMethods,
     AgentStateMethods,
@@ -118,6 +120,8 @@ class MethodRouter:
             self._memory_methods,
             self._model_methods,
             self._model_trace_methods,
+            TurnAnalysisMethods(living, self._identity_contexts),
+            MemoryAnalysisMethods(living, self._identity_contexts),
             self._media_service_methods,
             self._tool_service_methods,
             self._usage_methods,
@@ -246,6 +250,9 @@ class MethodRouter:
             "brain.read": {"brain.get", "brain.watch", "brain.unwatch"},
             "usage.read": {"usage.summary", "usage.list"},
             "model.trace.read": {"model.trace.list", "model.trace.get"},
+            "analysis.memory": {"analysis.memory"},
+            "analysis.turn": {"analysis.turn", "analysis.trace", "analysis.mark.list",
+                              "analysis.mark.save", "analysis.mark.delete"},
             "model.trace.manage": {"model.trace.clear"},
             "vector.trace.read": {"vector.trace.list"},
             "vector.trace.manage": {"vector.trace.clear"},

@@ -11,7 +11,6 @@ export function PromptAnalysisPanel({ onClose }: { onClose: () => void }) {
   const activeSessionId = useCoreStore((state) => state.activeSessionByAgent[state.activeAgentId || ""] || "");
   const [records, setRecords] = useState<ModelTraceSummary[]>([]);
   const [selectedTraceId, setSelectedTraceId] = useState("");
-  const [selectedSectionKey, setSelectedSectionKey] = useState("");
   const [trace, setTrace] = useState<ModelTraceRecord | null>(null);
   const [sessionOnly, setSessionOnly] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -63,19 +62,6 @@ export function PromptAnalysisPanel({ onClose }: { onClose: () => void }) {
   }, [records, selectedTraceId]);
   useEffect(() => { void loadTrace(selectedTraceId); }, [loadTrace, selectedTraceId]);
 
-  const sections = trace?.prompt_analysis?.sections || [];
-  useEffect(() => {
-    if (!sections.length) setSelectedSectionKey("");
-    else if (!sections.some((section) => section.key === selectedSectionKey)) setSelectedSectionKey(sections[0].key);
-  }, [sections, selectedSectionKey]);
-  useEffect(() => { setTextExpanded(false); }, [selectedSectionKey, selectedTraceId]);
-  const selectedSection = sections.find((section) => section.key === selectedSectionKey) || null;
-  const analysis = trace?.prompt_analysis;
-  const conditionalCount = useMemo(
-    () => sections.filter((section) => section.present && section.injection === "conditional").length,
-    [sections],
-  );
-
   return (
     <section className="prompt-analysis" aria-label={t("promptAnalysis.title")}>
       <header className="prompt-analysis-header">
@@ -115,36 +101,58 @@ export function PromptAnalysisPanel({ onClose }: { onClose: () => void }) {
             </button>
           ))}
         </aside>
-        <nav className="prompt-analysis-sections">
-          <div className="prompt-analysis-column-title">{t("promptAnalysis.sections")}</div>
-          {detailLoading ? <Empty text={t("common.loading")} /> : null}
-          {!detailLoading && analysis ? (
-            <div className="prompt-analysis-summary">
-              <strong>{formatTokens(analysis.system_tokens)}</strong>
-              <span>{t("promptAnalysis.estimatedTokens")}</span>
-              <em className={deltaClass(analysis.delta_tokens)}>{formatDelta(analysis.delta_tokens)}</em>
-            </div>
-          ) : null}
-          {!detailLoading && sections.map((section) => (
-            <button
-              key={section.key}
-              type="button"
-              className={`${section.key === selectedSectionKey ? "active " : ""}change-${section.change}${section.present ? "" : " removed"}`}
-              aria-pressed={section.key === selectedSectionKey}
-              onClick={() => setSelectedSectionKey(section.key)}
-            >
-              <span><strong>{sectionLabel(section, t)}</strong><em>{t(`promptAnalysis.change.${section.change}`)}</em></span>
-              <small><b>{formatTokens(section.tokens)}</b><i>{section.percentage.toFixed(1)}%</i><u className={deltaClass(section.delta_tokens)}>{formatDelta(section.delta_tokens)}</u></small>
-            </button>
-          ))}
-        </nav>
-        <main className="prompt-analysis-detail">
-          {!selectedSection ? <Empty text={t("promptAnalysis.selectHint")} /> : (
-            <SectionDetail section={selectedSection} textExpanded={textExpanded} onTextExpandedChange={setTextExpanded} />
-          )}
-        </main>
+        <PromptTraceDetail trace={trace} detailLoading={detailLoading} textExpanded={textExpanded} setTextExpanded={setTextExpanded} />
       </div>
     </section>
+  );
+}
+
+export function PromptTraceDetail({ trace, detailLoading = false, textExpanded, setTextExpanded }: {
+  trace: ModelTraceRecord | null; detailLoading?: boolean; textExpanded: boolean; setTextExpanded: (value: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const [selectedSectionKey, setSelectedSectionKey] = useState("");
+  const selectedTraceId = trace?.id;
+  const sections = trace?.prompt_analysis?.sections || [];
+  useEffect(() => {
+    if (!sections.length) setSelectedSectionKey("");
+    else if (!sections.some((section) => section.key === selectedSectionKey)) setSelectedSectionKey(sections[0].key);
+  }, [sections, selectedSectionKey]);
+  useEffect(() => { setTextExpanded(false); }, [selectedSectionKey, selectedTraceId, setTextExpanded]);
+  const selectedSection = sections.find((section) => section.key === selectedSectionKey) || null;
+  const analysis = trace?.prompt_analysis;
+
+  return (
+    <>
+      <nav className="prompt-analysis-sections">
+        <div className="prompt-analysis-column-title">{t("promptAnalysis.sections")}</div>
+        {detailLoading ? <Empty text={t("common.loading")} /> : null}
+        {!detailLoading && analysis ? (
+          <div className="prompt-analysis-summary">
+            <strong>{formatTokens(analysis.system_tokens)}</strong>
+            <span>{t("promptAnalysis.estimatedTokens")}</span>
+            <em className={deltaClass(analysis.delta_tokens)}>{formatDelta(analysis.delta_tokens)}</em>
+          </div>
+        ) : null}
+        {!detailLoading && sections.map((section) => (
+          <button
+            key={section.key}
+            type="button"
+            className={`${section.key === selectedSectionKey ? "active " : ""}change-${section.change}${section.present ? "" : " removed"}`}
+            aria-pressed={section.key === selectedSectionKey}
+            onClick={() => setSelectedSectionKey(section.key)}
+          >
+            <span><strong>{sectionLabel(section, t)}</strong><em>{t(`promptAnalysis.change.${section.change}`)}</em></span>
+            <small><b>{formatTokens(section.tokens)}</b><i>{section.percentage.toFixed(1)}%</i><u className={deltaClass(section.delta_tokens)}>{formatDelta(section.delta_tokens)}</u></small>
+          </button>
+        ))}
+      </nav>
+      <main className="prompt-analysis-detail">
+        {!selectedSection ? <Empty text={t("promptAnalysis.selectHint")} /> : (
+          <SectionDetail section={selectedSection} textExpanded={textExpanded} onTextExpandedChange={setTextExpanded} />
+        )}
+      </main>
+    </>
   );
 }
 

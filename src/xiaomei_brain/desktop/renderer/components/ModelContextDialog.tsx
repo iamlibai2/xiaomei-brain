@@ -31,9 +31,6 @@ export function ModelContextDialog({ onClose, embedded = false }: { onClose: () 
   const [error, setError] = useState("");
   const [sessionOnly, setSessionOnly] = useState(true);
   const [category, setCategory] = useState("");
-  const [detailTab, setDetailTab] = useState<DetailTab>("overview");
-  const [query, setQuery] = useState("");
-  const [roleFilter, setRoleFilter] = useState<RoleFilter>("all");
   const { summary: tokenUsageSummary } = useTokenUsage(
     activeAgentId,
     activeSessionId,
@@ -195,27 +192,7 @@ export function ModelContextDialog({ onClose, embedded = false }: { onClose: () 
             {detailLoading && !selected ? <div className="model-trace-empty">{t("common.loading")}</div> : null}
             {!detailLoading && !selected ? <div className="model-trace-empty">{t("modelTrace.selectHint")}</div> : null}
             {selected ? (
-              <>
-                <TraceHeader trace={selected} group={selectedGroup} t={t} />
-                <nav className="model-trace-detail-tabs">
-                  {(["overview", "messages", "tools", "response", "raw"] as DetailTab[]).map((tab) => (
-                    <button key={tab} className={detailTab === tab ? "active" : ""} onClick={() => setDetailTab(tab)}>
-                      {t(`modelTrace.tab.${tab}`)}
-                      {tab === "messages" ? <span>{t("modelTrace.messageCount", { count: getMessages(selected).length })}</span> : null}
-                      {tab === "tools" ? <span>{t("modelTrace.toolDefinitionCount", { count: getTools(selected).length })}</span> : null}
-                    </button>
-                  ))}
-                </nav>
-                <div className={`model-trace-tab-content${detailLoading ? " is-refreshing" : ""}`}>
-                  {detailTab === "overview" ? <Overview trace={selected} t={t} /> : null}
-                  {detailTab === "messages" ? (
-                    <MessagesView trace={selected} query={query} setQuery={setQuery} roleFilter={roleFilter} setRoleFilter={setRoleFilter} t={t} />
-                  ) : null}
-                  {detailTab === "tools" ? <ToolsView trace={selected} query={query} setQuery={setQuery} t={t} /> : null}
-                  {detailTab === "response" ? <ResponseView trace={selected} t={t} /> : null}
-                  {detailTab === "raw" ? <JsonBlock value={selected} /> : null}
-                </div>
-              </>
+              <ModelTraceDetail selected={selected} selectedGroup={selectedGroup} detailLoading={detailLoading} />
             ) : null}
           </main>
         </div>
@@ -223,6 +200,38 @@ export function ModelContextDialog({ onClose, embedded = false }: { onClose: () 
   );
   if (embedded) return content;
   return <div className="model-trace-backdrop" onMouseDown={onClose}>{content}</div>;
+}
+
+export function ModelTraceDetail({ selected, selectedGroup, detailLoading = false }: {
+  selected: ModelTraceRecord; selectedGroup: TurnGroup | null; detailLoading?: boolean;
+}) {
+  const { t } = useTranslation();
+  const [detailTab, setDetailTab] = useState<DetailTab>("overview");
+  const [query, setQuery] = useState("");
+  const [roleFilter, setRoleFilter] = useState<RoleFilter>("all");
+  return (
+    <>
+      <TraceHeader trace={selected} group={selectedGroup} t={t} />
+      <nav className="model-trace-detail-tabs">
+        {(["overview", "messages", "tools", "response", "raw"] as DetailTab[]).map((tab) => (
+          <button key={tab} className={detailTab === tab ? "active" : ""} onClick={() => setDetailTab(tab)}>
+            {t(`modelTrace.tab.${tab}`)}
+            {tab === "messages" ? <span>{t("modelTrace.messageCount", { count: getMessages(selected).length })}</span> : null}
+            {tab === "tools" ? <span>{t("modelTrace.toolDefinitionCount", { count: getTools(selected).length })}</span> : null}
+          </button>
+        ))}
+      </nav>
+      <div className={`model-trace-tab-content${detailLoading ? " is-refreshing" : ""}`}>
+        {detailTab === "overview" ? <Overview trace={selected} t={t} /> : null}
+        {detailTab === "messages" ? (
+          <MessagesView trace={selected} query={query} setQuery={setQuery} roleFilter={roleFilter} setRoleFilter={setRoleFilter} t={t} />
+        ) : null}
+        {detailTab === "tools" ? <ToolsView trace={selected} query={query} setQuery={setQuery} t={t} /> : null}
+        {detailTab === "response" ? <ResponseView trace={selected} t={t} /> : null}
+        {detailTab === "raw" ? <JsonBlock value={selected} /> : null}
+      </div>
+    </>
+  );
 }
 
 function TraceHeader({ trace, group, t }: { trace: ModelTraceRecord; group: TurnGroup | null; t: Translate }) {
@@ -417,7 +426,7 @@ function JsonBlock({ value }: { value: unknown }) {
   return <pre className="model-trace-json">{JSON.stringify(value, null, 2)}</pre>;
 }
 
-function groupByTurn(records: ModelTraceSummary[]): TurnGroup[] {
+export function groupByTurn(records: ModelTraceSummary[]): TurnGroup[] {
   const groups = new Map<string, TurnGroup>();
   records.forEach((record) => {
     const id = record.turn_id || record.id;
@@ -498,4 +507,4 @@ function formatLatency(value: number): string {
   return value >= 1000 ? `${(value / 1000).toFixed(1)}s` : `${Math.round(value)}ms`;
 }
 
-type Translate = (key: string, options?: Record<string, unknown> | string) => string;
+type Translate = import("i18next").TFunction;

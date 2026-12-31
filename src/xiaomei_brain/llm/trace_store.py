@@ -146,6 +146,8 @@ class ModelTraceStore:
         self,
         *,
         session_id: str = "",
+        person_id: str = "",
+        turn_id: str = "",
         category: str = "",
         limit: int = 100,
         offset: int = 0,
@@ -158,6 +160,10 @@ class ModelTraceStore:
                 if not record:
                     continue
                 if session_id and record.get("session_id") != session_id:
+                    continue
+                if person_id and record.get("person_id") != person_id:
+                    continue
+                if turn_id and record.get("turn_id") != turn_id:
                     continue
                 if category and record.get("category") != category:
                     continue

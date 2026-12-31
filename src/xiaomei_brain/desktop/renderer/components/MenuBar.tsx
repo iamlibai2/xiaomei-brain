@@ -71,6 +71,27 @@ export function MenuBar({ windowOnly = false }: { windowOnly?: boolean }) {
         label: t("menu.analysis"),
         children: [
           {
+            label: t("turnAnalysis.title"),
+            action: () => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis")),
+            disabled: !activeAgent,
+          },
+          {
+            label: t("turnAnalysis.memory"),
+            action: () => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { tab: "memory" } })),
+            disabled: !activeAgent,
+          },
+          {
+            label: t("turnAnalysis.marks"),
+            action: () => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { tab: "marks" } })),
+            disabled: !activeAgent,
+          },
+          ...(["timeline", "objects", "dreams"] as const).map(view => ({
+            label: t(`memoryAnalysis.${view}`),
+            action: () => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { insight: view } })),
+            disabled: !activeAgent,
+          })),
+          { separator: true, label: "" },
+          {
             label: t("menu.tokenUsage"),
             action: () => setUsageOpen(true),
             disabled: !activeAgent,

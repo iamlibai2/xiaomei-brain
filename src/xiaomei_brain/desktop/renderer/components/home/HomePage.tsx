@@ -946,6 +946,7 @@ export function HomePage({
                         agentName={agentName || t("home.defaultAgentName")}
                         showAgentHeader={showAgentHeader}
                         highlighted={focusedSearchMessageId === m.id}
+                        analysisTurn={turnId && finalAgentMessageByTurn.get(turnId) === m.id ? turnId : undefined}
                         turnUsage={turnId && finalAgentMessageByTurn.get(turnId) === m.id
                           ? turnUsageById.get(turnId)
                           : undefined}
@@ -1093,6 +1094,7 @@ function MessageRow({
   agentName,
   showAgentHeader,
   highlighted,
+  analysisTurn,
   turnUsage,
   contextPressure,
   onShowArtifact,
@@ -1104,6 +1106,7 @@ function MessageRow({
   agentName: string;
   showAgentHeader: boolean;
   highlighted: boolean;
+  analysisTurn?: string;
   turnUsage?: TokenUsageTurn;
   contextPressure?: ContextTokenPressure;
   onShowArtifact: (artifactId: string, sessionId: string) => void;
@@ -1353,9 +1356,20 @@ function MessageRow({
           streaming={message.streaming}
         />
       </div>
-      {(!message.streaming && (turnUsage || contextPressure?.available))
+      {(!message.streaming && (analysisTurn || turnUsage || contextPressure?.available))
         || (message.memoryReferences && message.memoryReferences.length > 0) ? (
         <div className="message-hover-metadata">
+          {!message.streaming && analysisTurn && (
+            <span className="turn-links">
+              <button type="button" onClick={() => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { turnId: analysisTurn } }))}>
+                <Icon name="chart-bar" size={14} />{t("turnAnalysis.title")}
+              </button>
+              <button type="button" title={t("turnAnalysis.mark")} aria-label={t("turnAnalysis.mark")}
+                onClick={() => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { turnId: analysisTurn, edit: true } }))}>
+                <Icon name="flag" size={14} />
+              </button>
+            </span>
+          )}
           {turnUsage && !message.streaming && (
             <div
               className="message-token-usage"

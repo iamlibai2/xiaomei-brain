@@ -15,6 +15,8 @@ import "./styles/model-trace.css";
 import "./styles/execution-analysis.css";
 import "./styles/prompt-analysis.css";
 import "./styles/vector-trace.css";
+import "./styles/turn-analysis.css";
+import "./styles/memory-analysis.css";
 import "./styles/context-control.css";
 import "./styles/brain.css";
 import "./styles/sidebar.css";

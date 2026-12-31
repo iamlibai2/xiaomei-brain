@@ -842,6 +842,14 @@ export interface GatewayBridge {
     limit?: number;
     offset?: number;
   }): Promise<JsonRpcResponse>;
+  memoryAnalysis(args: {
+    agentId: string; view: string; ref?: string; query?: string; page?: number;
+  }): Promise<JsonRpcResponse>;
+  turnAnalysis(args: {
+    agentId: string;
+    action: "turn" | "trace" | "mark.save" | "mark.list" | "mark.delete";
+    sessionId?: string; turnId?: string; traceId?: string; markId?: string; note?: string;
+  }): Promise<JsonRpcResponse>;
   listModelTraces(args: {
     agentId: string;
     sessionId?: string;

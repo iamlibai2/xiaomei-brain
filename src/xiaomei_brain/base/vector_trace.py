@@ -142,6 +142,8 @@ class VectorTraceStore:
         self,
         *,
         session_id: str = "",
+        person_id: str = "",
+        turn_id: str = "",
         source: str = "",
         phase: str = "",
         limit: int = 200,
@@ -154,6 +156,11 @@ class VectorTraceStore:
         filtered = [
             item for item in records
             if (not session_id or item.get("session_id") == session_id)
+            and (not person_id or item.get("person_id") == person_id)
+            and (not turn_id or item.get("turn_id") == turn_id)
+            # Context observations are not vector searches. Only the scoped
+            # turn inspector may read them, never the general trace dashboard.
+            and (item.get("source") != "memory.window" or (person_id and session_id and turn_id))
             and (not source or item.get("source") == source)
             and (not phase or item.get("phase") == phase)
         ]

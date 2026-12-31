@@ -1647,6 +1647,31 @@ export function registerIpcHandlers(
     });
   });
 
+  ipcMain.handle("gateway:memoryAnalysis", async (_event, args: {
+    agentId: string; view: string; ref?: string; query?: string; page?: number;
+  }) => {
+    const client = getClient(args.agentId);
+    if (!client) return { error: { code: -32099, message: `Agent ${args.agentId} not connected` } };
+    return client.rpc("analysis.memory", {
+      view: args.view, ref: args.ref, query: args.query, page: args.page,
+    });
+  });
+
+  ipcMain.handle("gateway:turnAnalysis", async (_event, args: {
+    agentId: string; action: string; sessionId?: string; turnId?: string;
+    traceId?: string; markId?: string; note?: string;
+  }) => {
+    const client = getClient(args.agentId);
+    if (!client) return { error: { code: -32099, message: `Agent ${args.agentId} not connected` } };
+    if (!["turn", "trace", "mark.list", "mark.save", "mark.delete"].includes(args.action)) {
+      return { error: { code: -32601, message: "Unknown analysis action" } };
+    }
+    return client.rpc("analysis." + args.action, {
+      session_id: args.sessionId, turn_id: args.turnId, trace_id: args.traceId,
+      mark_id: args.markId, note: args.note,
+    });
+  });
+
   ipcMain.handle("gateway:listModelTraces", async (_event, args: {
     agentId: string; sessionId?: string; category?: string; limit?: number; offset?: number;
   }) => {

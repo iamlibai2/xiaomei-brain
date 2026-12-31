@@ -9,7 +9,7 @@ from typing import Any
 
 from ...llm.usage import usage_context
 from ...memory.review import MemoryReviewProtocolError
-from .diagnostics import trace_dream
+from .diagnostics import failure, measure, steps, trace_dream
 from .dream0 import Dream0, Dream0Report, DreamStageResult
 from .dream1 import Dream1, Dream1Report
 from .dream2 import Dream2, Dream2Report
@@ -129,21 +129,25 @@ class DreamEngine:
         cutoff = time.time()
         start = time.monotonic()
         logger.info("[Dream0] 原话核对与记忆整理")
-        with usage_context(category="dream0"):
+        with measure("dream0"), usage_context(category="dream0"):
             first = self.dream0.run(cutoff=cutoff)
+            steps(first.stages)
         self._log_phase("Dream0", first, start)
 
         before = time.monotonic()
         logger.info("[Dream1] 回溯与反思")
-        with usage_context(category="dream1"):
+        with measure("dream1"), usage_context(category="dream1"):
             second = self.dream1.run(first)
+            steps(second.stages)
         self._log_phase("Dream1", second, before)
 
         report = self._combine(first, second)
         formation = getattr(self.extractor, "formation_service", None)
         db = getattr(formation, "conversation_db", None)
         if db is not None and self.llm is not None:
-            report.stages.append(self._run_dream2(db, cutoff))
+            with measure("dream2"):
+                report.stages.append(self._run_dream2(db, cutoff))
+                steps(report.stages[-1:])
         report.elapsed_seconds = time.monotonic() - start
         report.errors = sum(stage.status == "failed" for stage in report.stages)
         return report
@@ -171,6 +175,7 @@ class DreamEngine:
                        f"未采纳 {metrics['rejected']} 条，待回查问题 {metrics['revisits']} 条")
             stage = DreamStageResult("dream2", title, summary=summary, metrics=metrics)
         except Exception as exc:
+            failure("dream2", exc)
             metrics = Dream2.metrics(progress, committed=False)
             summary = "自主回忆未完成"
             if isinstance(exc, MemoryReviewProtocolError):

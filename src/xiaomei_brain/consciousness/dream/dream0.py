@@ -11,6 +11,7 @@ from .memory_jobs import ReinforceJob, RelationReinforceJob
 from .narrative_jobs import NarrativeConsolidationJob
 from .procedure_jobs import ProcedureConsolidationJob
 from .review import DreamReview
+from .diagnostics import failure
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +132,7 @@ class Dream0:
 
     @staticmethod
     def _failed(name: str, title: str, exc: Exception) -> DreamStageResult:
+        failure(name, exc)
         logger.exception("[Dream0] %s failed", name)
         return DreamStageResult(
             name=name,

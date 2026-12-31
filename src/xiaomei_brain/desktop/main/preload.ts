@@ -63,6 +63,8 @@ const CHANNEL_MAP = {
     unwatchBrain: { invoke: "gateway:unwatchBrain" },
     getUsageSummary: { invoke: "gateway:getUsageSummary" },
     listUsage: { invoke: "gateway:listUsage" },
+    memoryAnalysis: { invoke: "gateway:memoryAnalysis" },
+    turnAnalysis: { invoke: "gateway:turnAnalysis" },
     listModelTraces: { invoke: "gateway:listModelTraces" },
     getModelTrace: { invoke: "gateway:getModelTrace" },
     clearModelTraces: { invoke: "gateway:clearModelTraces" },

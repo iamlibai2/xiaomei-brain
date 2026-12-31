@@ -2,6 +2,7 @@ import React from "react";
 
 export type IconName =
   | "check"
+  | "flag"
   | "plus"
   | "search"
   | "refresh"
@@ -59,6 +60,7 @@ interface IconProps {
 
 const ICON_PATHS: Record<IconName, React.ReactNode> = {
   check: <polyline points="20 6 9 17 4 12" />,
+  flag: <path d="M5 21V4c5-5 9 4 15 0v10c-6 4-10-5-15 0" />,
   plus: (
     <>
       <line x1="12" y1="5" x2="12" y2="19" />

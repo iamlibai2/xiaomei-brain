@@ -11,6 +11,7 @@ import { ExecutionAnalysisPanel } from "./ExecutionAnalysisPanel";
 import { PromptAnalysisPanel } from "./PromptAnalysisPanel";
 import { VectorTracePanel } from "./VectorTracePanel";
 import { BrainPanel } from "./BrainPanel";
+import { TurnAnalysisPanel, type TurnTarget } from "./turn-analysis/TurnAnalysisPanel";
 import { MusicPlayer } from "./music-player/MusicPlayer";
 import { MediaLibraryDialog } from "./music-player/MediaLibraryDialog";
 import { VideoPlayer } from "./media-player/VideoPlayer";
@@ -39,13 +40,18 @@ export function MainShell() {
   const [requestedWorkspaceId, setRequestedWorkspaceId] = useState("");
   const [requestedBrowserUrl, setRequestedBrowserUrl] = useState("");
   const [browserOpen, setBrowserOpen] = useState(false);
-  const [analysisPanel, setAnalysisPanel] = useState<"model-context" | "execution" | "prompt" | "vector" | "brain" | null>(null);
+  const [analysisPanel, setAnalysisPanel] = useState<"model-context" | "execution" | "prompt" | "vector" | "brain" | "turn" | null>(null);
+  const [target, setTarget] = useState<TurnTarget>({});
   const modelContextOpen = analysisPanel === "model-context";
   const activeAgentId = useCoreStore((state) => state.activeAgentId || "");
+  const sessionId = useCoreStore(state => state.activeSessionByAgent[activeAgentId] || "");
+  useEffect(() => { setTarget({}); }, [activeAgentId, sessionId]);
   const newSession = useCoreStore((state) => state.newSession);
 
   useEffect(() => {
     const clearPersonScopedSurface = () => {
+      setTarget({});
+      setAnalysisPanel(null);
       setRequestedWorkspaceId("");
       setRequestedBrowserUrl("");
       setBrowserOpen(false);
@@ -227,6 +233,14 @@ export function MainShell() {
       setAnalysisPanel("brain");
       window.dispatchEvent(new CustomEvent("xiaomei:right-sidebar-close"));
     };
+    const openTurn = (event: Event) => {
+      setBrowserOpen(false);
+      setSurface("chat");
+      setTarget((event as CustomEvent<TurnTarget>).detail || {});
+      setAnalysisPanel("turn");
+      window.dispatchEvent(new CustomEvent("xiaomei:right-sidebar-close"));
+    };
+    window.addEventListener("xiaomei:turn-analysis", openTurn);
     window.addEventListener("xiaomei:model-context-open", openComparison);
     window.addEventListener("xiaomei:model-context-toggle", toggleComparison);
     window.addEventListener("xiaomei:model-context-close", closeComparison);
@@ -236,6 +250,7 @@ export function MainShell() {
     window.addEventListener("xiaomei:vector-trace-open", openVectorTrace);
     window.addEventListener("xiaomei:brain-open", openBrain);
     return () => {
+      window.removeEventListener("xiaomei:turn-analysis", openTurn);
       window.removeEventListener("xiaomei:model-context-open", openComparison);
       window.removeEventListener("xiaomei:model-context-toggle", toggleComparison);
       window.removeEventListener("xiaomei:model-context-close", closeComparison);
@@ -324,6 +339,12 @@ export function MainShell() {
               void window.desktopBrowser.command({ action: "close", agentId: activeAgentId });
             }}
           />
+        </div>
+      )}
+      {analysisPanel === "turn" && (
+        <div className="model-context-dock turn-dock">
+          <TurnAnalysisPanel key={JSON.stringify([activeAgentId, sessionId])} agentId={activeAgentId}
+            sessionId={sessionId} target={target} onClose={() => setAnalysisPanel(null)} />
         </div>
       )}
       {modelContextOpen && (

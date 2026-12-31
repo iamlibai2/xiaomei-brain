@@ -8,6 +8,8 @@ body 渲染采用五段式：摘要 → 指标展开 → 冲动 → 说话方式
 from __future__ import annotations
 
 import time as _time
+
+from xiaomei_brain.memory.recall_trace import observe
 from datetime import datetime
 
 from xiaomei_brain.memory.evidence import memory_ref
@@ -764,6 +766,7 @@ def _render_syntheses(rows, shown):
                 f'{row["discovered_via"]} · 形成于{when}] {row["content"]}\n'
                 f'  依据：{"、".join(row["original_refs"])}')
         if estimate_tokens("\n".join([*header, *lines, line, end])) > _SYNTHESIS_TOKENS:
+            observe([row], reason="budget")
             continue
         lines.append(line)
         if shown is not None:
@@ -823,6 +826,7 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
         if block not in blocks and heading:
             cost += estimate_tokens(heading) + 2
         if cost > remaining:
+            observe([row], reason="budget")
             omitted = True
             return False
         remaining -= cost
@@ -855,6 +859,7 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
         key = (item.get("scope_type"), item.get("scope_id"), primary or name)
         heading = f"【对象 {name}】"
         state = _memory_groups([item])[0][0]
+        observe([item], section=state)
         when = _format_memory_time(item)
         line = f"- {ref}[{state} · {detail(item)}；{when}] {item['content']}"
         if not add(key, heading, line, item):
@@ -887,6 +892,7 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
         targets = set(item.get("conclusions", ()))
         if is_event and targets and targets <= selected.keys():
             if len(targets) > 1 or any(item["content"] == selected[uid] for uid in targets):
+                observe([item], reason="covered")
                 continue
         heading = "【联想到的经历】相似不代表同一事项，是否适用于本次需结合上下文判断。" if is_event else ""
         line = f"- {ref_for(item)}[{detail(item)}；{_format_memory_time(item)}] {item['content']}"
@@ -1274,9 +1280,12 @@ def _render_experience(si, *, shown=None, budget=1200) -> list[str]:
             continue
         mid = row.get("memory_id") or row.get("id")
         if not content or content in seen:
+            if content:
+                observe([row], reason="duplicate")
             continue
         line = f"- {_memory_ref(mid)}{content}"
         if estimate_tokens("\n".join([*lines, line, end])) > budget:
+            observe([row], reason="budget")
             continue
         seen.add(content)
         lines.append(line)

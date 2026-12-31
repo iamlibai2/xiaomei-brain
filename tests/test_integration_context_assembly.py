@@ -611,6 +611,7 @@ def test_determine_mode_recent_tools_before_everything():
 @patch("xiaomei_brain.consciousness.memory_window.refresh_memory_window")
 def test_build_context_with_self_image_calls_inject(mock_refresh, mock_inject):
     """build_context with self_image should call inject_consciousness."""
+    from xiaomei_brain.agent.render_execution_context import _WORK_REVIEW_PROMPT
     mock_inject.return_value = "mocked system prompt"
     mock_refresh.return_value = None
 
@@ -625,7 +626,7 @@ def test_build_context_with_self_image_calls_inject(mock_refresh, mock_inject):
     mock_inject.assert_called_once()
     # Result should include system message from mocked inject
     assert result[0]["role"] == "system"
-    assert result[0]["content"] == "mocked system prompt"
+    assert result[0]["content"] == "mocked system prompt\n\n" + _WORK_REVIEW_PROMPT
 
 
 @patch("xiaomei_brain.consciousness.context_pipeline.inject_consciousness")

@@ -13,7 +13,7 @@ from ...memory.evidence import episode_sources, memory_ref, prior_statements, st
 from ...memory.evolution import search_text
 from ...memory.review import TurnBatchMemoryReviewer
 from ...memory.scope import MemoryScope
-from .diagnostics import detail
+from .diagnostics import committed, detail
 from .materials import _MESSAGES, collect_sources
 from .priority import PendingOwner, choose_owner, ensure_rotation, record_visit
 
@@ -347,6 +347,7 @@ class DreamReview:
         metrics["written"] += 1
         metrics["revised"] += int(bool(changes))
         ref = memory_ref(saved.memory_id, short=saved.layer == "short_term")
+        committed(owner.id, ref)
         prior = changes[0]["old"] if changes else ""
         verb = "修正" if changes else "补记"
         detail(f"{verb}认知 [{ref}] · {owner.id} · {names[sid]} · {aspect}", saved.content,
