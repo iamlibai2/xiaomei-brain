@@ -42,12 +42,12 @@ def case(tmp_path):
         db.log(session, "assistant", "收到", person, metadata=dict(turn_id=tid))
         return f"msg:{mid}"
 
-    def review(*links, session="old", turns=1):
+    def review(*links, session="old", turns=1, actions=()):
         calls = []
 
         def chat(**kwargs):
             calls.append(kwargs["messages"][0]["content"])
-            return SimpleNamespace(content=json.dumps(dict(actions=[], source_links=links)))
+            return SimpleNamespace(content=json.dumps(dict(actions=actions, source_links=links)))
 
         reviewer = TurnBatchMemoryReviewer(llm_client=SimpleNamespace(chat=chat),
             conversation_db=db, formation_service=service, longterm_memory=None)
@@ -224,3 +224,63 @@ def test_association_uses_the_identified_revision_not_latest(case, tmp_path):
     assert c.call("history_read", ref="source:1")["text"] == "v1"
     newer = c.call("history_read", ref="source:2")
     assert newer["text"] == "v2" and "subjects" not in newer
+
+
+def test_materials_follow_a_single_verified_edge_without_rebinding(case):
+    c = case
+    text = "晨展在东馆举行。夜展也在东馆举行。第一张是晨展和东馆的，第二张是东馆的，第三张是夜展的。"
+    msg = c.turn("a", text, b"shared", b"venue", b"other")
+    link = dict(operation="bind", **person_quote(text))
+    relation = dict(nature="belief", basis="stated", aspect="场地", related_subject="东馆",
+                    **person_quote(text))
+    result, _ = c.review(
+        dict(link, subject="晨展", sources=["source:1"]),
+        dict(link, subject="东馆", sources=["source:1", "source:2"]),
+        dict(link, subject="夜展", sources=["source:3"]),
+        actions=[dict(relation, subject="晨展", content="晨展在东馆举行。"),
+                 dict(relation, subject="夜展", content="夜展也在东馆举行。")])
+    assert result.rejected == 0 and result.source_link_changes == 4
+    refs = {name: f"s:{sid}" for sid, name in c.db._get_conn().execute("SELECT id,name FROM subjects")}
+    show, venue = refs["晨展"], refs["东馆"]
+    first = c.call(subject_ref=show, limit=1)
+    assert first["messages"][0]["ref"] == "source:1"
+    assert first["messages"][0]["match"] == "direct"
+    second = c.call(subject_ref=show, offset=first["next_offset"], limit=1)
+    assert not second["has_more"]  # Neither the shared file again nor the other show.
+    file, = second["messages"]
+    assert (file["ref"], file["subject_ref"], file["evidence"]) == ("source:2", venue, msg)
+    assert file["match"] == "related" and file["subject_name"] == "东馆"
+    assert file["via"] == {"from": show, "aspect": "场地", "to": venue, "memory_ref": "m0:1"}
+    reverse = c.call(subject_ref=venue)["messages"]
+    assert [item["ref"] for item in reverse] == ["source:2", "source:1", "source:3"]
+    assert reverse[0]["match"] == "direct" and reverse[2]["via"]["from"] == refs["夜展"]
+    assert c.call("history_read", ref="source:2")["subjects"] == [
+        dict(subject_ref=venue, name="东馆", evidence=msg)]
+    assert not c.call(subject_ref=show, person="bob", session="bob")["messages"]
+    assert not c.call(subject_ref=show, session="room")["messages"]
+    clues = []
+    c.short.complete_window([], [], "晨展", person_id="alice", session_id="new",
+                            before_id=100, clues=clues)
+    assert [r["sources"] for r in clues if "source_subject" in r] == [["source:1"], ["source:2"]]
+    found = c.call("memory_search", query="晨展", subject_ref=show)
+    assert "source:2" in found and "场地" in found and "source:3" not in found
+
+
+def test_material_path_requires_a_live_relation_and_its_own_evidence(case):
+    c = case
+    c.turn("a", "这是东馆资料。", b"venue")
+    c.review(dict(operation="bind", subject="东馆", sources=["source:1"], **person_quote("东馆资料")))
+    text = "开幕展在东馆，闭幕展场地可能也是东馆。"
+    c.turn("b", text, session="later")
+    relation = dict(nature="belief", basis="stated", aspect="场地", related_subject="东馆",
+                    **person_quote(text))
+    c.review(session="later", actions=[
+        dict(relation, subject="开幕展", content="开幕展在东馆。"),
+        dict(relation, subject="闭幕展", state="pending", content="闭幕展可能在东馆。")])
+    refs = {name: f"s:{sid}" for sid, name in c.db._get_conn().execute("SELECT id,name FROM subjects")}
+    assert not c.call(subject_ref=refs["闭幕展"])["messages"]
+    file, = c.call(subject_ref=refs["开幕展"])["messages"]
+    assert file["match"] == "related" and file["ref"] == "source:1"
+    c.people.delete_session("later", "person", "alice")
+    assert not c.call(subject_ref=refs["开幕展"])["messages"]
+    assert c.call(subject_ref=refs["东馆"])["messages"][0]["match"] == "direct"

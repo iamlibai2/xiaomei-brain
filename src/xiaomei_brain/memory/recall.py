@@ -295,7 +295,7 @@ def _active_edges(conn, owner, ids, now, *, require_statement=False):
                 SELECT DISTINCT ms.memory_uid FROM json_each(:ids) i
                 JOIN memory_subjects ms ON ms.subject_id=i.value AND ms.retired_at IS NULL
             )
-            SELECT m.id,m.memory_uid,m.scope_type,m.scope_id,m.nature,m.aspect,m.basis,
+            SELECT m.id,m.memory_uid,m.scope_type,m.scope_id,m.nature,m.aspect,m.basis,m.valid_from,
                    p.subject_id AS src,r.subject_id AS dst
             FROM bound b JOIN {table} m ON m.memory_uid=b.memory_uid
             JOIN memory_subjects p ON p.memory_uid=b.memory_uid AND p.retired_at IS NULL
@@ -310,14 +310,12 @@ def _active_edges(conn, owner, ids, now, *, require_statement=False):
             ORDER BY m.created_at DESC,m.id DESC
         """, dict(ids=json.dumps(list(ids)), scope=owner.kind, owner=owner.id, now=now,
                   verify=require_statement))
-        items = [dict(r) for r in rows]
+        items = [dict(r, ref=evidence.memory_ref(r["id"], short=short)) for r in rows]
         excluded = reply_only(conn, items, short=short)
-        observed = {evidence.memory_ref(m["id"], short=short): m["memory_uid"]
-                    for m in items if m["basis"] == "observed"}
+        observed = {m["ref"]: m["memory_uid"] for m in items if m["basis"] == "observed"}
         backed = {observed[ref] for ref in evidence.document_backed_refs(conn, owner, observed, now)}
         if require_statement:
-            stated = {evidence.memory_ref(m["id"], short=short): m["memory_uid"]
-                      for m in items if m["basis"] == "stated"}
+            stated = {m["ref"]: m["memory_uid"] for m in items if m["basis"] == "stated"}
             backed.update(stated[r] for r in evidence.statement_backed_refs(conn, owner, stated, now))
         edges.update((m["memory_uid"], m) for m in items if m["id"] not in excluded
                      and ((not require_statement and m["basis"] == "stated") or m["memory_uid"] in backed))
@@ -330,6 +328,19 @@ def _active_edges(conn, owner, ids, now, *, require_statement=False):
 def active_relations(conn, owner, ids, now, *, require_statement=False):
     edges = _active_edges(conn, owner, ids, now, require_statement=require_statement)
     return _incident(edges, ids)
+
+
+def material_edges(conn, owner, ids, now, *, root_edges=None, linked=None):
+    """Only follow relations with visible evidence. Reuse the dialogue's first hop."""
+    if root_edges is None:
+        return _active_edges(conn, owner, ids, now, require_statement=True).values()
+    candidates = [e for e in root_edges.values()
+                  if (e["src"] in linked or e["dst"] in linked)
+                  and (e["valid_from"] is None or e["valid_from"] <= now)]
+    stated = [e["ref"] for e in candidates if e["basis"] == "stated"]
+    backed = evidence.statement_backed_refs(conn, owner, stated, now)
+    # Observations have already passed document_backed_refs in _active_edges.
+    return [e for e in candidates if e["basis"] == "observed" or e["ref"] in backed]
 
 
 def _incident(edges, ids):
@@ -688,7 +699,8 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
             try:
                 params = source_history.access(conn, owner.id, session_id, turn_id, source="person",
                                                expected_owner=owner.id)
-                clues.extend(source_subjects.directory(conn, params, ids, before_id))
+                edges = material_edges(conn, owner, ids, now, root_edges=root_edges, linked=linked)
+                clues.extend(source_subjects.directory(conn, params, ids, before_id, edges=edges))
                 if not subject_ref:
                     refs = [evidence.memory_ref(m["id"], short=m["memory_layer"] == "short_term")
                             for m in selected if (m["scope_type"], m["scope_id"]) == owner
@@ -826,8 +838,11 @@ def clue_lines(clues, *, budget, omitted=(), shown=None):
     budget += reserve
     for row in clues:
         if sid := row.get("source_subject"):
-            add(f'资料线索（非内容核实）{sid} {row["name"]}：'
-                f'{"、".join(row["sources"])}。history_read 可重读，全部查 history_search(subject_ref="{sid}")。')
+            via = row.get("via")
+            route = (f'经 {via["from"]} —{via["aspect"]}→ {via["to"]} [{via["memory_ref"]}]'
+                     if via else "直接关联")
+            add(f'资料线索（{route}，非内容核实）{sid} {row["name"]}：'
+                f'{"、".join(row["sources"])}。history_read 重读，history_search(subject_ref="{sid}") 查更多。')
     heading = "【未展开，归属需核实】memory_search 传 subject_ref：\n"
     details = [f'- {sid} {name}：{"、".join(dict.fromkeys(aspects))}' for (sid, name), aspects in index.items()]
     if details and estimate_tokens(heading + "\n".join(details)) + 2 * len(details) > budget:

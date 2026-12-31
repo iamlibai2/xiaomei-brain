@@ -46,31 +46,80 @@ def for_sources(conn, params, ids):
     return result
 
 
+def _paths(roots, edges):
+    # An edge is a route to the actual attachment, never a new identification.
+    paths = dict.fromkeys(roots)
+    for edge in edges:
+        src, dst = edge["src"], edge["dst"]
+        other = dst if src in roots else src
+        if other not in paths:
+            paths[other] = {"from": f"s:{src}", "aspect": edge["aspect"],
+                            "to": f"s:{dst}", "memory_ref": edge["ref"]}
+    return paths
+
+
+def _materials(conn, params, paths, *, before=None, limit=None, offset=0):
+    # Roots precede neighbours in paths. Pick one visible path per original
+    # BEFORE paginating. Neither a shared filename nor a digest identifies a version.
+    sql = f"""
+        WITH ranked AS (
+            SELECT links.*, t.key AS priority,
+                   row_number() OVER (PARTITION BY links.id ORDER BY t.key) AS choice
+            FROM json_each(:targets) t JOIN (
+                {_LINKS}
+                WHERE (:before IS NULL OR
+                       (m.id < :before AND (f.message_id IS NULL OR f.message_id < :before)))
+            ) links ON links.sid=t.value
+        )
+    """
+    if limit is not None:
+        sql += """SELECT * FROM ranked WHERE choice=1
+                  ORDER BY (priority<>0), occurred_at DESC, id DESC LIMIT :size OFFSET :offset"""
+    else:
+        sql += """SELECT * FROM (
+                    SELECT *, row_number() OVER (PARTITION BY sid ORDER BY occurred_at DESC,id DESC) AS pos
+                    FROM ranked WHERE choice=1
+                  ) WHERE pos<=3 ORDER BY priority,pos"""
+    return conn.execute(sql, dict(params, key=scope(params).id, role="user", before=before,
+                                  targets=json.dumps(list(paths)), size=limit, offset=offset))
+
+
 def for_subject(conn, params, sid, *, offset=0, limit=8):
-    rows = visible(conn, params, """
-        s.id=:sid ORDER BY f.occurred_at DESC,f.id DESC LIMIT :size OFFSET :offset
-    """, sid=sid, size=limit + 1, offset=offset).fetchall()
-    files = [dict(history.file_header(row), subject_ref=f"s:{sid}",
-                  evidence=f"msg:{row['evidence_id']}") for row in rows[:limit]]
+    from .recall import material_edges
+
+    # Archives can be used independently of the memory stores.
+    edges = ()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories0'").fetchone():
+        edges = material_edges(conn, scope(params), [sid], time.time())
+    paths = _paths([sid], edges)
+    rows = _materials(conn, params, paths, limit=limit + 1, offset=offset).fetchall()
+    files = []
+    for row in rows[:limit]:
+        via = paths[row["sid"]]
+        item = dict(history.file_header(row), subject_ref=f"s:{row['sid']}",
+                    subject_name=row["subject_name"], evidence=f"msg:{row['evidence_id']}",
+                    match="related" if via else "direct")
+        if via:
+            item["via"] = via
+        files.append(item)
     result = {"messages": files, "has_more": len(rows) > limit}
     if result["has_more"]:
         result["next_offset"] = offset + limit
     return result
 
 
-def directory(conn, params, sids, before_id):
-    """Give only a few actionable pointers per root, never file contents."""
-    items = []
-    for sid in sids:
-        rows = visible(conn, params, """
-            s.id=:sid AND (:before IS NULL OR
-                (m.id < :before AND (f.message_id IS NULL OR f.message_id < :before)))
-            ORDER BY f.occurred_at DESC,f.id DESC LIMIT 3
-        """, sid=sid, before=before_id).fetchall()
-        if rows:
-            items.append(dict(source_subject=f"s:{sid}", name=rows[0]["subject_name"],
-                              sources=[f"source:{r['id']}" for r in rows]))
-    return items
+def directory(conn, params, sids, before_id, *, edges=()):
+    """Give a few original references per object, never file contents."""
+    paths = _paths(sids, edges)
+    items = {}
+    for row in _materials(conn, params, paths, before=before_id):
+        sid = row["sid"]
+        if sid not in items:
+            items[sid] = dict(source_subject=f"s:{sid}", name=row["subject_name"], sources=[])
+            if paths[sid]:
+                items[sid]["via"] = paths[sid]
+        items[sid]["sources"].append(f"source:{row['id']}")
+    return list(items.values())
 
 
 def review_materials(conn, batch, owner, objects, outputs):

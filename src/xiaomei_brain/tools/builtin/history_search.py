@@ -29,7 +29,8 @@ def create_history_search_tool(agent: Any) -> Tool:
         name="history_search",
         description=(
             "回查过去的对话原文和附件，不需要记忆编号。也可按 kind 找文件、工具结果或投递记录。"
-            "已知对象编号时，只传 subject_ref 分页找关联资料，关联不代表已核实文件内容。"
+            "只传 subject_ref 分页找资料，先列直接关联，再列经一条已确认关系找到的原件。"
+            "subject_ref 是原件实际关联对象，via 是查找路径，不表示原件归属转移或内容已核实。"
             "结果中的 files 列出随附原件，用 history_read 读取文件内容。"
             "私聊查同一人物各会话，群聊只查本群。默认只查人物原话。多词查询任一命中即可，"
             "matched_terms 只列返回片段或名称中实际出现的查询词。"
@@ -56,7 +57,8 @@ def create_history_search_tool(agent: Any) -> Tool:
             logger.warning("Conversation history lookup unavailable", exc_info=True)
             return {"error": "对话记录暂时无法读取，不能据此判断是否说过。"}
 
-        if execution.turn_id and result.get("messages"):
+        # The same original can have a different path from another subject.
+        if execution.turn_id and result.get("messages") and not subject_ref:
             with lock:
                 seen = seen_in_turn(execution.person_id, execution.session_id, execution.turn_id)
                 for i, item in enumerate(result["messages"]):
@@ -88,7 +90,7 @@ def create_history_search_tool(agent: Any) -> Tool:
     schema = history_search.parameters
     schema["additionalProperties"] = False
     fields = schema["properties"]
-    fields["subject_ref"]["description"] = "对象编号 s:数字，返回已关联的原件及指认依据。仅与 offset、limit 合用。"
+    fields["subject_ref"]["description"] = "对象编号 s:数字。direct 为直接关联，related 为一跳线索，evidence 为原件指认依据。仅与 offset、limit 合用。"
     fields["query"] = {
         "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string", "minLength": 1},
                                        "minItems": 1, "maxItems": MAX_TERMS}],
