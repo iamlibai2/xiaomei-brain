@@ -721,6 +721,7 @@ class Agent:
                         _print(get_hint(tc.name))
                         _ptc(idx, tc.name, args_dict)
                         tool_started_at = time.perf_counter()
+                        observation = {"started_at": time.time(), "status": "blocked"}
                         if self.on_tool_start:
                             self.on_tool_start(idx, tc.id, tc.name, args_dict)
                         logger.debug("Tool call: %s(%s)", tc.name, args_dict)
@@ -792,6 +793,7 @@ class Agent:
                                         tc.name,
                                         args_dict,
                                         cancel_check=cancel_check,
+                                        observation=observation,
                                     )
 
                         # Some tools transfer execution ownership to an isolated
@@ -854,6 +856,7 @@ class Agent:
                         if self.conversation_db:
                             tool_metadata: dict[str, Any] = {
                                 "duration_ms": tool_duration_ms,
+                                "observation": observation,
                             }
                             if self.turn_id:
                                 tool_metadata["turn_id"] = self.turn_id
@@ -1344,20 +1347,31 @@ class Agent:
         arguments: dict,
         *,
         cancel_check: Callable[[], bool] | None = None,
+        observation: dict | None = None,
     ) -> str:
         """Apply the Agent approval boundary, then execute the sealed tool call."""
         if cancel_check is not None and cancel_check():
             return "Cancelled: tool execution was not started"
         approval: dict | None = None
         if self.on_tool_approval is not None:
+            approval_start = time.perf_counter()
+            if observation is not None:
+                observation["approval_at"] = time.time()
             try:
                 approval = self.on_tool_approval(tool_call_id, tool_name, dict(arguments))
             except Exception as exc:
+                if observation is not None:
+                    observation["status"] = "approval_error"
                 logger.error("Tool approval failed: %s", exc)
                 return f"Error requesting approval for tool '{tool_name}': {exc}"
+            finally:
+                if observation is not None:
+                    observation["approval_ms"] = round((time.perf_counter() - approval_start) * 1000)
 
         action_id = str(approval.get("action_id", "")) if approval else ""
         if approval and not approval.get("approved", False):
+            if observation is not None:
+                observation["status"] = "not_approved"
             result = str(approval.get("result") or "Blocked: action was not approved")
         else:
             try:
@@ -1393,6 +1407,8 @@ class Agent:
                     ),
                     cancel_check=cancel_check,
                 ):
+                    if observation is not None:
+                        observation["execution_at"] = time.time()
                     result = normalize_tool_result(
                         self.tools.execute(tool_name, **arguments)
                     )
@@ -1401,6 +1417,9 @@ class Agent:
                 logger.error("Tool error: %s", exc)
 
         failed = _tool_result_failed(result)
+        if observation is not None and "execution_at" in observation:
+            observation["status"] = "failed" if failed else "completed"
+            observation["execution_ms"] = max(0, round((time.time() - observation["execution_at"]) * 1000))
         if action_id and self.on_action_complete is not None:
             try:
                 self.on_action_complete(action_id, str(result), failed)

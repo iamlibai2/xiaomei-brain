@@ -255,6 +255,7 @@ class ModelTraceStore:
         top_level_system = request.get("system")
         response = record.get("response") if isinstance(record.get("response"), dict) else {}
         usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
+        timing = response.get("timing") or {}
         prompt_preview = ""
         for message in reversed(messages):
             if not isinstance(message, dict) or message.get("role") != "user":
@@ -290,6 +291,8 @@ class ModelTraceStore:
             "provider": record.get("provider", ""),
             "model": record.get("model", ""),
             "stream": bool(record.get("stream", False)),
+            **{key: timing[key] for key in ("request_at", "first_text_at", "last_text_at")
+               if isinstance(timing, dict) and isinstance(timing.get(key), (int, float))},
             "status": record.get("status", ""),
             "person_id": record.get("person_id", ""),
             "session_id": record.get("session_id", ""),

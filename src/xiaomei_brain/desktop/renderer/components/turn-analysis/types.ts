@@ -22,6 +22,12 @@ export type RecallRow = {
 };
 
 export interface Preparation {
+  started_at?: number;
+  memory_at?: number;
+  execution_at?: number;
+  consciousness_at?: number;
+  consciousness_ms?: number;
+  wait_at?: number;
   memory_ms: number;
   execution_ms: number;
   execution_wait_ms: number;
@@ -29,6 +35,11 @@ export interface Preparation {
   mode: string;
 }
 export type TurnStep = {
+  id?: number;
+  timing?: {
+    started_at?: number; execution_at?: number; execution_ms?: number;
+    approval_at?: number; approval_ms?: number;
+  };
   role: "user" | "assistant" | "tool";
   text: string;
   time?: number;
@@ -38,6 +49,14 @@ export type TurnStep = {
   duration_ms?: number;
 };
 export interface TurnReport {
+  overlap?: { category: string; end: number; duration_ms: number }[] | null;
+  work?: {
+    unresolved?: string[];
+    files: { ref: string; name: string; kind: string; presented: boolean; archived: boolean; revision: boolean }[];
+    reads: { ref: string; name: string; kind: string; section?: string; times: number; memories?: string[] }[];
+    checks: { name: string; valid: boolean }[];
+    receipts: { status: string; time?: number }[];
+  } | null;
   turn_id: string;
   session_id: string;
   messages: TurnStep[];

@@ -602,6 +602,41 @@ def test_explicit_delivery_project_requires_background_assignment(mock_llm, regi
     projects.store.close()
 
 
+def test_stream_records_execution_separately_from_approval(mock_llm, registry, tmp_path):
+    from xiaomei_brain.memory.conversation_db import ConversationDB
+    from xiaomei_brain.tools import tool
+
+    executed = []
+
+    @tool(name="inspect_job", description="Read a job")
+    def inspect_job(job: str) -> str:
+        executed.append(job)
+        return "Error: not available" if job == "missing" else "ok"
+
+    registry.register(inspect_job)
+    agent = Agent(llm=mock_llm, tools=registry)
+    agent.user_id, agent.session_id, agent.turn_id = "alice", "chat", "turn"
+    agent.on_tool_approval = lambda cid, *_: {"approved": cid != "deny"}
+    calls = [ToolCall("bad", "inspect_job", "{")]
+    calls.extend(ToolCall(key, "inspect_job", json.dumps({"job": key}))
+                 for key in ("deny", "missing", "ready"))
+    _mk_step_llm(mock_llm, [NormalizedResponse("", calls), NormalizedResponse("done")], [])
+    db = agent.conversation_db = ConversationDB(tmp_path / "chat.db")
+    try:
+        assert _chat(agent, "run") == "done"
+        steps = {cid: json.loads(raw)["observation"] for cid, raw in db._get_conn().execute(
+            "SELECT tool_call_id, metadata FROM messages WHERE role='tool'")}
+        assert executed == ["missing", "ready"]
+        assert [steps[key]["status"] for key in ("bad", "deny", "missing", "ready")] == [
+            "blocked", "not_approved", "failed", "completed"]
+        assert "approval_at" not in steps["bad"]
+        assert "execution_at" not in steps["deny"]
+        assert steps["ready"]["execution_at"] >= steps["ready"]["approval_at"]
+        assert steps["ready"]["execution_ms"] >= 0
+    finally:
+        db.close()
+
+
 def test_execute_tool_call_accepts_structured_result(mock_llm, registry):
     """Structured tool output must not crash failure classification."""
     from xiaomei_brain.tools import tool

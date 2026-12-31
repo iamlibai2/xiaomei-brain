@@ -29,7 +29,9 @@ _EXECUTION_CONTEXT_EXECUTOR = ThreadPoolExecutor(
 )
 
 
-def _timed_execution_context(agent: Any, user_input: str) -> tuple[str, int]:
+def _timed_execution_context(agent: Any, user_input: str, timing: dict | None = None) -> tuple[str, int]:
+    if timing is not None:
+        timing["execution_at"] = _time.time()
     started = _time.perf_counter()
     rendered = render_execution_context(agent, user_input)
     return rendered, round((_time.perf_counter() - started) * 1000)
@@ -241,6 +243,7 @@ def _build_context_impl(
         force_mode: 强制指定模式（如 "legacy"），非空时跳过 determine_mode()。
     """
     pipeline_started = _time.perf_counter()
+    timing = {"started_at": _time.time()}
 
     # 构建 content（纯文本 或 多模态数组）
     from xiaomei_brain.agent.message_utils import build_multimodal_content
@@ -387,6 +390,7 @@ def _build_context_impl(
             _timed_execution_context,
             agent,
             user_input,
+            timing,
         )
         shared_self_image = self_image
         user_id = getattr(agent, "user_id", "")
@@ -399,6 +403,7 @@ def _build_context_impl(
         memory_scope_id = getattr(agent, "memory_scope_id", None)
         if not isinstance(memory_scope_id, str) or not memory_scope_id:
             memory_scope_id = getattr(agent, "user_id", "global")
+        timing["memory_at"] = _time.time()
         memory_started = _time.perf_counter()
         refresh_memory_window(
             self_image,
@@ -430,6 +435,7 @@ def _build_context_impl(
         # 传递上条用户消息的时间戳，供 _render_header 计算时差
         self_image._last_user_msg_time = getattr(agent, '_last_user_msg_time', None)
         profile = _load_salience_profile(agent)
+        timing["consciousness_at"] = _time.time()
         consciousness_started = _time.perf_counter()
         # Record selected rows, not pre-budget candidates or disabled sources.
         from xiaomei_brain.memory.observability import build_memory_references
@@ -441,6 +447,7 @@ def _build_context_impl(
         from xiaomei_brain.memory.recall_trace import observe
         observe(shown, shown=True)
         consciousness_ms = round((_time.perf_counter() - consciousness_started) * 1000)
+        timing["wait_at"] = _time.time()
         execution_wait_started = _time.perf_counter()
         try:
             execution_context, execution_ms = execution_future.result()
@@ -527,7 +534,8 @@ def _build_context_impl(
     if self_image is not None:
         from xiaomei_brain.memory.recall_trace import publish_recall
         publish_recall(self_image, mode=mode, memory_ms=memory_ms, execution_ms=execution_ms,
-                       execution_wait_ms=execution_wait_ms,
+                       execution_wait_ms=execution_wait_ms, consciousness_ms=consciousness_ms,
+                       **timing,
                        ready_ms=round((_time.perf_counter() - pipeline_started) * 1000))
     # 8. 返回最终消息列表
     if system_content:

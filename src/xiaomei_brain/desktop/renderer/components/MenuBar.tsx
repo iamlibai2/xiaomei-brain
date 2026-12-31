@@ -80,6 +80,11 @@ export function MenuBar({ windowOnly = false }: { windowOnly?: boolean }) {
             action: () => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { tab: "memory" } })),
             disabled: !activeAgent,
           },
+          ...(["performance", "work"] as const).map(tab => ({
+            label: t(`turnAnalysis.${tab}`),
+            action: () => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { tab } })),
+            disabled: !activeAgent,
+          })),
           {
             label: t("turnAnalysis.marks"),
             action: () => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { tab: "marks" } })),

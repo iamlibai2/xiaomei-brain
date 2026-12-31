@@ -288,6 +288,7 @@ class LLMClient:
 
         trace_id = self._begin_model_trace(payload, stream=False)
         t0 = time.time()
+        timing = {"request_at": t0}
         try:
             if cancel_check is None:
                 resp = self._request_with_retry(payload, headers, log_level)
@@ -311,10 +312,10 @@ class LLMClient:
                 self._last_call_latency_ms = (time.time() - t0) * 1000
         except LLMCancelled:
             self._last_call_latency_ms = (time.time() - t0) * 1000
-            self._finish_model_trace(trace_id, status="cancelled")
+            self._finish_model_trace(trace_id, status="cancelled", timing=timing)
             raise
         except BaseException as exc:
-            self._finish_model_trace(trace_id, error=str(exc))
+            self._finish_model_trace(trace_id, error=str(exc), timing=timing)
             raise
 
         # Token 估算
@@ -327,7 +328,7 @@ class LLMClient:
                        "", success=True, stream=False)
 
         self._save_llm_log(payload, resp)
-        self._finish_model_trace(trace_id, response=resp)
+        self._finish_model_trace(trace_id, response=resp, timing=timing)
         return resp
 
     def chat_stream(
@@ -362,6 +363,7 @@ class LLMClient:
         trace_id = self._begin_model_trace(payload, stream=True)
 
         t0 = time.time()
+        timing = {"request_at": t0}
         content_parts: list[str] = []
         reasoning_text = ""
         tool_calls_raw: list[dict] | None = None
@@ -371,7 +373,7 @@ class LLMClient:
         try:
             response = self._request_with_retry(payload, headers, stream=True)
         except BaseException as exc:
-            self._finish_model_trace(trace_id, error=str(exc))
+            self._finish_model_trace(trace_id, error=str(exc), timing=timing)
             raise
 
         try:
@@ -382,6 +384,11 @@ class LLMClient:
                         raise LLMCancelled()
                     if text:
                         if not (extra and extra.get("is_reasoning")):
+                            # Transport can emit a terminal style reset between reasoning and text.
+                            if text.strip() and text.strip() != "\033[0m":
+                                now = time.time()
+                                timing.setdefault("first_text_at", now)
+                                timing["last_text_at"] = now
                             content_parts.append(text)
                         yield text
                     if extra:
@@ -399,15 +406,15 @@ class LLMClient:
                 raise LLMCancelled()
         except LLMCancelled:
             self._last_call_latency_ms = (time.time() - t0) * 1000
-            self._finish_model_trace(trace_id, status="cancelled")
+            self._finish_model_trace(trace_id, status="cancelled", timing=timing)
             raise
         except BaseException as e:
             if cancel_check is not None and cancel_check():
                 self._last_call_latency_ms = (time.time() - t0) * 1000
-                self._finish_model_trace(trace_id, status="cancelled")
+                self._finish_model_trace(trace_id, status="cancelled", timing=timing)
                 raise LLMCancelled() from e
             logger.warning("[LLM] Streaming failed: %s", e)
-            self._finish_model_trace(trace_id, error=str(e))
+            self._finish_model_trace(trace_id, error=str(e), timing=timing)
             raise
 
         # 构建最终响应 — 优先使用 content_raw（包含 <MEMORY> 块等完整内容）
@@ -450,7 +457,7 @@ class LLMClient:
         self._log_call(len(api_messages), bool(api_tools), elapsed,
                        "", success=True, stream=True)
         self._save_llm_log(payload, self._last_stream_response)
-        self._finish_model_trace(trace_id, response=self._last_stream_response)
+        self._finish_model_trace(trace_id, response=self._last_stream_response, timing=timing)
 
     @staticmethod
     @contextmanager
@@ -791,6 +798,7 @@ class LLMClient:
         response: NormalizedResponse | None = None,
         error: str = "",
         status: str = "",
+        timing: dict[str, float] | None = None,
     ) -> None:
         callback = self._trace_callback or _model_trace_callback
         if not trace_id or not callable(callback):
@@ -807,13 +815,16 @@ class LLMClient:
                 "finish_reason": response.finish_reason,
                 "usage": response.usage,
             }
+        if timing:
+            response_data = {**(response_data or {}), "timing": timing}
         try:
             callback("complete", {
                 "id": trace_id,
                 "response": response_data,
                 "error": error,
                 "status": status,
-                "latency_ms": self._last_call_latency_ms,
+                "latency_ms": ((time.time() - timing["request_at"]) * 1000
+                               if timing and response is None else self._last_call_latency_ms),
             })
         except Exception:
             logger.warning("[LLM] Failed to finish model trace", exc_info=True)

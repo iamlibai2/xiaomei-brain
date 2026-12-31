@@ -1361,6 +1361,9 @@ function MessageRow({
         <div className="message-hover-metadata">
           {!message.streaming && analysisTurn && (
             <span className="turn-links">
+              <button type="button" onClick={() => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { turnId: analysisTurn, tab: "work" } }))}>
+                {t("turnAnalysis.viewWork")}
+              </button>
               <button type="button" onClick={() => window.dispatchEvent(new CustomEvent("xiaomei:turn-analysis", { detail: { turnId: analysisTurn } }))}>
                 <Icon name="chart-bar" size={14} />{t("turnAnalysis.title")}
               </button>

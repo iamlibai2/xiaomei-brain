@@ -626,6 +626,9 @@ export interface TokenUsageSummary {
 
 export interface ModelTraceSummary {
   id: string;
+  request_at?: number;
+  first_text_at?: number;
+  last_text_at?: number;
   created_at: number;
   updated_at: number;
   provider: string;

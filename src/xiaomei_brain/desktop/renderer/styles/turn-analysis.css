@@ -164,3 +164,71 @@
 .turn-drill { min-height: 0; flex: 1; display: grid; grid-template-rows: auto minmax(0,1fr); grid-template-columns: minmax(0,1fr); }
 .turn-drill > header { padding: 8px 10px; border-bottom: var(--turn-line); }
 .turn-drill .prompt-analysis-body:not(.is-text-expanded) { grid-template-columns: minmax(180px,32%) minmax(0,1fr); }
+
+.turn-tabs { flex: none; overflow-x: auto; scrollbar-width: thin; gap: clamp(14px, 2vw, 25px); }
+.turn-tabs button, .turn-links button { white-space: nowrap; flex: none; }
+.turn-work, .turn-perf { container-type: inline-size; }
+.turn-perf .turn-caption, .turn-work .turn-caption { margin: 14px 0; line-height: 1.65; }
+.turn-figures {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 20px 0 14px;
+}
+.turn-figures div + div { border-left: var(--turn-line); padding-left: 5cqw; }
+.turn-figures dt, .work-row small, .water-ruler, .water-more { font-size: 13px; color: var(--turn-dim); }
+.turn-figures dd { margin: 3px 0 0; font-size: 22px; line-height: 1.3; font-weight: 560; }
+.water-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 32%) minmax(0,1fr) 86px;
+  align-items: center;
+  column-gap: 12px;
+  font-size: 13px;
+  min-height: 37px;
+  list-style: none;
+}
+.water-row > :last-child { text-align: right; }
+.water-ruler { border-bottom: var(--turn-line); color: var(--turn-dim); }
+.water-ruler div { display: flex; justify-content: space-between; gap: 4px; }
+.water-detail { --tone: var(--turn-dim); border-bottom: var(--turn-line); }
+.water-detail[data-tone="prep"] { --tone: #5485bf; }
+.water-detail[data-tone="model"] { --tone: var(--turn-accent); }
+.water-detail[data-tone="tool"] { --tone: #8f72bd; }
+.water-detail[data-tone="vector"] { --tone: #47a8b5; }
+.water-detail[data-tone="wait"] { --tone: #c98420; }
+.water-detail[data-tone="error"] { --tone: #d04444; }
+.water-detail[data-tone="background"] { --tone: var(--turn-soft); }
+.water-detail summary { cursor: pointer; }
+.water-detail summary:hover, .water-detail[open] { background: var(--ui-bg-hover); }
+.water-detail summary > :first-child { overflow-wrap: anywhere; line-height: 1.45; padding: 6px 0; }
+.water-detail summary > :first-child::before { content: "›"; display: inline-block; margin: 0 9px 0 4px; color: var(--turn-dim); }
+.water-detail[open] summary > :first-child::before { transform: rotate(90deg); }
+.water-track {
+  overflow: clip;
+  display: block;
+  position: relative;
+  height: 37px;
+  border-inline: var(--turn-line);
+  background: repeating-linear-gradient(90deg, transparent 0, transparent calc(25% - 1px), var(--ui-border-default) calc(25% - 1px), var(--ui-border-default) 25%);
+}
+.water-track i, .water-track b { position:absolute; max-width: 100%; top: 50%; transform: translateY(-50%); height: 10px; border-radius: 3px; min-width: 3px; background: var(--tone); }
+.water-track b { min-width: 2px; height: 18px; background: var(--turn-ink); }
+.water-more { display: flex; align-items:center; flex-wrap: wrap; gap: 5px 16px; padding: 2px 12px 10px 20px; overflow-wrap: anywhere; }
+.water-more button { margin-left: auto; }
+.turn-work h4 { margin: 21px 0 3px; font-size: 15px; font-weight: 600; }
+.turn-work h4 small { color: var(--turn-soft); font-size: 13px; font-weight: 500; margin-left: 4px; }
+.work-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 0; border-bottom: var(--turn-line); }
+.work-row div { flex: 1; min-width: 25%; overflow-wrap: anywhere; }
+.work-row strong { font-weight: 520; }
+.work-row small { display: block; margin-top: 2px; }
+.work-row em, .work-row time { font-size: 13px; color: var(--turn-soft); font-style: normal; }
+.work-row time { width: 66px; text-align: right; }
+.work-row span { font-size: 13px; color: var(--turn-dim); }
+.work-row [data-ok="true"] { color: var(--turn-accent); }
+.work-row [data-ok="false"] { color: var(--ui-color-warning, #bd7413); }
+@container (max-width: 480px) {
+  .turn-figures dd { font-size: 17px; }
+  .turn-figures div + div { padding-left: 3cqw; }
+  .water-ruler div span:nth-child(2) { display: none; }
+  .water-row { column-gap: 7px; grid-template-columns: minmax(80px, 31%) minmax(0,1fr) 72px; }
+  .work-row { column-gap: 7px; }
+}

@@ -77,9 +77,10 @@ export function Timeline({ report, open, viewCall, recall }: {
       title: tool ? t("turnAnalysis.tool", { name: message.name || message.call_id || "—" }) :
         t(message.role === "assistant" ? "turnAnalysis.answer" : "turnAnalysis.followup"),
       value: message.duration_ms != null ? elapsed(message.duration_ms) : undefined,
-      state: tool ? message.status === "error" ? "warn" : "neutral" : undefined,
+      state: tool ? ["completed", "recorded"].includes(message.status ?? "recorded") ? "neutral" : "warn" : undefined,
       body: <>
-        {tool && <span className="turn-caption">{t(`turnAnalysis.toolStatus.${message.status || "recorded"}`)}</span>}
+        {tool && <span className="turn-caption">{t("turnWork.status." + message.status,
+          { defaultValue: t("turnWork.status.recorded") })}</span>}
         <TextPreview text={message.text} />
       </>,
     });

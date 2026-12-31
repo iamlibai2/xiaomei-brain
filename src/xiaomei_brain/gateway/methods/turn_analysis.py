@@ -15,6 +15,7 @@ from xiaomei_brain.memory.evidence import memory_ref
 from xiaomei_brain.memory.scope import conversation_owner
 
 from ..protocol import ErrorCode, build_error, build_response
+from .turn_observations import concurrent_usage, work_report
 
 
 def _messages(db, scope):
@@ -25,20 +26,23 @@ def _messages(db, scope):
     if not conversation_owner(conn, scope["person_id"], scope["session_id"]):
         raise ValueError("Turn not found")
     rows = conn.execute("""
-        SELECT role, content, created_at, metadata, tool_call_id, tool_name
+        SELECT id, role, content, created_at, metadata, tool_call_id, tool_name
         FROM messages WHERE session_id=:session_id AND user_id=:person_id
         AND role IN ('user', 'assistant', 'tool')
         AND CASE WHEN json_valid(metadata) THEN
           coalesce(CASE WHEN role='user' THEN nullif(json_extract(metadata, '$.steered_into_turn_id'),'') END,
                    json_extract(metadata, '$.turn_id')) END = :turn_id ORDER BY id
     """, scope)
-    for role, text, timestamp, raw, call_id, name in rows:
+    for mid, role, text, timestamp, raw, call_id, name in rows:
         meta = json.loads(raw)
         if role == "assistant" and meta.get("tool_calls"):
             continue
-        message = dict(role=role, text=text, time=timestamp)
+        message = dict(id=mid, role=role, text=text, time=timestamp)
         if role == "tool":
-            message.update(name=name, call_id=call_id, status="recorded",
+            obs = meta.get("observation") or {}
+            message.update(name=name, call_id=call_id, status=obs.get("status", "recorded"),
+                           timing={k: obs[k] for k in ("started_at", "execution_at", "execution_ms",
+                                   "approval_at", "approval_ms") if isinstance(obs.get(k), (int, float))},
                            duration_ms=meta.get("duration_ms"))
         messages.append(message)
         if role == "assistant":
@@ -85,9 +89,18 @@ def _turn(living, scope):
             if (row.origin_turn_id == scope["turn_id"] and row.person_id == scope["person_id"]
                     and row.origin_session_id == scope["session_id"]):
                 activities.append(dict(title=row.title, summary=row.progress_summary, time=row.created_at))
+    work = overlap = None
+    try:
+        work = work_report(db, scope, messages)
+    except sqlite3.Error:
+        pass  # No projection on pre-archive databases.
+    try:
+        overlap = concurrent_usage(getattr(living, "usage_store", None), scope, messages)
+    except sqlite3.Error:
+        pass  # Usage collection is optional.
     return dict(session_id=scope["session_id"], turn_id=scope["turn_id"], messages=messages,
                 models=models, vectors=vectors, memories=list(memories.values()), prep=prep,
-                activities=activities)
+                activities=activities, work=work, overlap=overlap)
 
 
 class TurnAnalysisMethods:

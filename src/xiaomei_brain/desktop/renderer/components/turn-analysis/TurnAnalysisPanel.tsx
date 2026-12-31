@@ -5,13 +5,16 @@ import { Icon } from "../ui";
 import { formatTokens } from "../../usage";
 import { TurnDetail } from "./TurnDetail";
 import { Timeline } from "./Timeline";
+import { PerformanceView } from "./PerformanceView";
+import { WorkView } from "./WorkView";
 import { RecallView } from "./RecallView";
 import { MemoryAnalysis } from "./MemoryAnalysis";
 import type { InsightRoot, Location } from "./memoryTypes";
 import { dateTime, elapsed, type Drill, type TurnMark, type TurnReport } from "./types";
 import { getTurn, getCall, listMarks, saveMark, deleteMark } from "./data";
 
-type Tab = "timeline" | "memory" | "marks";
+const tabs = ["timeline", "memory", "performance", "work", "marks"] as const;
+type Tab = typeof tabs[number];
 export type TurnTarget = { turnId?: string; tab?: Tab; edit?: boolean; insight?: InsightRoot };
 
 export function TurnAnalysisPanel({ agentId, sessionId, target, onClose }: {
@@ -176,7 +179,7 @@ function TurnBrowser({ agentId, sessionId, target, onClose }: {
     </header>
     {drill ? <TurnDetail report={report!} drill={drill} back={() => setDrill(undefined)} /> : <>
       <nav className="turn-tabs">
-        {(["timeline", "memory", "marks"] as const).map(key =>
+        {tabs.map(key =>
           <button key={key} type="button" aria-pressed={tab === key} onClick={() => select(key)}>
             {key === "marks" && <Icon name="flag" size={14} />}
             {t(`turnAnalysis.${key}`)}
@@ -210,13 +213,13 @@ function TurnBrowser({ agentId, sessionId, target, onClose }: {
                 </button>
               </div>
               <h3>{question?.text || t("turnAnalysis.unavailable")}</h3>
-              <div className="turn-metrics">
+              {tab !== "work" && tab !== "performance" && <div className="turn-metrics">
                 {duration != null && <span>{t("turnAnalysis.duration")} <b>{elapsed(duration)}</b></span>}
                 <span>{t("turnAnalysis.calls")} <b>{report.models.length}</b></span>
                 <span>Tokens <b>{total ? formatTokens(total) : "—"}</b></span>
                 <span>{t("turnAnalysis.latency")} <b>{latency ? elapsed(latency) : "—"}</b></span>
                 <span>{t("turnAnalysis.inPrompt")} <b>{shown} / {report.memories.length}</b></span>
-              </div>
+              </div>}
             </div>
             {edit ? <form className="turn-editor" key={mark?.id || turnId}
               onSubmit={event => { event.preventDefault(); void save(String(new FormData(event.currentTarget).get("note") || "")); }}>
@@ -234,7 +237,9 @@ function TurnBrowser({ agentId, sessionId, target, onClose }: {
               <span>{mark.note || t("turnAnalysis.marked")}</span>
               {!snapshot && <button type="button" onClick={() => openMark(mark)}>{t("turnAnalysis.viewMark")}</button>}
             </div>}
-            {tab === "memory" ? <RecallView report={report} open={setInsight} /> :
+            {tab === "performance" ? <PerformanceView report={report} viewCall={viewCall} open={setDrill} /> :
+              tab === "work" ? <WorkView report={report} open={setInsight} /> :
+              tab === "memory" ? <RecallView report={report} open={setInsight} /> :
               <Timeline report={report} open={setDrill} viewCall={viewCall} recall={() => select("memory")} />}
           </>}
         </>}
