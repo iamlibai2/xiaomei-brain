@@ -42,6 +42,25 @@ class LLMUsageRecord:
     raw_usage: dict[str, Any] | None = None
     input_breakdown: dict[str, int] | None = None
 
+    @classmethod
+    def from_usage(
+        cls, provider: str, model: str, usage: dict[str, Any],
+        latency_ms: float, total_tokens: int,
+    ) -> LLMUsageRecord:
+        context = current_usage_context()
+        return cls(
+            provider=provider, model=model, latency_ms=latency_ms,
+            person_id=context.person_id, session_id=context.session_id,
+            turn_id=context.turn_id, category=context.category,
+            input_tokens=int(usage.get("input_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
+            cached_input_tokens=int(usage.get("cached_input_tokens") or 0),
+            reasoning_tokens=int(usage.get("reasoning_tokens") or 0),
+            total_tokens=total_tokens, exact=bool(usage.get("exact")),
+            raw_usage=dict(usage.get("raw") or {}),
+            input_breakdown=dict(usage.get("input_breakdown") or {}),
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -54,6 +73,20 @@ _CURRENT_USAGE_CONTEXT: ContextVar[UsageContext] = ContextVar(
 
 def current_usage_context() -> UsageContext:
     return _CURRENT_USAGE_CONTEXT.get()
+
+
+def vision_usage_context():
+    """Attribute a tool's vision call to the caller, never to the image's old session."""
+    caller = current_usage_context()
+    category = caller.category
+    if category == "conversation":
+        category = "conversation_vision"
+    elif category == "other":
+        category = "vision"
+    return usage_context(
+        person_id=caller.person_id, session_id=caller.session_id,
+        turn_id=caller.turn_id, category=category,
+    )
 
 
 def current_execution_trace() -> dict[str, Any] | None:

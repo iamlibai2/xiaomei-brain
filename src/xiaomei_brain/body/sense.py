@@ -56,6 +56,7 @@ class Eyes(Sense):
         super().__init__()
         self._face_id = None
         self._vision = None
+        self.vision_usage_callback = None
         self._emotion_detector = None
         self.enabled: bool = True  # 由 /eyes on/off 控制
 
@@ -113,7 +114,9 @@ class Eyes(Sense):
         if not image_bytes:
             return None
 
-        return self.vision.describe(image_bytes, prompt)
+        from ..llm.usage import vision_usage_context
+        with vision_usage_context():
+            return self.vision.describe(image_bytes, prompt, usage_callback=self.vision_usage_callback)
 
     def recognize_faces(self) -> list[dict]:
         """人脸检测 + 身份匹配 + 情绪分析。

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from xiaomei_brain.base.sqlite_store import SQLiteStore
+from xiaomei_brain.llm.usage import usage_context
 from xiaomei_brain.prompts import DAG_SUMMARIZE_PROMPT, DAG_PROMOTE_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -660,6 +661,7 @@ class DAGSummaryGraph(SQLiteStore):
                 lines.append(f"[{timestamp} {label}] {content[:2000]}")
         return "\n".join(lines)
 
+    @usage_context(category="compaction")
     def _llm_summarize(self, formatted: str, prompt_template: str | None = None) -> str | None:
         """Use LLM to generate a summary.
 

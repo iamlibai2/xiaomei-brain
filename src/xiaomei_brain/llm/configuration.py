@@ -378,12 +378,14 @@ class ModelConfigurationService:
             vision_provider, vision_model = self._split_selection(vision)
             vision_config = self._provider_configs()[vision_provider]
             self._register_provider(llm, vision_provider, vision_config)
-            agent.vision_llm = LLMClient(
+            vision_llm = LLMClient(
                 provider=vision_provider,
                 model=vision_model,
                 registry=llm._registry,
                 api_key=vision_config.get("apiKey", ""),
             )
+            vision_llm._usage_callback = getattr(getattr(llm, "_llm", llm), "_usage_callback", None)
+            agent.vision_llm = vision_llm
             agent.vision_model = vision
         else:
             agent.vision_llm = None

@@ -10,6 +10,7 @@ import pytest
 
 from xiaomei_brain.base.shared_embedder import SharedEmbedder
 from xiaomei_brain.consciousness.dream.diagnostics import record_usage, trace_dream
+from xiaomei_brain.llm.usage import current_usage_context
 from xiaomei_brain.consciousness.dream.dream2 import Dream2, _citations
 from xiaomei_brain.consciousness.dream import Dream0Report, Dream1Report, DreamEngine
 from xiaomei_brain.llm.types import NormalizedResponse, ToolCall
@@ -507,6 +508,12 @@ def test_revisit_new_question_after_target_review_shows_topics_not_old_verdict(s
 
 
 def test_invalid_finish_keeps_usage_and_tool_counts_without_advancing(snapshot, caplog):
+    categories = []
+
+    def phase(report):
+        categories.append(current_usage_context().category)
+        return report
+
     responses = iter([
         choose(tokens=15),
         NormalizedResponse("", [call("history_search", query="设备")], usage={"total_tokens": 90}),
@@ -514,6 +521,7 @@ def test_invalid_finish_keeps_usage_and_tool_counts_without_advancing(snapshot, 
     ])
 
     def respond(**kwargs):
+        categories.append(current_usage_context().category)
         response = next(responses)
         record_usage(SimpleNamespace(**response.usage))
         return response
@@ -525,9 +533,11 @@ def test_invalid_finish_keeps_usage_and_tool_counts_without_advancing(snapshot, 
         extractor = SimpleNamespace(formation_service=SimpleNamespace(conversation_db=db))
         engine = DreamEngine(None, None, None, extractor, llm)
         engine.dream2.token_budget = 100
-        engine.dream0.run = Mock(return_value=Dream0Report(time.time()))
-        engine.dream1.run = Mock(return_value=Dream1Report(summary="旧梦"))
+        engine.dream0.run = lambda cutoff: phase(Dream0Report(cutoff))
+        engine.dream1.run = lambda first: phase(Dream1Report(summary="旧梦"))
         report = engine.run()
+        assert categories == ["dream0", "dream1", "dream2", "dream2", "dream2"]
+        assert current_usage_context().category == "other"
         stage = report.stages[-1]
         assert stage.status == "failed" and stage.error == "MemoryReviewProtocolError"
         assert "综合认知失败" in stage.summary and "部分完成" in report.outcome()

@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, TYPE_CHECKING
 
+from ..llm.usage import usage_context
 from .context_pipeline import build_simple_context
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,7 @@ class L3Engine:
             with self._run_lock:
                 self._running = False
 
+    @usage_context(category="reflection")
     def tick_l3(self) -> ConsciousnessReport:
         """清醒态 L3 沉思 — LLM 深度反思。
 

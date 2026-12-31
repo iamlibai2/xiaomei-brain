@@ -64,6 +64,7 @@ from .layer0 import Layer0Autonomous
 from .layer2 import Layer2DefaultNetwork
 from .attention_layer import AttentionLayer
 from ..llm.client import FatalLLMError
+from ..llm.usage import usage_context
 from ..gateway.router import Router, InboundMsg, OutputRoute
 from ..plugin import boot_plugins
 from ..cli.boot import boot_section, boot_line
@@ -329,6 +330,9 @@ class ConsciousLiving(Living):
             llm._llm._usage_callback = _record_llm_usage
         else:
             llm._usage_callback = _record_llm_usage
+        vision_llm = getattr(self.agent, "vision_llm", None)
+        if vision_llm is not None:
+            vision_llm._usage_callback = _record_llm_usage
 
         # Model traces preserve the provider-specific request body separately
         # from conversation memory. They are diagnostic data and never enter
@@ -923,6 +927,8 @@ class ConsciousLiving(Living):
             self.body.register_sense(sense, device)
             logger.info("[ConsciousLiving] 装配器官: %s → %s",
                         sense.name, device.__class__.__name__)
+        if self.body.eyes:
+            self.body.eyes.vision_usage_callback = _record_llm_usage
 
         # 填充延迟绑定引用，使工具函数能解析到 body/identity_mgr
         from ..plugins.body._refs import body_ref, identity_mgr_ref, living_ref
@@ -2160,6 +2166,7 @@ class ConsciousLiving(Living):
         self._on_model_service_failure(error, source="living")
         return True
 
+    @usage_context(category="model_check")
     def _probe_model_service(
         self,
         _state: LivingState,
@@ -2296,6 +2303,7 @@ class ConsciousLiving(Living):
 
     # ── Hooks ────────────────────────────────────────────────────
 
+    @usage_context(category="model_check")
     def _verify_llm(self) -> None:
         """启动时检测 LLM 连通性，不可用则拒绝启动。"""
         llm = self.agent.llm

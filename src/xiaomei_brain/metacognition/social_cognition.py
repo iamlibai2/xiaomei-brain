@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..consciousness.context_pipeline import build_simple_context
+from ..llm.usage import usage_context
 from xiaomei_brain.prompts import SOCIAL_COGNITION_PROMPT
 
 logger = logging.getLogger(__name__)
@@ -125,7 +126,8 @@ class SocialCognition:
             )
 
         # 调用 LLM
-        raw = self._call_llm(prompt)
+        with usage_context(category="social", person_id=person_id, session_id=session_id):
+            raw = self._call_llm(prompt)
         if not raw:
             return SocialCognitionResult(
                 status="failed",

@@ -664,7 +664,7 @@ class Dream2:
             turn_id = "dream2_" + uuid4().hex
             meter = _Meter(self.llm, report, self.token_budget)
             params = history.access(conn, person, session, "", expected_owner=owner.id)
-            with usage_context(person_id=person, session_id=session, turn_id=turn_id, category="dream"):
+            with usage_context(person_id=person, session_id=session, turn_id=turn_id, category="dream2"):
                 overview = _overview(conn, owner, params, pending)
                 if pending:
                     overview["新增对话节选（可能涉及不同对象）"] = _statements(conn, owner, cutoff)
@@ -696,7 +696,7 @@ class Dream2:
                     conn, owner, cutoff or time.time(), refs=linked)
             if report.prior:
                 material["以前涉及的方面"] = [item["aspect"] for item in report.prior.values()]
-                with usage_context(person_id=person, session_id=session, turn_id=turn_id, category="dream"):
+                with usage_context(person_id=person, session_id=session, turn_id=turn_id, category="dream2"):
                     fresh = meter.chat(messages=[
                         {"role": "system", "content": _FRESH_LOOK},
                         {"role": "user", "content": json.dumps(material, ensure_ascii=False)},
@@ -734,7 +734,7 @@ class Dream2:
             final = core.react_nodb(
                 messages=[{"role": "system", "content": _PROMPT + (_COMPARE if report.prior else "")},
                           {"role": "user", "content": json.dumps(material, ensure_ascii=False)}],
-                max_steps=self.max_steps, label="dream", cancel_check=cancel_check,
+                max_steps=self.max_steps, label="dream2", cancel_check=cancel_check,
                 silent=True, quiet=True, final_instruction=_FINISH,
             )
             if not final and cancel_check and cancel_check():

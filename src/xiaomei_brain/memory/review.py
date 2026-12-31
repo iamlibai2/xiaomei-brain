@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from xiaomei_brain.base.message_utils import estimate_tokens
+from xiaomei_brain.llm.usage import usage_context
 from xiaomei_brain.prompts import TURN_BATCH_MEMORY_REVIEW_PROMPT
 from .evidence import (artifact_snapshot_name, episode_sources, memory_ref, person_evidence_time,
                        prior_statements, speaker_name)
@@ -167,11 +168,12 @@ class TurnBatchMemoryReviewer:
             review_objects=subjects.label({"subjects": objects}) or "（无）",
             **self._format_candidates(candidates, set(direct)),
         )
-        response = self.llm.chat(
-            messages=[{"role": "user", "content": prompt}],
-            tools=None,
-            log_level=logging.DEBUG,
-        )
+        with usage_context(category="memory_review", person_id=person_id, session_id=session_id):
+            response = self.llm.chat(
+                messages=[{"role": "user", "content": prompt}],
+                tools=None,
+                log_level=logging.DEBUG,
+            )
         parsed = self._parse_response(str(getattr(response, "content", "") or ""))
         actions = parsed.get("actions")
         if not isinstance(actions, list):

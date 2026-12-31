@@ -282,7 +282,15 @@ class Agent:
     @staticmethod
     def _internal_usage_category(label: str) -> str:
         value = str(label or "").strip().lower()
-        if value in {"intent", "l2", "layer2"} or value.startswith("l2_"):
+        if value == "l2_emergence":
+            return "emergence"
+        if value == "intent":
+            return "intent_decision"
+        if value == "dream2":
+            return "dream2"
+        if value.startswith("mission:"):
+            return "mission"
+        if value in {"l2", "layer2"} or value.startswith("l2_"):
             return "intent"
         if value in {"assignment", "delegation"}:
             return "assignment"
@@ -777,12 +785,14 @@ class Agent:
                                 logger.error("[Agent] self.tools is None, cannot execute %s", tc.name)
                             else:
                                 _tool_call_counts[tc.name] = call_count + 1
-                                result = self._execute_tool_call(
-                                    tc.id,
-                                    tc.name,
-                                    args_dict,
-                                    cancel_check=cancel_check,
-                                )
+                                # A tool may itself ask a model to inspect an image.
+                                with self._llm_usage_scope("conversation"):
+                                    result = self._execute_tool_call(
+                                        tc.id,
+                                        tc.name,
+                                        args_dict,
+                                        cancel_check=cancel_check,
+                                    )
 
                         # Some tools transfer execution ownership to an isolated
                         # runtime. Strip the internal envelope before normal tool
@@ -1626,12 +1636,13 @@ class Agent:
                             logger.error("[Agent] self.tools is None, cannot execute %s", tc.name)
                         else:
                             _tool_call_counts[tc.name] = call_count + 1
-                            result = self._execute_tool_call(
-                                tc.id,
-                                tc.name,
-                                args_dict,
-                                cancel_check=cancel_check,
-                            )
+                            with self._llm_usage_scope(self._internal_usage_category(label)):
+                                result = self._execute_tool_call(
+                                    tc.id,
+                                    tc.name,
+                                    args_dict,
+                                    cancel_check=cancel_check,
+                                )
 
                     if repeated_result_blocked:
                         pass

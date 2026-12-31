@@ -6,6 +6,36 @@ from xiaomei_brain.agent.vision_routing import VisionRoutingError, route_chat_im
 from xiaomei_brain.llm.client import LLMClient
 from xiaomei_brain.llm.model_catalog import ModelInfo
 from xiaomei_brain.llm.types import ModelDefinition, ProviderProfile
+from xiaomei_brain.llm.usage import usage_context
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_camera_vision_reports_once_without_storing_image_data(monkeypatch, reported):
+    from xiaomei_brain.body.perception import vision
+    from xiaomei_brain.body.sense import Eyes
+
+    monkeypatch.setattr(vision, "_VISION_API_KEY", "demo")
+    monkeypatch.setattr(vision, "_VISION_BASE_URL", "https://example.test")
+    monkeypatch.setattr(vision, "_VISION_MODEL", "camera")
+    reply = {"choices": [{"message": {"content": [{"type": "text", "text": "桌子"}]}}]}
+    if reported:
+        reply["usage"] = {"prompt_tokens": 80, "completion_tokens": 7,
+                          "prompt_tokens_details": {"cached_tokens": 30}}
+    monkeypatch.setattr(vision.requests, "post", lambda *a, **kw: SimpleNamespace(
+        raise_for_status=lambda: None, json=lambda: reply,
+    ))
+    eyes = Eyes()
+    monkeypatch.setattr(eyes, "is_available", lambda: True)
+    records = []
+    eyes.vision_usage_callback = records.append
+    with usage_context(category="conversation", session_id="chat", turn_id="now"):
+        assert eyes.see(image_bytes=b"image") == "桌子"
+    record, = records
+    assert (record.category, record.session_id, record.turn_id) == ("conversation_vision", "chat", "now")
+    assert record.exact is reported
+    assert record.total_tokens > 0 and "base64" not in str(record)
+    if reported:
+        assert (record.total_tokens, record.cached_input_tokens) == (87, 30)
 
 
 def make_client(model: ModelDefinition, provider_vision: bool = False) -> LLMClient:

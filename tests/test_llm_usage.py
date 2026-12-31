@@ -11,6 +11,7 @@ from xiaomei_brain.llm.usage import (
     scale_detailed_input_breakdown,
     scale_input_breakdown,
     usage_context,
+    vision_usage_context,
 )
 from xiaomei_brain.llm.usage_store import UsageStore
 
@@ -105,7 +106,7 @@ def test_usage_store_aggregates_period_session_and_turn(tmp_path):
     store.record(_record())
     store.record(_record(
         turn_id="turn-2",
-        category="memory",
+        category="conversation_vision",
         input_tokens=20,
         output_tokens=10,
         total_tokens=30,
@@ -116,8 +117,16 @@ def test_usage_store_aggregates_period_session_and_turn(tmp_path):
         turn_id="turn-3",
         total_tokens=50,
     ))
+    # Even an exact turn-id match does not make a review part of the chat.
+    store.record(_record(category="memory_review"))
+    store.record(_record(category="dream2", turn_id="dream2_01"))
     summary = store.summary(session_id="session-1")
-    assert summary["periods"]["today"]["total_tokens"] == 220
+    for period, totals in summary["periods"].items():
+        assert totals["total_tokens"] == 500
+        assert totals["exact_calls"] == 4 and totals["estimated_calls"] == 1
+        for rows in summary["breakdowns"][period].values():
+            assert sum(item["total_tokens"] for item in rows) == 500
+            assert sum(item["calls"] for item in rows) == 5
     assert summary["current_session"]["total_tokens"] == 170
     assert summary["current_session"]["calls"] == 2
     assert {item["turn_id"] for item in summary["turns"]} == {"turn-1", "turn-2"}
@@ -126,12 +135,34 @@ def test_usage_store_aggregates_period_session_and_turn(tmp_path):
     turn_1 = next(item for item in summary["turns"] if item["turn_id"] == "turn-1")
     assert turn_1["tool_input_tokens"] == 20
     assert turn_1["skill_input_tokens"] == 5
-    assert {item["category"] for item in summary["categories"]} == {"conversation", "memory"}
-    assert summary["periods"]["today"]["tool_input_tokens"] == 60
+    assert {item["category"] for item in summary["categories"]} == {
+        "conversation", "conversation_vision", "memory_review", "dream2",
+    }
+    assert summary["periods"]["today"]["tool_input_tokens"] == 100
+    assert store.summary()["current_session"]["calls"] == 0
+    assert store.list_records(session_id="session-1", category="dream2")["items"][0]["turn_id"] == "dream2_01"
 
     page = store.list_records(session_id="session-1", limit=1)
     assert len(page["items"]) == 1
     assert page["has_more"] is True
+
+
+def test_internal_usage_categories_and_vision_scope():
+    from xiaomei_brain.agent.core import Agent
+
+    classify = Agent._internal_usage_category
+    assert classify("intent") == "intent_decision"
+    assert classify("l2_emergence") == "emergence"
+    assert classify("mission:abc") == "mission"
+    assert classify("work") == "autonomous"
+    for caller, expected in [("conversation", "conversation_vision"), ("work", "autonomous"),
+                             ("dream2", "dream2"), ("other", "vision")]:
+        category = caller if caller == "conversation" else classify(caller)
+        with usage_context(category=category, session_id="current", turn_id="t"):
+            with vision_usage_context():
+                current = current_usage_context()
+                assert (current.category, current.session_id, current.turn_id) == (expected, "current", "t")
+            assert current_usage_context().category == category
 
 
 def test_usage_gateway_methods_require_auth_and_return_summary(tmp_path):

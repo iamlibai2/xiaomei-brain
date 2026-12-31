@@ -611,8 +611,8 @@ class LLMClient:
             total += estimate_tokens(response_content)
         return total
 
+    @staticmethod
     def _resolve_call_usage(
-        self,
         messages: list[dict],
         tools: list[dict] | None,
         response_content: str | None,
@@ -718,24 +718,9 @@ class LLMClient:
                 logger.warning("Token callback failed: %s", e)
         if self._usage_callback and usage and resolved_tokens > 0:
             try:
-                from .usage import LLMUsageRecord, current_usage_context
-                context = current_usage_context()
-                self._usage_callback(LLMUsageRecord(
-                    provider=self.provider,
-                    model=self.model,
-                    input_tokens=int(usage.get("input_tokens", 0) or 0),
-                    output_tokens=int(usage.get("output_tokens", 0) or 0),
-                    cached_input_tokens=int(usage.get("cached_input_tokens", 0) or 0),
-                    reasoning_tokens=int(usage.get("reasoning_tokens", 0) or 0),
-                    total_tokens=resolved_tokens,
-                    exact=bool(usage.get("exact", False)),
-                    latency_ms=latency_ms,
-                    person_id=context.person_id,
-                    session_id=context.session_id,
-                    turn_id=context.turn_id,
-                    category=context.category,
-                    raw_usage=dict(usage.get("raw", {}) or {}),
-                    input_breakdown=dict(usage.get("input_breakdown", {}) or {}),
+                from .usage import LLMUsageRecord
+                self._usage_callback(LLMUsageRecord.from_usage(
+                    self.provider, self.model, usage, latency_ms, resolved_tokens,
                 ))
             except Exception as e:
                 logger.warning("Usage callback failed: %s", e)

@@ -60,6 +60,19 @@ def _save_partial_closing_tag(text: str, tag: str) -> str:
     return ""
 
 
+def normalize_chat_usage(raw: dict | None) -> dict | None:
+    """Shared accounting format for chat, streaming and direct vision requests."""
+    if not raw:
+        return None
+    return {
+        "input_tokens": raw.get("prompt_tokens", 0),
+        "output_tokens": raw.get("completion_tokens", 0),
+        "cached_input_tokens": (raw.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+        "reasoning_tokens": (raw.get("completion_tokens_details") or {}).get("reasoning_tokens", 0),
+        "total_tokens": raw.get("total_tokens", 0),
+    }
+
+
 class ChatCompletionsTransport(Transport):
     """OpenAI Chat Completions API 兼容传输。"""
 
@@ -173,25 +186,12 @@ class ChatCompletionsTransport(Transport):
                     arguments=fn.get("arguments", "{}"),
                 ))
 
-        usage_raw = raw.get("usage", {})
-        usage = None
-        if usage_raw:
-            prompt_details = usage_raw.get("prompt_tokens_details", {}) or {}
-            completion_details = usage_raw.get("completion_tokens_details", {}) or {}
-            usage = {
-                "input_tokens": usage_raw.get("prompt_tokens", 0),
-                "output_tokens": usage_raw.get("completion_tokens", 0),
-                "cached_input_tokens": prompt_details.get("cached_tokens", 0),
-                "reasoning_tokens": completion_details.get("reasoning_tokens", 0),
-                "total_tokens": usage_raw.get("total_tokens", 0),
-            }
-
         return NormalizedResponse(
             content=content,
             tool_calls=tool_calls,
             finish_reason=choice.get("finish_reason", ""),
             reasoning=message.get("reasoning_content"),
-            usage=usage,
+            usage=normalize_chat_usage(raw.get("usage")),
         )
 
     # ── stream_iter ───────────────────────────────────────────
@@ -237,15 +237,7 @@ class ChatCompletionsTransport(Transport):
 
                 usage_raw = chunk.get("usage", {}) or {}
                 if usage_raw:
-                    prompt_details = usage_raw.get("prompt_tokens_details", {}) or {}
-                    completion_details = usage_raw.get("completion_tokens_details", {}) or {}
-                    usage = {
-                        "input_tokens": usage_raw.get("prompt_tokens", 0),
-                        "output_tokens": usage_raw.get("completion_tokens", 0),
-                        "cached_input_tokens": prompt_details.get("cached_tokens", 0),
-                        "reasoning_tokens": completion_details.get("reasoning_tokens", 0),
-                        "total_tokens": usage_raw.get("total_tokens", 0),
-                    }
+                    usage = normalize_chat_usage(usage_raw)
 
                 choices = chunk.get("choices")
                 if not choices:

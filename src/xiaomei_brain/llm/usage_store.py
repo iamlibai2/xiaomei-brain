@@ -13,6 +13,10 @@ from typing import Any
 
 from .usage import LLMUsageRecord
 
+# Background work can legitimately reference the same session (and even turn).
+# Only model requests made while answering the person belong in chat counters.
+_CHAT_SCOPE = "session_id = ? AND category IN ('conversation', 'conversation_vision')"
+
 
 class UsageStore:
     def __init__(self, db_path: str | Path) -> None:
@@ -178,6 +182,8 @@ class UsageStore:
 
     def summary(self, *, session_id: str = "", turn_limit: int = 100) -> dict[str, Any]:
         with self._lock, self._connect() as conn:
+            # A concurrent completion must not appear in just one breakdown.
+            conn.execute("BEGIN")
             periods = {}
             breakdowns = {}
             for period in ("today", "seven_days", "month"):
@@ -208,7 +214,7 @@ class UsageStore:
 
             current_session = self._totals(
                 conn.execute(
-                    self._aggregate_sql("WHERE session_id = ?"),
+                    self._aggregate_sql(f"WHERE {_CHAT_SCOPE}"),
                     (session_id,),
                 ).fetchone()
             ) if session_id else self._totals(None)
@@ -216,7 +222,7 @@ class UsageStore:
             turns: list[dict[str, Any]] = []
             if session_id:
                 turns = [dict(row) for row in conn.execute(
-                    """SELECT turn_id,
+                    f"""SELECT turn_id,
                         SUM(input_tokens) AS input_tokens,
                         SUM(output_tokens) AS output_tokens,
                         SUM(cached_input_tokens) AS cached_input_tokens,
@@ -232,7 +238,7 @@ class UsageStore:
                         SUM(latency_ms) AS latency_ms,
                         MAX(created_at) AS updated_at
                        FROM llm_usage
-                       WHERE session_id = ? AND turn_id <> ''
+                       WHERE {_CHAT_SCOPE} AND turn_id <> ''
                        GROUP BY turn_id ORDER BY updated_at DESC LIMIT ?""",
                     (session_id, max(1, min(int(turn_limit), 500))),
                 ).fetchall()]

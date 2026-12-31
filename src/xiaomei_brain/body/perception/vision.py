@@ -48,7 +48,7 @@ class VisionUnderstanding:
     def is_available(self) -> bool:
         return bool(_VISION_API_KEY and _VISION_BASE_URL and _VISION_MODEL)
 
-    def describe(self, image_bytes: bytes, prompt: str = "描述这个画面") -> str | None:
+    def describe(self, image_bytes: bytes, prompt: str = "描述这个画面", *, usage_callback=None) -> str | None:
         """对图片进行多模态理解。
 
         Args:
@@ -105,21 +105,35 @@ class VisionUnderstanding:
             )
             resp.raise_for_status()
             data = resp.json()
+            latency_ms = (time.time() - started_at) * 1000
             finish_external_model_trace(
                 trace_id,
                 response=data,
-                latency_ms=(time.time() - started_at) * 1000,
+                latency_ms=latency_ms,
             )
             choices = data.get("choices", [])
+            content = ""
             if choices:
                 content = choices[0].get("message", {}).get("content", "")
                 if isinstance(content, list):
                     # 多模态返回可能是数组
                     parts = [p.get("text", "") for p in content
                              if isinstance(p, dict) and p.get("type") == "text"]
-                    return "".join(parts).strip() or None
-                return content.strip() or None
-            return None
+                    content = "".join(parts)
+            if usage_callback:
+                try:
+                    from ...llm.client import LLMClient
+                    from ...llm.transport.chat_completions import normalize_chat_usage
+                    from ...llm.usage import LLMUsageRecord
+                    usage = LLMClient._resolve_call_usage(
+                        payload["messages"], None, content, None, normalize_chat_usage(data.get("usage")),
+                    )
+                    usage_callback(LLMUsageRecord.from_usage(
+                        "vision", payload["model"], usage, latency_ms, usage["total_tokens"],
+                    ))
+                except Exception:
+                    logger.warning("[Vision] 用量记录失败", exc_info=True)
+            return (content or "").strip() or None
         except requests.Timeout:
             if trace_id:
                 finish_external_model_trace(

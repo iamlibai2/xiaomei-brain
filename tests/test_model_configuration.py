@@ -113,6 +113,24 @@ def test_model_configuration_masks_secret_and_hot_applies_selection(tmp_path):
     assert "super-secret-key" not in str(snapshot)
 
 
+def test_hot_swapped_vision_model_shares_only_usage_ledger(tmp_path, monkeypatch):
+    primary = FakeLlm()
+    primary._usage_callback = lambda record: None
+    primary._token_callback = lambda tokens: None
+    agent = SimpleNamespace(llm=primary, vision_model="", vision_llm=None)
+    service = ModelConfigurationService(
+        "xiaomei", living=SimpleNamespace(agent=agent, _chatting=False), base_dir=tmp_path,
+    )
+    service.configure_provider(
+        "demo", base_url="https://models.example.test/v1", api_key="demo-key",
+        models=[configured_model(), configured_vision_model()],
+    )
+    monkeypatch.setattr(model_configuration, "LLMClient", SimpleNamespace)
+    service.set_selection("demo/demo-chat", vision="demo/demo-vision")
+    assert agent.vision_llm._usage_callback is primary._usage_callback
+    assert getattr(agent.vision_llm, "_token_callback", None) is None
+
+
 def test_model_rpc_uses_shared_service_and_rejects_active_provider_removal(tmp_path):
     living = SimpleNamespace(
         agent=SimpleNamespace(

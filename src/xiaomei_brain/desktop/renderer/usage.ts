@@ -21,27 +21,38 @@ export function useTokenUsage(
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const refreshTimer = useRef<number>();
+  const requestId = useRef(0);
 
   const refresh = useCallback(async () => {
     if (!enabled || !agentId) return;
+    const id = ++requestId.current;
     setLoading(true);
-    const response = await window.gateway.getUsageSummary({
-      agentId,
-      sessionId,
-      turnLimit: 120,
-    });
-    if (response.error) {
-      setError(response.error.message || "Unable to load token usage");
-    } else {
+    try {
+      const response = await window.gateway.getUsageSummary({
+        agentId,
+        sessionId,
+        turnLimit: 120,
+      });
+      if (id !== requestId.current) return;
+      if (response.error) throw new Error(response.error.message || "Unable to load token usage");
       setSummary((response.result?.usage || null) as TokenUsageSummary | null);
       setError("");
+    } catch (err) {
+      if (id === requestId.current) setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (id === requestId.current) setLoading(false);
     }
-    setLoading(false);
   }, [agentId, enabled, sessionId]);
 
   useEffect(() => {
     setSummary(null);
+    setError("");
+    setLoading(false);
     if (enabled) void refresh();
+    return () => {
+      requestId.current++;
+      window.clearTimeout(refreshTimer.current);
+    };
   }, [enabled, refresh]);
 
   useEffect(() => {
@@ -53,6 +64,5 @@ export function useTokenUsage(
     });
   }, [agentId, enabled, refresh]);
 
-  useEffect(() => () => window.clearTimeout(refreshTimer.current), []);
   return { summary, loading, error, refresh };
 }

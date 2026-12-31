@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .self_image_proxy import SelfImage
 from xiaomei_brain.consciousness.context_pipeline import build_simple_context
 from xiaomei_brain.consciousness.intent import normalize_intent_record
+from xiaomei_brain.llm.usage import usage_context
 
 
 logger = logging.getLogger(__name__)
@@ -156,7 +157,8 @@ class ActionExecutor:
         if not content:
             # 空的 content：由 LLM 生成（通过 intent/content + SelfImage 状态）
             logger.info("[ActionExecutor] 主动消息内容为空，调用 LLM 生成...")
-            content = self._generate_proactive_content(item)
+            with usage_context(category="proactive", person_id=target_user_id, session_id=target_session_id):
+                content = self._generate_proactive_content(item)
 
         # 执行前先记录要消费的 intent 类型
         intent_type_for_consume = item.metadata.get("intent_type", "") if item.source == "intent" else ""

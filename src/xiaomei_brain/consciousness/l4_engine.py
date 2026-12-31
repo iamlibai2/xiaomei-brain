@@ -20,6 +20,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
+from ..llm.usage import usage_context
+
 if TYPE_CHECKING:
     from .core import Consciousness
     from .associative_chain import AssociativeResult
@@ -136,6 +138,7 @@ class L4Engine:
             with self._run_lock:
                 self._running = False
 
+    @usage_context(category="association")
     def run(self) -> L4Report:
         """执行完整的 L4 五步闭环。"""
         t0 = time.time()

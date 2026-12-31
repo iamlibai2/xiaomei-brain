@@ -20,6 +20,7 @@ from .living import LivingMessage
 from .round_scheduler import RoundScheduler
 from ..llm.client import FatalLLMError
 from ..llm.public_error import model_service_error
+from ..llm.usage import usage_context
 from ..purpose import (
     task_executor,
     IntentResult, IntentType as PurposeIntentType,
@@ -794,11 +795,15 @@ class ConversationDriver:
                     si = getattr(getattr(parent, "consciousness", None), "self_image", None)
 
                     from xiaomei_brain.agent.vision_routing import route_chat_images
-                    routed_images, image_analysis = route_chat_images(
-                        parent.agent,
-                        current_msg.content,
-                        getattr(current_msg, "images", None),
-                    )
+                    with usage_context(
+                        category="conversation_vision", person_id=current_msg.user_id,
+                        session_id=current_msg.session_id, turn_id=current_msg.turn_id,
+                    ):
+                        routed_images, image_analysis = route_chat_images(
+                            parent.agent,
+                            current_msg.content,
+                            getattr(current_msg, "images", None),
+                        )
 
                     from xiaomei_brain.agent.invocations import render_invocation_context
                     invocation_context = render_invocation_context(

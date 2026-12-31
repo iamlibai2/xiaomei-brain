@@ -7,6 +7,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ...llm.usage import usage_context
 from ...memory.review import MemoryReviewProtocolError
 from .diagnostics import trace_dream
 from .dream0 import Dream0, Dream0Report, DreamStageResult
@@ -128,12 +129,14 @@ class DreamEngine:
         cutoff = time.time()
         start = time.monotonic()
         logger.info("[Dream0] 原话核对与记忆整理")
-        first = self.dream0.run(cutoff=cutoff)
+        with usage_context(category="dream0"):
+            first = self.dream0.run(cutoff=cutoff)
         self._log_phase("Dream0", first, start)
 
         before = time.monotonic()
         logger.info("[Dream1] 回溯与反思")
-        second = self.dream1.run(first)
+        with usage_context(category="dream1"):
+            second = self.dream1.run(first)
         self._log_phase("Dream1", second, before)
 
         report = self._combine(first, second)
