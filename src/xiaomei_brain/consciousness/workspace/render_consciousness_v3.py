@@ -795,8 +795,8 @@ def _memory_body(si, *, short, long, shown, budget):
     clues = [m for m in clues if m.get("belief_level") != "synthesis"]
     if not items and not clues:
         return overviews
-    supplements = [m for m in clues if m.get("thread_id")]
-    clues = [m for m in clues if not m.get("thread_id")]
+    supplements = [m for m in clues if m.get("thread_id") or "focus_origin" in m]
+    clues = [m for m in clues if not m.get("thread_id") and "focus_origin" not in m]
     title = "对象记忆" if short and long else ("短期记忆" if short else "长期记忆")
     prefix = [f"\n<{title}>", "以下为摘要，经历不等于现状，未决事项不可定论。用 memory_evidence 按 m0/m1 编号核实原话。"]
     suffix = f"</{title}>"
@@ -907,13 +907,15 @@ def _memory_body(si, *, short, long, shown, budget):
     if supplements:
         seen = set(selected)
         seen.update(m.get("memory_uid") for m in highlighted)
-        heading = "【此前思路补充】仅供接续，不代表与本轮问题有关。"
+        heading = "【此前思路补充】由此前关注或查阅独立找回，仅供接续，不代表与本轮问题有关。"
         for item in supplements:
             if item["memory_uid"] in seen:
                 continue
             state = _memory_groups([item])[0][0]
             observe([item], section=state)
-            line = (f"- {ref_for(item)}[思路 {item['thread_id']} · {state} · {_meaning_label(item)}；"
+            source = f"思路 {item['thread_id']}" if item.get("thread_id") else "此前查阅"
+            origin = f"；关注线索：{item['focus_origin']}" if item.get("focus_origin") else ""
+            line = (f"- {ref_for(item)}[{source} · {state} · {_meaning_label(item)}{origin}；"
                     f"{_format_memory_time(item)}] {item['content']}")
             if add("threads", heading, line, item):
                 seen.add(item["memory_uid"])

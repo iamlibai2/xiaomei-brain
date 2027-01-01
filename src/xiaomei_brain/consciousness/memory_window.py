@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 # disconnect attention text from vector encoding and semantic recall. Narrative
 # memories still use the current user input and therefore remain in context.
 _ENABLE_ATTENTION_VECTOR_RECALL = False
+_FOCUS_SUPPLEMENT_LIMIT = 6
 
 _SEMANTIC_PREP_EXECUTOR = ThreadPoolExecutor(
     max_workers=2,
@@ -46,18 +47,15 @@ def _semantic_memory_channels(
     user_id: str,
     user_input: str,
     attention_query: str,
+    focus_query: str = "",
 ) -> dict[str, Any]:
-    """Prepare the three independent semantic memory channels together.
-
-    The current message and, when enabled, attention state are embedded in one
-    batch. The current-message vector is shared by narrative and common-memory
-    recall, avoiding another model request without dropping narrative context.
-    """
+    """Batch distinct queries, not their results. Narrative uses only the message."""
     started = time.perf_counter()
     result: dict[str, Any] = {
         "narratives": [],
         "user": [],
         "attention": [],
+        "focus": [],
         "elapsed_ms": 0,
     }
     vector_attention_query = (
@@ -71,12 +69,13 @@ def _semantic_memory_channels(
     vectors: dict[str, list[float]] = {}
     if supports_preembedded:
         texts = list(dict.fromkeys(
-            text for text in (user_input, vector_attention_query) if text
+            text for text in (user_input, focus_query, vector_attention_query) if text
         ))
         try:
             embedded = embed_batch(texts, source="memory.window.recall")
             vectors = dict(zip(texts, embedded))
             result["query_vector"] = vectors.get(user_input)
+            result["focus_vector"] = vectors.get(focus_query)
             # Lazy table opening is not designed to race. Open each table once
             # before the independent read queries fan out.
             longterm._get_lance_table()
@@ -101,42 +100,32 @@ def _semantic_memory_channels(
             kwargs["_query_vector"] = vectors.get(user_input)
         return longterm.search_narratives(**kwargs) or []
 
-    def current_input() -> list[dict]:
-        if not user_input:
+    def common(query, *, record_access=True) -> list[dict]:
+        if not query:
             return []
         kwargs = {
             "user_id": user_id,
             "top_k": 20,
             "mem_type": "common",
         }
+        if not record_access:
+            kwargs["record_access"] = False
         if supports_preembedded:
-            kwargs["_query_vector"] = vectors.get(user_input)
-        return longterm.recall(user_input, **kwargs) or []
-
-    def attention() -> list[dict]:
-        if (
-            not vector_attention_query
-            or vector_attention_query == "平静，等待中"
-        ):
-            return []
-        kwargs = {
-            "user_id": user_id,
-            "top_k": 20,
-            "mem_type": "common",
-        }
-        if supports_preembedded:
-            kwargs["_query_vector"] = vectors.get(vector_attention_query)
-        return longterm.recall(vector_attention_query, **kwargs) or []
+            kwargs["_query_vector"] = vectors.get(query)
+        return longterm.recall(query, **kwargs) or []
 
     jobs = {
         "narratives": narrative,
-        "user": current_input,
-        "attention": attention,
+        "user": lambda: common(user_input),
     }
+    if vector_attention_query and vector_attention_query != "平静，等待中":
+        jobs["attention"] = lambda: common(vector_attention_query)
+    if focus_query and focus_query != user_input:
+        jobs["focus"] = lambda: common(focus_query, record_access=False)
     if supports_preembedded:
         # LanceDB reads target separate tables/vectors. SQLite writes remain
         # protected by CoordinatedConnection's per-database transaction gate.
-        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="memory-recall") as pool:
+        with ThreadPoolExecutor(max_workers=len(jobs), thread_name_prefix="memory-recall") as pool:
             futures = {
                 name: pool.submit(contextvars.copy_context().run, operation)
                 for name, operation in jobs.items()
@@ -162,6 +151,8 @@ def _semantic_memory_channels(
                     name,
                     exc_info=True,
                 )
+    if focus_query and focus_query == user_input:
+        result["focus"] = result["user"]
     result["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
     return result
 
@@ -230,6 +221,9 @@ def refresh_memory_window(
         last_snapshot=getattr(si, "_last_attention_snapshot", None),
     )
 
+    focus_query, focus_refs = ("", ())
+    if user_input and session_id and cognition and cognition.query == user_input and short_term:
+        focus_query, focus_refs = cognition.recall_cue(user_id, session_id)
     semantic_future: Future[dict[str, Any]] | None = None
     if longterm:
         semantic_future = _SEMANTIC_PREP_EXECUTOR.submit(
@@ -239,6 +233,7 @@ def refresh_memory_window(
             user_id=user_id,
             user_input=user_input or "",
             attention_query=attention_query,
+            focus_query=focus_query,
         )
 
     # ── 2. DAG 摘要 ────────────────────────────────────
@@ -345,6 +340,7 @@ def refresh_memory_window(
             logger.warning("[MemoryWindow] 召回记忆获取失败: %s", e)
 
     # 短期记忆复用本轮输入向量；没有向量时仍可独立按文本召回。
+    foreground = []
     if short_term:
         try:
             vector = semantic.get("query_vector")
@@ -361,6 +357,26 @@ def refresh_memory_window(
             logger.warning("[MemoryWindow] 短期记忆召回失败: %s", e)
 
         observe(short_term_memories, "short", short=True)
+        if focus_query or focus_refs:
+            seeds = []
+            if focus_query == user_input:
+                seeds = short_term_memories
+            elif focus_query:
+                try:
+                    seeds = short_term.recall(
+                        focus_query, person_id=user_id, session_id=session_id, limit=20,
+                        query_vector=semantic.get("focus_vector"),
+                    ) or []
+                except Exception:
+                    logger.warning("[MemoryWindow] 关注方向短期查询失败，保留编号回查", exc_info=True)
+            try:
+                foreground = short_term.recall_focus(
+                    focus_refs, seeds, semantic.get("focus", []), person_id=user_id, query=focus_query,
+                    session_id=session_id, turn_id=turn_id, before_id=message_id,
+                )
+                observe(foreground, "focus")
+            except Exception:
+                logger.warning("[MemoryWindow] 关注方向回查失败，保留当前问题召回", exc_info=True)
         if callable(getattr(type(short_term), "complete_window", None)):
             try:
                 short_term_memories, recalled_memories = short_term.complete_window(
@@ -570,9 +586,20 @@ def refresh_memory_window(
             known = {m.get("memory_uid") for group in (short_term_memories, recalled_memories,
                                                        important_memories, recall_clues)
                      for m in group if not m.get("directory_only")}
-            candidates = (short_term.recall_threads(thread_refs, person_id=user_id, query=user_input)
-                          if thread_refs else [])
+            candidates = cognition.focus_for_display(foreground, short_term_memories + recalled_memories)
+            if len(candidates) != len(foreground):
+                kept = {m["memory_uid"] for m in candidates}
+                observe([m for m in foreground if m["memory_uid"] not in kept], reason="other_focus")
+            if not candidates and thread_refs:
+                candidates = short_term.recall_threads(thread_refs, person_id=user_id, query=user_input)
+            observe([m for m in candidates if m["memory_uid"] in known], reason="covered")
             supplements = [m for m in candidates if m["memory_uid"] not in known]
+            observe(supplements[_FOCUS_SUPPLEMENT_LIMIT:], reason="rank")
+            supplements = supplements[:_FOCUS_SUPPLEMENT_LIMIT]
+            current = cognition.previous.current
+            for m in supplements:
+                if current and "focus_origin" in m:
+                    m["thread_id"] = current.id
             observe(supplements, "thread")
             if supplements:
                 opened = {m["memory_uid"] for m in supplements}

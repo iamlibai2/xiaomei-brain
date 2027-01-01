@@ -1,13 +1,14 @@
 """Same question and storage, with or without a prior line of thought."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tests.test_integration_context_assembly import _make_mock_agent
 from tests.test_memory_evolution import ALICE, BELIEF, EVENT, case, reviewed_turn, review_changes, turn
 from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.cognition import CognitiveSpace
 from xiaomei_brain.consciousness.context_pipeline import build_context
+from xiaomei_brain.consciousness.memory_window import _semantic_memory_channels
 from xiaomei_brain.consciousness.self_image_proxy import SelfImage
 from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
 from xiaomei_brain.memory import subjects
@@ -58,6 +59,98 @@ def test_attention_changes_real_view_before_review_not_the_facts(_execution, cas
     # The current message is never its own historical input, even with a stale handle.
     same_turn = assemble("msg:3", message_id=3)[1]
     assert "【本轮关注】" not in same_turn and "msg:3" not in same_turn
+
+
+@patch("xiaomei_brain.consciousness.context_pipeline.render_execution_context", return_value="执行区")
+def test_focus_finds_unreferenced_fact_without_message_hits(_execution, case):
+    _, service, _ = case
+    reviewed_turn(case, "1", "返程改到清晨。", [
+        dict(BELIEF, subject="返程", aspect="时间", content="返程改到清晨。")])
+    store = service.short_term
+    agent = _make_mock_agent(user_id="alice", session_id="a")
+    agent.memory_scope_id = "alice"
+    agent.short_term_memory = store
+    space = CognitiveSpace()
+    key = space.begin_chat(agent).key
+    assert space.begin_review(*key, []).commit([dict(activity="new", focus="核对出发时刻")])
+    # Neither a name nor a reference. Only the focus search knows this row.
+    hit = dict(store.get_active(1), semantic_match=.91)
+    with patch.object(store, "recall", side_effect=lambda q, **kw: [hit] if q == "核对出发时刻" else []):
+        text = build_context(agent, "然后呢？", self_image=SelfImage(),
+                             cognition=space.begin_chat(agent))[0]["content"]
+    assert text.count("返程改到清晨。") == 1 and "此前思路补充" in text
+    assert [m["id"] for m in agent.current_memory_references] == ["m0:1"]
+
+
+def test_foreground_is_separately_ranked_without_counting_a_second_visit(case):
+    _, service, _ = case
+    long = service.long_term
+    long._get_lance_table = Mock()
+    long._get_narrative_lance_table = Mock()
+    long.search_narratives = Mock(return_value=[])
+    long._embed_batch.side_effect = lambda texts, **kw: [[i] for i, _ in enumerate(texts)]
+    long.recall.side_effect = lambda q, **kw: [dict(query=q, **kw)]
+    args = dict(user_id="alice", user_input="还有吗", attention_query="平静，等待中")
+    found = _semantic_memory_channels(long, focus_query="复查船期", **args)
+    long._embed_batch.assert_called_once_with(["还有吗", "复查船期"], source="memory.window.recall")
+    assert found["query_vector"] == found["user"][0]["_query_vector"] == [0]
+    assert found["focus_vector"] == found["focus"][0]["_query_vector"] == [1]
+    assert found["focus"][0]["record_access"] is False
+    assert long.recall.call_count == 2
+    long.recall.reset_mock()
+    same = _semantic_memory_channels(long, focus_query="还有吗", **args)
+    assert same["focus"] == same["user"] and long.recall.call_count == 1
+
+
+@patch("xiaomei_brain.consciousness.context_pipeline.render_execution_context", return_value="执行区")
+def test_direct_read_without_review_opens_authorized_evidence_only(_execution, case):
+    _, service, _ = case
+    reviewed_turn(case, "1", "茶室从二楼进入。", [
+        dict(BELIEF, subject="茶室", aspect="入口", content="茶室从二楼进入。")])
+    agent = _make_mock_agent(user_id="alice", session_id="a")
+    agent.memory_scope_id = "alice"
+    agent.short_term_memory = service.short_term
+    now = 0
+    space = CognitiveSpace(clock=lambda: now)
+    _consult(space, agent, "msg:1")
+    current = space.begin_chat(agent)
+    assert current.recall_cue("alice", "a") == ("", ("msg:1",))
+    assert current.recall_cue("bob", "a") == current.recall_cue("alice", "b") == ("", ())
+
+    def prompt(before):
+        with patch.object(service.short_term, "recall", return_value=[]):
+            return build_context(agent, "嗯", user_message_id=before, self_image=SelfImage(),
+                                 cognition=space.begin_chat(agent))[0]["content"]
+
+    assert "茶室从二楼进入。" not in prompt(1)
+    assert "茶室从二楼进入。" in prompt(3)
+    now = 301
+    assert "茶室从二楼进入。" not in prompt(4)
+
+
+def test_speculative_long_term_query_does_not_change_access_history(case):
+    _, service, _ = case
+    long = service.long_term
+    mid = long.store("渡船改期", user_id="alice", mem_type="common")
+    del long.recall  # Use the real long-term implementation instead of the fixture's stub.
+    table = Mock()
+    long._get_lance_table = Mock(return_value=table)
+    table.search.return_value.metric.return_value.where.return_value.limit.return_value.to_list.return_value = [
+        {"id": mid, "_distance": .1}]
+
+    def history():
+        return tuple(long._get_conn().execute(
+            "SELECT access_count, last_accessed FROM memories WHERE id=?", (mid,)).fetchone())
+
+    initial = history()
+    args = dict(user_id="alice", mem_type="common", _query_vector=[1., 0.])
+    assert long.recall("行程", record_access=False, **args)[0]["id"] == mid
+    assert history() == initial
+    table.search.side_effect = RuntimeError("vector offline")
+    assert long.recall("渡船", record_access=False, **args)[0]["id"] == mid
+    assert history() == initial
+    assert long.recall("渡船", **args)[0]["id"] == mid
+    assert history()[0] == initial[0] + 1
 
 
 def test_previous_input_needs_a_finished_turn_and_a_current_match(case):
@@ -164,12 +257,14 @@ def test_turn_reopens_background_without_changing_review_focus(_execution, case)
         messages = build_context(agent, query, self_image=SelfImage(), cognition=space.begin_chat(agent))
         return messages[0]["content"]
 
-    # No query hit: the two handles are discoverable but neither is a fact for this turn.
+    # Same uninformative input and same two weak seeds. Only the independent
+    # foreground may open its own record; the background remains a pointer.
     for change in (dict(activity=1), dict(activity=2), dict(activity="pause")):
         text = project(change)
-        assert "翠苑入口在西侧" not in text and "合兴从南门进" not in text
+        assert text.count("翠苑入口在西侧") == int(change["activity"] == 1)
+        assert text.count("合兴从南门进") == int(change["activity"] == 2)
         assert "s:1 翠苑" in text and "s:2 合兴" in text
-        assert "此前思路补充" not in text
+        assert ("此前思路补充" in text) == (change["activity"] != "pause")
         both = project(change, "翠苑、合兴怎么进？")
         assert both.count("翠苑入口在西侧") == both.count("合兴从南门进") == 1
 
@@ -343,6 +438,22 @@ def test_scoped_handles_cannot_pull_in_another_person_or_group(case):
     assert visible("alice") == []
     assert visible("bob") == [1]
     assert visible("conversation:room") == [2]
+    assert not service.short_term.recall_focus(
+        refs[1], [], [], person_id="alice", query="", session_id="a", turn_id="", before_id=12)
+
+
+def test_foreground_text_opens_only_its_named_object_even_without_search_seeds(case):
+    _, service, _ = case
+    for tid, subject, fact in (("1", "渡轮", "渡轮从南岸出发。"), ("2", "索道", "索道从北岸出发。")):
+        reviewed_turn(case, tid, fact, [dict(BELIEF, subject=subject, aspect="起点", content=fact)])
+
+    def search(name):
+        rows = service.short_term.recall_focus((), [], [], query=name, person_id="alice",
+                                               session_id="a", turn_id="", before_id=7)
+        return [m["content"] for m in rows]
+
+    assert search("留意渡轮") == ["渡轮从南岸出发。"]
+    assert search("留意索道") == ["索道从北岸出发。"]
 
 
 def test_primary_rows_keep_their_budget_and_thread_rows_respect_layer_switches():

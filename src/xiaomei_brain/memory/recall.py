@@ -328,38 +328,64 @@ def expand(conn, owner, ids, query, items, *, short, now, events=True, owned_edg
     return items + extra
 
 
+def _focus_facets(conn, owner, ids, query, recent, permanent, now):
+    """Expand direct facets and current conflicts, never a second graph hop."""
+    direct = {m["memory_uid"] for m in recent + permanent}
+    recent = expand(conn, owner, ids, query, recent, short=True, now=now, events=False)
+    permanent = expand(conn, owner, ids, query, permanent, short=False, now=now, events=False)
+    short, long = follow_beliefs(conn, recent + permanent, now=now)
+    items = ordered_memories(recent + short, permanent + long)
+    detached = subjects.detached_relations(conn, items)
+    subjects.describe(conn, items)
+    items.sort(key=lambda m: (m["memory_uid"] in direct, m.get("score", 0), m["created_at"]),
+               reverse=True)
+    return [m for m in prioritize(items)
+            if m.get("memory_uid") and m["memory_uid"] not in detached
+            and m.get("belief_level") != "synthesis" and (m["scope_type"], m["scope_id"]) == owner]
+
+
 def recall_threads(conn, thread_refs, *, person_id, query):
-    """Reopen reviewed handles and their direct facets, not another semantic search."""
+    """Exact handles for a direction independently reopened by this message."""
+    owner = MemoryScope.from_key(person_id)
+    result = {}
+    now = time.time()
+    for activity, refs in thread_refs.items():
+        links, short, long = _attention_links(conn, owner, dict.fromkeys(refs, 1), "", "", None, now)
+        ids = [sid for ref in links if (sid := subjects.resolve(conn, owner, ref)) is not None]
+        for m in _focus_facets(conn, owner, ids, query, short, long, now):
+            result.setdefault(m["memory_uid"], dict(m, thread_id=activity, discovered_via=f"思路 {activity}"))
+    return list(result.values())
+
+
+def recall_focus(conn, refs, recent, permanent, *, person_id, query, session_id, turn_id, before_id):
+    """Search by foreground alone. Reload even semantic hits by scoped, versioned ID."""
     owner = MemoryScope.from_key(person_id)
     now = time.time()
-    result = {}
-    for activity, refs in thread_refs.items():
-        ids = [sid for ref in refs if (sid := subjects.resolve(conn, owner, ref)) is not None]
-        recent, permanent = _revisited_memories(conn, owner, refs, now)
-        direct = recent + permanent
-        if not direct and not ids:
-            continue
-        subjects.describe(conn, direct)
-        for item in direct:
-            if primary := subjects.primary_ref(item):
-                ids.append(int(primary[2:]))
-        ids = list(dict.fromkeys(ids))
-        recent = expand(conn, owner, ids, query, recent, short=True, now=now, events=False)
-        permanent = expand(conn, owner, ids, query, permanent, short=False, now=now, events=False)
-        # Retain conflicts even if the other claim wasn't among the original handles.
-        short, long = follow_beliefs(conn, recent + permanent, now=now)
-        items = ordered_memories(recent + short, permanent + long)
-        detached = subjects.detached_relations(conn, items)
-        subjects.describe(conn, items)
-        anchors = {m["memory_uid"] for m in direct}
-        items.sort(key=lambda m: (m["memory_uid"] in anchors, m.get("score", 0), m["created_at"]),
-                   reverse=True)
-        for m in prioritize(items):
-            uid = m["memory_uid"]
-            if (uid and uid not in detached and m.get("belief_level") != "synthesis"
-                    and (m["scope_type"], m["scope_id"]) == owner):
-                result.setdefault(uid, dict(m, thread_id=activity, discovered_via=f"思路 {activity}"))
-    return list(result.values())
+    weights = dict.fromkeys(refs, 2)
+    scores = {}
+    names = subjects.mentions(conn, owner, query) if query else None
+    if names and not names.ambiguous:
+        if names.literal:
+            weights.update({f"s:{sid}": 2 for sid in names.ids})
+        # Short-term recall also returns recent but unrelated rows. Only actual
+        # matches can open objects. Resolve a bounded head from each tier.
+        for rows, short in ((recent, True), (permanent, False)):
+            hits = [m for m in rows if (m.get("scope_type"), m.get("scope_id")) == owner
+                    and m.get("belief_level") != "synthesis" and _question_hit(m, query)]
+            for m in hits[:subjects.ROOT_LIMIT]:
+                if ref := evidence.memory_ref(m["id"], short=short):
+                    weights.setdefault(ref, 1)
+                    scores[ref] = m.get("score", 0)
+    links, short, long = _attention_links(conn, owner, weights, session_id, turn_id, before_id, now)
+    for m in short + long:
+        m["score"] = scores.get(links[m["memory_uid"]][1], 0)
+    ids = [sid for ref in links if (sid := subjects.resolve(conn, owner, ref)) is not None]
+    items = _focus_facets(conn, owner, ids, query, short, long, now)
+    for m in items:
+        link = links.get(m["memory_uid"]) or links.get(subjects.primary_ref(m))
+        m["focus_origin"] = link[1] if link and link[1] in refs else ""
+        m["discovered_via"] = "此前查阅 " + m["focus_origin"] if m["focus_origin"] else "关注方向"
+    return items
 
 
 def object_order(items: list[dict], ids: list[int], query: str, *, seeds=False) -> list[dict]:
@@ -826,7 +852,7 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         if (chat and not subject_ref and attention is not None and attention.key == (person_id, session_id)
                 and attention.query == query):
             initial = named or {f"s:{sid}" for sid in target}
-            weights = attention.select(recent, permanent, initial, ambiguous=ambiguous)
+            weights = attention.select(recent, permanent, initial, ambiguous=ambiguous, named=named)
             if weights and (target or hits):
                 links, short, long = _attention_links(conn, owner, weights, session_id, turn_id, before_id, now)
                 # Without a name or strong root, open only a unique object independently

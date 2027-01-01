@@ -267,8 +267,24 @@ class CognitiveTurn:
         self._continuation = continuation
         self._last_selected = next((a for a in self.previous.items if recent and a.id == previous.last_selected), None)
         self._selected: Focus | None = None
+        self._named: set[str] = set()
+        self._ambiguous = False
         self.observations = Observations()
         self._finished = False
+
+    def recall_cue(self, owner: str, session_id: str | None) -> tuple[str, tuple[str, ...]]:
+        """A retrieval key from the frozen scene, before seeing any message hits."""
+        if self.key != (owner, session_id) or self.previous.paused:
+            return "", ()
+        current = self._snapshot.current
+        # Before the first review a deliberate reading is already a useful key.
+        # Never renew a lookup with automatic results or a background association.
+        readings = (a.ref for a in self._snapshot.active
+                    if a.source != "复盘关联" and valid_ref(a.ref)
+                    and (not current or a.touched_at > current.touched_at))
+        refs = dict.fromkeys(current.refs if current else ())
+        refs.update(dict.fromkeys(readings))
+        return (current.focus if current else ""), tuple(refs)
 
     def attend(self, owner: str, session_id: str | None, query: str,
                message_id: int | None = None) -> CognitiveTurn | None:
@@ -280,11 +296,28 @@ class CognitiveTurn:
             self._input_ref = f"msg:{message_id}"
         return self
 
+    def focus_for_display(self, candidates: list[dict], primary: list[dict]) -> list[dict]:
+        """Only presentation depends on the input; a cue cannot select itself."""
+        if self._ambiguous or self._continuation:
+            return []
+        if self._selected:
+            return candidates if self._selected == self.previous.current else []
+        if not self._named:
+            return candidates
+        # A different named topic takes precedence. A direct facet already
+        # opened by the question can still connect a more specific focus.
+        opened = self._named.union(obj["id"] for row in primary
+                                   for obj in row.get("subjects", ()) if obj.get("role") != "related")
+        return [row for row in candidates
+                if any(obj["id"] in opened for obj in row.get("subjects", ()))]
+
     def select(self, recent: list[dict], permanent: list[dict], roots: set[str], *,
-               ambiguous: bool) -> dict[str, int]:
+               ambiguous: bool, named: set[str] | None = None) -> dict[str, int]:
         """Choose from independent hits, before opening any branches or past directions."""
         self.thread_refs = {}
         self._selected = None
+        self._named = named or set()
+        self._ambiguous = ambiguous
         if ambiguous or not self.query:
             return {}
         self.thread_refs = self.recall_refs(*self.key, recent=recent, permanent=permanent, roots=roots)

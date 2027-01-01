@@ -18,7 +18,7 @@ from xiaomei_brain.base.sqlite_store import SQLiteStore
 from .evolution import (Meaning, Revision, correct_episode, ensure_evolution_schema, reject_replay,
                         revise_belief, search_text)
 from .recall import (complete_window, expand, follow_beliefs, independent_episodes,
-                     object_order, prioritize, rank_roots, recall_threads, relevance, reply_only)
+                     object_order, prioritize, rank_roots, recall_focus, recall_threads, relevance, reply_only)
 from .scope import MemoryScope, visible_sql
 from . import subjects
 
@@ -720,6 +720,10 @@ class ShortTermMemoryStore(SQLiteStore):
 
     def recall_threads(self, thread_refs, *, person_id, query):
         return recall_threads(self._get_conn(), thread_refs, person_id=person_id, query=query)
+
+    def recall_focus(self, refs, recent, permanent, *, person_id, query, session_id, turn_id, before_id):
+        return recall_focus(self._get_conn(), refs, recent, permanent, person_id=person_id, query=query,
+                            session_id=session_id, turn_id=turn_id, before_id=before_id)
 
     def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None, subject_ref="",
                         include_calculated=False, session_id="", turn_id="", before_id=None, clues=None,

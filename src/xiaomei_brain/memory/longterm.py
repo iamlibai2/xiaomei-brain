@@ -1494,6 +1494,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         *,
         include_calculated: bool = False,
         _query_vector: list[float] | None = None,
+        record_access: bool = True,
     ) -> list[dict[str, Any]]:
         """Recall memories by semantic similarity.
 
@@ -1512,6 +1513,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             mem_type: Optional memory type to filter by (e.g. 'common').
                       If None, no type filter is applied.
             include_calculated: Include historical calculations for explicit lookup only.
+            record_access: False for speculative lookups, not a new consultation.
         """
         # Clean surrogate characters from query
         try:
@@ -1564,6 +1566,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                 type_weights,
                 mem_type,
                 query_vector=_query_vector, include_calculated=include_calculated,
+                record_access=record_access,
             )
             from xiaomei_brain.base.vector_trace import record_vector_trace
             recalled = project(result)
@@ -1589,7 +1592,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             try:
                 result = self._keyword_recall(
                     query, user_id, top_k, sources, scene, time_range, context, type_weights, mem_type,
-                    include_calculated=include_calculated,
+                    include_calculated=include_calculated, record_access=record_access,
                 )
                 return project(result)
             except Exception as e2:
@@ -1679,6 +1682,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         *,
         include_calculated: bool = False,
         query_vector: list[float] | None = None,
+        record_access: bool = True,
     ) -> list[dict[str, Any]]:
         """Semantic recall using LanceDB vector search."""
         recall_started = time.perf_counter()
@@ -1763,13 +1767,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         # Batch fetch tags (N+1 fix)
         tag_map = self._get_tags_batch([r["id"] for r in rows])
 
-        # Batch update access counts (N+1 fix)
-        now = time.time()
-        conn.executemany(
-            "UPDATE memories SET access_count = access_count + 1, last_accessed = ? WHERE id = ?",
-            [(now, r["id"]) for r in rows],
-        )
-        conn.commit()
+        if record_access:
+            self._record_recall_access(conn, rows, now)
         sqlite_elapsed_ms = round((time.perf_counter() - sqlite_started) * 1000)
 
         result = []
@@ -1829,6 +1828,14 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
 
         return result[:top_k]
 
+    @staticmethod
+    def _record_recall_access(conn, rows, now):
+        conn.executemany(
+            "UPDATE memories SET access_count = access_count + 1, last_accessed = ? WHERE id = ?",
+            [(now, r["id"]) for r in rows],
+        )
+        conn.commit()
+
     def _keyword_recall(
         self, query: str, user_id: str, top_k: int,
         sources: list[str] | None = None, scene: str | None = None,
@@ -1836,7 +1843,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         context: str = "auto",
         type_weights: dict[str, float] | None = None,
         mem_type: str | None = None,
-        *, include_calculated: bool = False,
+        *, include_calculated: bool = False, record_access: bool = True,
     ) -> list[dict[str, Any]]:
         """Literal fallback when the embedding index is unavailable."""
         conn = self._get_conn()
@@ -1875,13 +1882,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         # Batch fetch tags (N+1 fix)
         tag_map = self._get_tags_batch([r["id"] for r in unique_rows])
 
-        # Batch update access counts (N+1 fix)
-        now = time.time()
-        conn.executemany(
-            "UPDATE memories SET access_count = access_count + 1, last_accessed = ? WHERE id = ?",
-            [(now, r["id"]) for r in unique_rows],
-        )
-        conn.commit()
+        if record_access:
+            self._record_recall_access(conn, unique_rows, now)
 
         for r in unique_rows:
             d = dict(r)
