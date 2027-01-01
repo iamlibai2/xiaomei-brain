@@ -34,11 +34,17 @@ class Observations:
 
     def consulted(self) -> frozenset[str]:
         """Only deliberate lookups, not all hits returned alongside them."""
-        return frozenset(ref for kind in ("查询对象", "查过证据", "查阅")
+        return frozenset(ref for kind in ("已查对象", "查过证据", "查阅")
                          for ref in self._refs.get(kind, ()))
 
     def checked(self) -> frozenset[str]:
         return frozenset(self._refs.get("查过证据", ()))
+
+    def readings(self) -> Iterable[tuple[str, str]]:
+        """A requested ID alone, a directory and incidental hits are not readings."""
+        for kind in ("已查对象", "查过证据", "查阅", "文档阅读结果"):
+            for ref in self._refs.get(kind, ()):
+                yield ref, kind
 
     def tool(self, name: str, result: str, message_id: int | None, *, subject_ref="") -> None:
         if name in ("memory_search", "memory_evidence", "history_search"):
@@ -47,6 +53,18 @@ class Observations:
             focus.read_result(name, result, "")
             if name in ("memory_search", "history_search") and subject_ref:
                 self._add("查询对象", [subject_ref])
+                if valid_ref(subject_ref) and subject_ref.startswith("s:"):
+                    if name == "memory_search" and focus.returned:
+                        self._add("已查对象", [subject_ref])
+                    elif name == "history_search":
+                        try:
+                            data = json.loads(result)
+                        except (ValueError, RecursionError):
+                            return
+                        if (isinstance(data, dict) and not data.get("error")
+                                and data.get("success") is not False
+                                and isinstance(data.get("messages"), list) and data["messages"]):
+                            self._add("已查对象", [subject_ref])
             self._add("搜索返回", focus.returned)
             self._add("查过证据", focus.checked)
         elif name == "history_read":
@@ -63,5 +81,5 @@ class Observations:
     def summary(self, *, automatic: bool = False) -> str:
         return "；".join(
             kind + " " + ",".join(refs) for kind, refs in self._refs.items()
-            if (kind == "自动呈现") == automatic
+                         if kind != "已查对象" and (kind == "自动呈现") == automatic
         )

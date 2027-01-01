@@ -55,6 +55,7 @@ from .intent import Intent
 from .storage import ConsciousnessStorage
 from .self_image_proxy import SelfImage
 
+from ..cognition import CognitiveSpace
 from ..drive import DriveEngine
 from ..purpose import PurposeEngine, IntentUnderstanding
 from .conversation_driver import ConversationDriver
@@ -472,6 +473,8 @@ class ConsciousLiving(Living):
         # ── GoalRunStorage（统一任务执行持久化）──
         from ..metacognition import GoalRunStorage
         goal_run_storage = GoalRunStorage(db_path)
+
+        self.cognition = CognitiveSpace()
 
         # ConversationDriver: 对话驱动（消息路由、ReAct、RoundScheduler 后处理）
         # GoalManager 内嵌其中，负责目标全生命周期（意图分析、PACE 执行、确认）
@@ -2635,6 +2638,7 @@ class ConsciousLiving(Living):
 
     def _on_stop(self) -> None:
         """停止时保存状态并关闭通讯服务。"""
+        self.cognition.close()
         dispatcher = getattr(self, "_dispatcher", None)
         if dispatcher is not None:
             dispatcher.stop_autonomous_execution()

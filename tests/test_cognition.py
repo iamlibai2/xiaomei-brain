@@ -12,6 +12,7 @@ from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.cognition import CognitiveSpace
 from xiaomei_brain.cognition.reply import visible_reply
 from xiaomei_brain.consciousness.config import LivingConfig
+from xiaomei_brain.consciousness.conversation_driver import ConversationDriver
 from xiaomei_brain.consciousness.living import LivingMessage
 from xiaomei_brain.llm.types import NormalizedResponse, ToolCall
 from xiaomei_brain.memory.conversation_db import ConversationDB
@@ -34,6 +35,108 @@ def decision(**fields):
 def update(turn, **delta):
     review = turn._space.begin_review(*turn.key, [])
     assert review.commit([delta])
+
+
+def test_readings_live_without_review_and_fade_without_another_chat():
+    now = 0
+    space = CognitiveSpace(clock=lambda: now)
+    scene = chat()
+    turn = space.begin_chat(scene)
+    turn.prompt([{"id": "m0:7"}])
+    turn.observations.tool("history_read", '{"ref":"source:1","text":"内容"}', 1)
+    turn.observations.tool("history_read", '{"ref":"source:2","name":"目录"}', 2)
+    turn.observations.tool("memory_search", "- [m1:6] [event] 结果", 3, subject_ref="s:5")
+    turn.observations.tool("memory_search", "", 4, subject_ref="s:8")
+    assert "s:8" not in turn.observations.consulted()
+    assert turn.observations.summary().count("s:5") == 1
+    turn.observations.tool("memory_evidence", '{"memories":[{"ref":"m0:3","sources":[{"source":"message"}]}]}', 5)
+    assert not turn.commit() and not space.snapshot(scene).active
+    turn.finish()
+    assert turn.commit()
+    initial = space.snapshot(scene)
+    assert not initial.current
+    assert {item.ref for item in initial.active} == {"source:1", "s:5", "m0:3"}
+    assert not space.snapshot().active
+    for other in (chat("bob"), chat(session="two"), chat(group="conversation:g")):
+        assert not space.snapshot(other).active
+    now = 10
+    assert space.snapshot(scene) == initial
+    now = 300
+    assert not turn.commit()
+    assert space.snapshot(scene).background == initial.active
+    now = 3600
+    assert not space.snapshot(scene).background and not space.snapshot(scene).active
+    again = space.begin_chat(scene)
+    assert not again.prompt([])
+    again.observations.tool("history_read", '{"ref":"source:1","text":"内容"}', 6)
+    again.finish()
+    assert again.commit()
+    assert [a.ref for a in space.snapshot(scene).active] == ["source:1"]
+
+
+def test_same_photo_two_uses_and_independent_time_of_reading():
+    now = 0
+    space = CognitiveSpace(clock=lambda: now)
+    scene = chat()
+    key = space.begin_chat(scene).key
+    assert space.begin_review(*key, ["source:6"]).commit([
+        dict(activity="new", focus="辨认老屋", refs=["source:6"]),
+        dict(activity="new", focus="挑选相册", refs=["source:6"]),
+    ])
+    view = space.snapshot(scene)
+    assert view.current.refs == view.other_focuses[0].refs == ("source:6",)
+    now = 120
+    update(space.begin_chat(scene), activity=2, done=True)
+    assert not space.snapshot(scene).current
+    update(space.begin_chat(scene), activity=1)
+    now = 300
+    view = space.snapshot(scene)
+    assert view.current.id == 1 and not view.other_focuses
+    assert view.background[0].ref == "source:6"
+    now = 420
+    assert not space.snapshot(scene).current
+    photo = space.begin_chat(scene)
+    photo.observations.tool("history_read", '{"ref":"source:6","text":"照片"}', 1)
+    photo.finish()
+    assert photo.commit()
+    view = space.snapshot(scene)
+    assert view.active[0].ref == "source:6" and not view.current
+    assert view.other_focuses[0].touched_at == 120
+    now = 3720
+    assert not space.snapshot(scene).other_focuses
+    assert space.snapshot(scene).background[0].ref == "source:6"
+
+
+def test_agent_space_outlives_drivers_and_rejects_late_writes_after_close():
+    space = CognitiveSpace()
+    parent = SimpleNamespace(cognition=space)
+    thought = space.notice("窗框上的花纹在哪里见过？")
+    assert thought and space.snapshot().current == thought
+    own = SimpleNamespace(scope_type="agent", scope_id="global", person_id=None, id="a")
+    assert space.activate_activity(own)
+    assert space.snapshot().active[0].ref == "activity:a"
+    scene = chat()
+    scene.turn_id = "t1"
+    first = ConversationDriver(parent, None, None, None, None)
+    turn = first.cognition.begin_chat(scene)
+    turn.finish()
+    assert turn.commit()
+    second = ConversationDriver(parent, None, None, None, None)
+    assert first.cognition is second.cognition is space
+    view = second.cognition.snapshot(scene)
+    assert not view.current and [item.ref for item in view.active] == ["turn:t1"]
+    run = SimpleNamespace(scope_type="person", scope_id="alice", person_id="alice",
+                          origin_session_id="one", id="work-1")
+    assert not space.activate_activity(run) and not space.activate_activity(run, chat("bob"))
+    assert space.activate_activity(run, scene)
+    assert space.snapshot(scene).active[0].ref == "activity:work-1"
+    late = space.begin_chat(scene)
+    review = space.begin_review(*late.key, [])
+    space.close()
+    late.finish()
+    assert not late.commit() and not review.commit([dict(activity="new", focus="迟到")])
+    assert not space.begin_chat(scene) and not space.notice("迟到")
+    assert not space.snapshot().current and not space.snapshot(scene).active
 
 
 def test_revise_switch_pause_and_resume():
@@ -332,6 +435,7 @@ def test_chat_only_inherits_successful_tool_handles(runtime):
 
     agent.llm.chat_stream.side_effect = stream
     run(driver, "tools", "查看原件")
+    assert {item.ref for item in driver.cognition.snapshot(agent).active} == {"turn:tools", "source:1"}
     prompt = driver.cognition.begin_chat(agent).prompt([])
     assert "source:1" in prompt
     assert "source:2" not in prompt and "原件内容" not in prompt

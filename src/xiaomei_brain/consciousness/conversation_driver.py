@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 from .internal_display import InternalDisplay
-from ..cognition import CognitiveSpace
 from .living import LivingMessage
 from .round_scheduler import RoundScheduler
 from ..llm.client import FatalLLMError
@@ -82,7 +81,7 @@ class ConversationDriver:
         longterm_memory: Any = None,
     ) -> None:
         self._parent = parent
-        self.cognition = CognitiveSpace()
+        self.cognition = parent.cognition
         self._drive = drive
         self._agent = agent
         self._config = config
