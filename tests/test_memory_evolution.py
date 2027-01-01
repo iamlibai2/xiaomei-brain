@@ -2093,6 +2093,87 @@ def test_review_turn_handles_resolve_only_inside_the_current_batch(case):
     assert service.short_term.has_evidence(2, (("message", "1"),))
 
 
+@pytest.mark.parametrize("promote", [False, True])
+def test_review_inherits_checked_record_even_outside_top_k_and_preserves_sources(case, promote):
+    db, service, _ = case
+    fact = dict(BELIEF, subject="春展", aspect="场地", content="春展在西馆。", importance=.95)
+    assert reviewed_turn(case, "before", fact["content"], [fact]) == [1]
+    lookup = read_evidence(db._get_conn(), "alice", "a", ["m0:1"])
+    lookup["memories"][0]["sources"][0]["text"] = "不应引用查阅缓存"
+    if promote:
+        assert service.consolidate_for_dream()["created"] == 1
+    old = "m1:1" if promote else "m0:1"
+    service.short_term.find_similar = Mock(return_value=[])
+    meta = {"turn_id": "now"}
+    msg = db.log("a", "user", "这次改到北馆。", "alice", metadata=meta)
+    db.log("a", "tool", json.dumps(lookup), "alice", "memory_evidence", "check", meta)
+    db.log("a", "assistant", "好。", "alice", metadata=meta)
+    result, prompt = run_review(case, actions=[dict(fact, content="春展改到北馆。",
+        supersedes=[old], evidence_turn_ids=["T1"], quote="这次改到北馆")])
+    assert prompt.count(f"{old} nature=belief") == 1 and "查阅=T1 回查证据" in prompt
+    assert "不应引用查阅缓存" not in prompt and "[tool_result:1 " not in prompt
+    assert (result.updated, result.rejected) == (1, 0)
+    previous, current = read_evidence(db._get_conn(), "alice", "a", [old, "m0:2"])["memories"]
+    assert previous["state"] == "superseded" and previous["sources"][0]["text"] == fact["content"]
+    assert [s["ref"] for s in current["sources"]] == [f"msg:{msg}"]
+
+
+def test_review_prioritizes_checked_record_and_groups_same_object_facets(case, monkeypatch):
+    from xiaomei_brain.base.message_utils import estimate_tokens
+
+    db, service, _ = case
+    facts = [dict(BELIEF, subject="旧宅", aspect=f"房间{i}", content=f"第{i}间在北面。")
+             for i in range(16)]
+    ids = reviewed_turn(case, "before", "按照原先的记录。", facts)
+    assert len(ids) == 16
+    service.short_term.find_similar = Mock(return_value=[])
+    def consult(tid):
+        meta = {"turn_id":tid}
+        db.log("a", "user", "再核对一下。", "alice", metadata=meta)
+        resp = read_evidence(db._get_conn(), "alice", "a", ["m0:1"])
+        db.log("a", "tool", json.dumps(resp), "alice", "memory_evidence", tid, meta)
+        db.log("a", "tool", "- [m0:2] [当前认知] [时间] 一条候选", "alice", "memory_search", tid, meta)
+        db.log("a", "assistant", "好。", "alice", metadata=meta)
+        _, prompt = run_review(case)
+        return prompt.split("【已有认知（含本批）】")[1].split("【未分类旧记忆")[0]
+    full = consult("all")
+    assert full.count("【对象 s:1】") == 1 and full.count("nature=belief") == 16
+    first = next(line for line in full.splitlines() if line.startswith("- [m0:1 "))
+    monkeypatch.setattr("xiaomei_brain.memory.review.REVIEW_EXTRA_TOKENS", estimate_tokens(first))
+    small = consult("few")
+    assert "m0:1 nature=belief" in small and small.count("nature=belief") == 1
+
+
+def test_review_inherits_only_visible_live_lookups_in_this_batch(case):
+    db, service, _ = case
+    turn(db, "other", "私有资料", "b", "bob")
+    secret, = service.form_actions([dict(EVENT, content="仅限另一人。")], source="immediate",
+                                   user_id="bob", session_id="b", turn_id="other")
+    items = [dict(EVENT, id=f"e{i}", content=f"查阅测试经历{i}") for i in range(6)]
+    visible, expired, earlier, future, failed, empty = reviewed_turn(case, "past", "我去了展会。", items)
+    conn = db._get_conn()
+    conn.execute("UPDATE memories0 SET valid_until=1 WHERE id=?", (expired,))
+    conn.commit()
+    service.short_term.find_similar = Mock(return_value=[])
+    def search(tid, mid, **meta):
+        db.log("a", "tool", f"- [m0:{mid}] [经历] [时间] 工具文本", "alice",
+               "memory_search", tid, dict(turn_id=tid, **meta))
+    search("past", earlier)
+    turn(db, "t", "接着说。")
+    search("t", visible)
+    search("t", expired)
+    search("t", secret.memory_id)
+    search("t", failed, observation={"status":"failed"})
+    db.log("a", "tool", json.dumps({"memories":[{"ref":f"m0:{empty}","sources":[]}]}),
+           "alice", "memory_evidence", "empty", {"turn_id":"t"})
+    search("future", future)
+    result, prompt = run_review(case)
+    assert result.changed_count == 0
+    assert f"m0:{visible} nature=event" in prompt and "查阅=T1 检索候选" in prompt
+    assert "工具文本" not in prompt and "仅限另一人" not in prompt
+    assert prompt.count("查阅测试经历") == 1
+
+
 def test_review_groups_by_meaning_not_storage_and_scopes_batch_lookup(case):
     db, service, _ = case
     turn(db, "old", "此前我和工厂对过账。", "b", "bob")

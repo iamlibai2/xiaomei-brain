@@ -23,12 +23,13 @@ from xiaomei_brain.prompts import SOURCE_LINK_REVIEW, TURN_BATCH_MEMORY_REVIEW_P
 from .evidence import artifact_snapshot_name, episode_sources, memory_ref, prior_statements, speaker_name
 from .evidence import format_memory_time
 from .evolution import Revision, revise_belief
-from . import source_subjects, subjects
+from . import review_focus, source_subjects, subjects
 from .recall import active_relations, expand, reply_only
 from .scope import WORLD, MemoryScope, conversation_owner
 
 logger = logging.getLogger(__name__)
 REVIEW_MESSAGE_CHARS = 2000
+REVIEW_EXTRA_TOKENS = 6000  # Lookups and additional object facets, not the dialogue.
 
 
 class MemoryReviewProtocolError(RuntimeError):
@@ -126,8 +127,10 @@ class TurnBatchMemoryReviewer:
             excerpt = original[:REVIEW_MESSAGE_CHARS]
             visible.append(dict(message, content=excerpt, truncated=excerpt != original))
         batch = dict(batch, messages=visible)
+        scope = MemoryScope.from_key(owner)
+        readings = source_subjects.review_readings(self.db._get_conn(), batch, scope, outputs)
         observations = {}
-        messages_text, evidence_by_turn, turn_labels = self._format_batch(batch, outputs, observations)
+        messages_text, evidence_by_turn, turn_labels = self._format_batch(batch, outputs, observations, readings)
         statements = [str(m["content"]) for m in batch["messages"] if m["role"] == "user"]
         query = "\n".join(statements)
         embedder = self._embedding_batch
@@ -145,9 +148,9 @@ class TurnBatchMemoryReviewer:
             query_vector=query_vector,
         )
         long_candidates = self._long_term_candidates(query, person_id=owner)
-        scope = MemoryScope.from_key(owner)
         direct = self._batch_memories(batch, outputs, scope)
         self._mark_episode_sources(direct, scope, batch, evidence_by_turn)
+        focus = review_focus.collect(self.db._get_conn(), batch, scope, outputs, turn_labels, readings)
         candidates = dict(direct)
         for short, items in ((True, short_candidates), (False, long_candidates)):
             for item in items:
@@ -160,8 +163,8 @@ class TurnBatchMemoryReviewer:
             selected = [item for ref, item in candidates.items() if ref.startswith(layer)]
             for mid in reply_only(self.short_term._get_conn(), selected, short=layer == "m0:"):
                 candidates.pop(f"{layer}{mid}", None)
-        objects = self._include_objects(candidates, set(direct), scope, statements)
-        materials = source_subjects.review_materials(self.db._get_conn(), batch, scope, objects, outputs)
+        objects = self._include_objects(candidates, set(direct), scope, statements, focus=focus)
+        materials = source_subjects.review_materials(self.db._get_conn(), batch, scope, objects, outputs, readings)
         prior = self._prior_sources(candidates, direct, scope, batch)
         # Batches already contain one speaker in one session, including in group chats.
         first = next(m for m in batch["messages"] if m["role"] == "user")
@@ -266,7 +269,7 @@ class TurnBatchMemoryReviewer:
         conn = self.short_term._get_conn()
         updates, rejected = source_subjects.apply_review(
             conn, scope, batch, materials, objects, source_links,
-            evidence_by_turn=evidence_by_turn, observations=observations,
+            evidence_by_turn=evidence_by_turn, observations=observations, readings=readings,
         )
         counts["rejected"] += rejected
         touched = subjects.touched(conn, scope, memory_ids, batch["messages"]) if memory_ids or links else set()
@@ -352,7 +355,7 @@ class TurnBatchMemoryReviewer:
                     counts["rejected"] += len(updates)
 
     def _format_batch(
-        self, batch: dict[str, Any], outputs: dict, observations: dict,
+        self, batch: dict[str, Any], outputs: dict, observations: dict, readings: dict[int, int],
     ) -> tuple[str, dict[str, tuple[tuple[str, str], ...]], dict[str, str]]:
         grouped: dict[str, list[dict[str, Any]]] = {turn_id: [] for turn_id in batch["turn_ids"]}
         for message in batch["messages"]:
@@ -399,7 +402,9 @@ class TurnBatchMemoryReviewer:
                 for n, (mid, excerpt) in enumerate(statements_for_tools, 1):
                     selector = f"tool_result:{n}"
                     observations[("tool_result", mid)] = json.loads(excerpt)
-                    statements.append(f"[{selector} 阅读结果，仅作资料] {excerpt}")
+                    fid = readings.get(int(mid))
+                    origin = f"原件 source:{fid}" if fid is not None else "原件编号未确定"
+                    statements.append(f"[{selector} 阅读结果，仅作资料；{origin}] {excerpt}")
                     refs.append((selector, mid))
             statements.append("</turn>")
             evidence[label] = evidence[turn_id] = tuple(refs)
@@ -524,15 +529,20 @@ class TurnBatchMemoryReviewer:
         self, batch: dict[str, Any], outputs: dict, owner: MemoryScope,
     ) -> dict[str, dict[str, Any]]:
         """Find what these exact messages/outputs already produced, even outside top K."""
-        conn = self.short_term._get_conn()
         refs = {("message", str(row["id"])) for row in batch["messages"]}
         for sources in outputs.values():
             for key in ("tool_result", "artifact"):
                 refs.update(sources.get(key, ()))
 
+        return self._live_matches(owner, evidence=sorted(refs))
+
+    def _live_matches(self, owner, *, evidence=(), lookups=()):
+        """Resolve exact sources or consulted IDs under the same scope and version checks."""
+        conn = self.short_term._get_conn()
         # A promotion keeps the original evidence on the consolidated short row.
         # Match both layer and ID; m0:7 and m1:7 are unrelated.
-        params = dict(refs=json.dumps(sorted(refs)), scope=owner.kind, owner=owner.id, now=time.time())
+        params = dict(refs=json.dumps(evidence), lookups=json.dumps(list(lookups)),
+                      scope=owner.kind, owner=owner.id, now=time.time())
         sql = """
             WITH matched AS (
                 SELECT DISTINCT e.memory_layer, e.memory_id
@@ -541,20 +551,26 @@ class TurnBatchMemoryReviewer:
                     SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]')
                     FROM json_each(:refs)
                 )
+                UNION
+                SELECT CASE substr(value,1,3) WHEN 'm0:' THEN 'short_term' ELSE 'long_term' END,
+                       CAST(substr(value,4) AS INTEGER) FROM json_each(:lookups)
             ), short AS (
                 SELECT s.* FROM memories0 s JOIN matched e ON e.memory_id=s.id
                 WHERE e.memory_layer='short_term' AND s.scope_type=:scope AND s.scope_id=:owner
                   AND (s.scope_type='person' OR s.scope_verified=1)
             )
             SELECT 'm0:' || id AS ref, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
-                    content, event_time, event_time_end, created_at, evidence_time, evidence_time_end
+                    content, event_time, event_time_end, created_at, evidence_time, evidence_time_end,
+                    NULL AS promoted_from
             FROM short WHERE status='active' AND (valid_until IS NULL OR valid_until>:now)
         """
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
             sql += """
                 UNION ALL
                 SELECT 'm1:' || id, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
-                       content, event_time, event_time_end, created_at, evidence_time, evidence_time_end
+                       content, event_time, event_time_end, created_at, evidence_time, evidence_time_end,
+                       (SELECT 'm0:'||s.id FROM short s WHERE s.status='consolidated'
+                          AND s.consolidated_memory_id=memories.id AND s.memory_uid=memories.memory_uid)
                 FROM memories WHERE scope_type=:scope AND scope_id=:owner AND status='active'
                   AND (valid_until IS NULL OR valid_until>:now)
                   AND id IN (
@@ -568,39 +584,73 @@ class TurnBatchMemoryReviewer:
             """
         return {row["ref"]: dict(row) for row in conn.execute(sql, params)}
 
-    def _include_objects(self, candidates, direct, scope, statements):
+    def _inherit_lookups(self, candidates, scope, focus):
+        """An ID is a hint to reload, never authorization or a new piece of evidence."""
+        refs = dict.fromkeys([*focus.checked, *focus.returned])
+        if not refs:
+            return focus.objects, {}
+        conn = self.short_term._get_conn()
+        rows = self._live_matches(scope, lookups=refs)
+        promoted = {m["promoted_from"]: ref for ref, m in rows.items() if m["promoted_from"]}
+        for prefix in ("m0:", "m1:"):
+            layer = [item for ref, item in rows.items() if ref.startswith(prefix)]
+            for mid in reply_only(conn, layer, short=prefix == "m0:"):
+                rows.pop(prefix + str(mid), None)
+        subjects.describe(conn, list(rows.values()))
+        checked, consulted = [], {}
+        for original in refs:
+            ref = promoted.get(original, original)
+            item = rows.get(ref)
+            if not item or item.get("basis") == "calculated" or ref in consulted:
+                continue
+            item["lookup"] = focus.lookup_label(conn, scope, original, ref)
+            consulted[ref] = item
+            if original in focus.checked:
+                item["checked"] = True
+                checked.append(item)
+            if ref in candidates:
+                candidates[ref]["lookup"] = item["lookup"]
+        return subjects.ids_for(checked, scope) + focus.objects, consulted
+
+    def _include_objects(self, candidates, direct, scope, statements, *, focus=None):
         """Give the reviewer a bounded set of prior facets, independent of top K."""
         conn = self.short_term._get_conn()
+        remaining, limit = 2400, 12  # Dream review keeps its own selection limits.
+        focused, consulted = [], {}
+        if focus is not None:
+            remaining, limit = REVIEW_EXTRA_TOKENS, None
+            focused, consulted = self._inherit_lookups(candidates, scope, focus)
         subjects.describe(conn, list(candidates.values()))
         seeds = [m for ref, m in candidates.items() if ref in direct]
         # Only the local name lookup is per statement, not vector search.
         named = [sid for text in statements for sid in subjects.named(conn, scope, text)]
-        primary = dict.fromkeys(named + subjects.ids_for(seeds, scope))
+        primary = dict.fromkeys(focused + named + subjects.ids_for(seeds, scope))
         # The first semantic object is useful even for an unnamed follow-up.
         # Do not fan out every unrelated, one-off hit from another session.
-        hits = Counter(sid for ref, item in candidates.items() if ref not in direct
+        hits = Counter(sid for ref, item in {**candidates, **consulted}.items() if ref not in direct
                        for sid in subjects.ids_for([item], scope))
         extra_ids = [sid for rank, (sid, count) in enumerate(hits.most_common())
                      if rank == 0 or count > 1]
         ids = list(dict.fromkeys([*primary, *extra_ids]))[:subjects.ROOT_LIMIT]
-        if not ids:
+        if not ids and not consulted:
             return []
         query = "\n".join(statements)
         now = time.time()
-        pool = []
+        pool = [(ref, item) for ref, item in consulted.items() if ref not in candidates]
         for short in (True, False):
             for item in expand(conn, scope, ids, query, [], short=short, now=now, events=bool(named)):
                 ref = memory_ref(item["id"], short=short)
-                if ref not in candidates:
+                if ref not in candidates and ref not in consulted:
                     pool.append((ref, item))
         subjects.describe(conn, [item for _, item in pool])
         preferred = {f"s:{sid}" for sid in primary}
         pool.sort(key=lambda pair: (
+            pair[1].get("checked", False),
             pair[1]["nature"] == "belief",
             any(obj["id"] in preferred for obj in pair[1]["subjects"]),
-            pair[1]["state"] == "pending", pair[1]["score"],
+            pair[0] in consulted,
+            pair[1]["state"] == "pending", pair[1].get("score", 0),
         ), reverse=True)
-        remaining = 2400  # estimated tokens for expanded facets only
         added = 0
         for ref, item in pool:
             cost = estimate_tokens(self._candidate_line(ref, item))
@@ -609,7 +659,7 @@ class TurnBatchMemoryReviewer:
             candidates[ref] = item
             remaining -= cost
             added += 1
-            if added == 12:
+            if added == limit:
                 break
         return subjects.identities(conn, scope, ids)
 
@@ -642,6 +692,8 @@ class TurnBatchMemoryReviewer:
             identity += f' 指代依据={json.dumps(item["source_context"], ensure_ascii=False)}'
         if item.get("prior_quote"):
             identity += f' 历史原话={json.dumps(item["prior_quote"], ensure_ascii=False)}'
+        if item.get("lookup"):
+            identity += f' 查阅={item["lookup"]}'
         return (f'- [{ref} {cls._format_meaning(item)} {format_memory_time(item)}{identity}] '
                 f'{item.get("content", "")}')
 
@@ -650,14 +702,25 @@ class TurnBatchMemoryReviewer:
         cls, items: dict[str, dict[str, Any]], batch_refs: set[str],
     ) -> dict[str, str]:
         groups = {name: [] for name in ("batch_events", "history_events", "beliefs", "legacy")}
+        beliefs = {}
         for ref, item in items.items():
             if item.get("nature") == "event":
                 group = "batch_events" if ref in batch_refs else "history_events"
             elif item.get("nature") == "belief":
-                group = "beliefs"
+                # Same-name objects stay separate; a relationship belongs to
+                # its primary and still displays its other endpoint inline.
+                key = subjects.primary_ref(item)
+                beliefs.setdefault(key, []).append(cls._candidate_line(ref, item))
+                continue
             else:
                 group = "legacy"
             groups[group].append(cls._candidate_line(ref, item))
+        for key, lines in beliefs.items():
+            groups["beliefs"].append(f"【对象 {key}】" if key else "【未定位主对象，逐条辨认】")
+            groups["beliefs"].extend(lines)
+        if any(m.get("lookup") for m in items.values()):
+            groups["beliefs"].insert(0, "查阅标注只说明当时看过哪些记录，检索候选可能无关。"
+                                        "查阅不是新证据；与本批原话和阅读结果逐项对照，自行判断是否有变化。")
         return {key: "\n".join(lines) or "（无）" for key, lines in groups.items()}
 
     @staticmethod

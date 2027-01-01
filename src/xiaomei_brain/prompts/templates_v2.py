@@ -44,6 +44,7 @@ _REVIEW_UNITS = """\
 SOURCE_LINK_REVIEW = """
 若能从对话或实际读到的资料辨认一份原件涉及哪个对象，可在输出 JSON 顶层另填 source_links 数组。
 每项填 operation、sources（原样复制上列 source: 编号的数组）。与认知使用同一套 evidence_turn_ids 和 evidence，可合用原话和阅读结果，也可单独引用阅读结果。上传和辨认可以在不同会话；引用辨认时的轮次，不填消息编号。
+tool_result 是该轮阅读结果的局部编号，不是附件顺序。依据阅读内容关联时，sources 使用该结果旁标明的原件 source: 编号，evidence 仍填 tool_result: 编号。未标明原件时不要按序号或同名文件猜测。
 bind：已有编号填 subject_id（s:编号），无编号填 subject（与认知中同一对象的名称一致）。仅刻意另建同名不同对象时填 subject_id="new"。
 unbind：撤回指定关联，填该资料已列出的 subject_id。correct：更正时另填 old_subject_id 指定撤回哪一个，新对象同 bind。
 一份资料可涉及多个对象，分别关联；同一对象的多份资料可放在同一项。不能确定哪份对应谁时先不关联。

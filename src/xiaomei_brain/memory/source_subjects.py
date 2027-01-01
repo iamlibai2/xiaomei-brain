@@ -76,6 +76,12 @@ def _paths(roots, edges):
 
 # A reread names the exact archive entry. read_document uses a session-local
 # attachment ID instead. Never choose between occurrences by filename or recency.
+_READING_MATCH = """
+    (r.tool_name='history_read' AND 'source:'||f.id=r.file_key)
+    OR (r.tool_name='read_document' AND f.kind='attachment'
+        AND f.session_id=r.session_id AND f.attachment_id=r.file_key
+        AND f.message_id<r.mid)
+"""
 _READINGS = f"""
     WITH reads AS (
         SELECT json_extract(r.value,'$.sid') AS sid, r.value AS citation, t.id AS mid,
@@ -84,11 +90,7 @@ _READINGS = f"""
         WHERE (:before IS NULL OR t.id<:before)
     ), candidates AS (
         SELECT r.*, f.id AS fid, count(*) OVER (PARTITION BY r.citation) AS matches
-        FROM reads r JOIN ({history._FILES}) f ON
-            (r.tool_name='history_read' AND 'source:'||f.id=r.file_key)
-            OR (r.tool_name='read_document' AND f.kind='attachment'
-                AND f.session_id=r.session_id AND f.attachment_id=r.file_key
-                AND f.message_id<r.mid)
+        FROM reads r JOIN ({history._FILES}) f ON {_READING_MATCH}
     )
     SELECT f.*, s.id AS sid, s.name AS subject_name, c.mid AS evidence_id,
            'tool:'||c.mid AS proof, '[]' AS proofs, c.citation
@@ -180,7 +182,52 @@ def directory(conn, params, sids, before_id, *, edges=()):
     return list(items.values())
 
 
-def review_materials(conn, batch, owner, objects, outputs):
+def review_readings(conn, batch, owner, outputs):
+    """Map a tool message to its one visible original, independent of display order."""
+    tools = [int(mid) for turn in outputs.values() for _, mid in turn.get("tool_result", ())]
+    if not tools or not conn.execute("SELECT 1 FROM source_files LIMIT 1").fetchone():
+        return {}
+    try:
+        params = history.access(conn, batch["person_id"], batch["session_id"], "",
+                                expected_owner=owner.key)
+    except ValueError:
+        return {}
+    return _reading_files(conn, params, tools, current=True)
+
+
+def _reading_files(conn, params, tools, *, current):
+    rows = conn.execute(f"""
+        WITH reads AS (
+            SELECT id AS mid, session_id, tool_name,
+                   CASE WHEN tool_name='history_read' THEN json_extract(content,'$.ref')
+                        ELSE json_extract(content,'$.attachment_id') END AS file_key
+            FROM ({history._TOOLS})
+            WHERE (:only_current=0 OR session_id=:current) AND id IN (SELECT value FROM json_each(:tools))
+              AND tool_name IN ('history_read','read_document')
+              AND CASE WHEN json_valid(content) THEN
+                  coalesce(json_extract(content,'$.error'),'') IN ('',0)
+                  AND coalesce(json_extract(content,'$.success'),1) <> 0 END
+        )
+        SELECT r.mid, f.id FROM reads r JOIN ({history._FILES}) f ON {_READING_MATCH}
+        WHERE typeof(r.file_key)='text' AND r.file_key<>''
+        GROUP BY r.mid HAVING count(*)=1
+    """, dict(params, tools=json.dumps(list(tools)), only_current=current))
+    return dict(rows)
+
+
+def consulted_originals(conn, batch, owner, tools):
+    """Resolve older document citations for orientation, never as this turn's observations."""
+    if not tools or not conn.execute("SELECT 1 FROM source_files LIMIT 1").fetchone():
+        return {}
+    try:
+        params = history.access(conn, batch["person_id"], batch["session_id"], "",
+                                expected_owner=owner.key)
+    except ValueError:
+        return {}
+    return _reading_files(conn, params, tools, current=False)
+
+
+def review_materials(conn, batch, owner, objects, outputs, readings):
     """Expose identities, not file contents. A later turn can identify an old upload."""
     if not conn.execute("SELECT 1 FROM source_files LIMIT 1").fetchone():
         return {}
@@ -190,24 +237,15 @@ def review_materials(conn, batch, owner, objects, outputs):
     except ValueError:
         return {}
     messages = [m["id"] for m in batch["messages"] if m["role"] == "user"]
-    tools = {int(mid): tid for tid, turn in outputs.items() for _, mid in turn.get("tool_result", ())}
-    reread = conn.execute(f"""
-        SELECT json_extract(content,'$.ref'), id FROM ({history._TOOLS})
-        WHERE tool_name='history_read' AND session_id=:current
-          AND id IN (SELECT value FROM json_each(:tools))
-          AND CASE WHEN json_valid(content) THEN json_extract(content,'$.error') IS NULL END
-        ORDER BY id
-    """, dict(params, tools=json.dumps(list(tools))))
-    # VISIBLE_TOOL requires an exact source:<id>. Preserve which reviewed
-    # turn reopened the file, not just its original upload date.
-    ids = {int(ref[7:]): tools[mid] for ref, mid in reread}
+    read_turns = {readings[int(mid)]: tid for tid, turn in outputs.items()
+                  for _, mid in turn.get("tool_result", ()) if int(mid) in readings}
     current = conn.execute(history._FILES + """
         AND ((f.session_id=:current AND (f.message_id IN (SELECT value FROM json_each(:messages))
              OR f.turn_id IN (SELECT value FROM json_each(:turns))))
              OR f.id IN (SELECT value FROM json_each(:refs)))
-        ORDER BY f.id LIMIT 64
+        ORDER BY f.id IN (SELECT value FROM json_each(:refs)) DESC, f.id LIMIT 64
     """, dict(params, messages=json.dumps(messages), turns=json.dumps(batch["turn_ids"]),
-              refs=json.dumps(list(ids))))
+              refs=json.dumps(list(read_turns))))
     rows = {row["id"]: row for row in current}
     # Keep a small directory of earlier materials. Only a new statement can
     # establish a relationship; proximity and filenames do not authorize one.
@@ -235,8 +273,8 @@ def review_materials(conn, batch, owner, objects, outputs):
     for fid in sorted(rows):
         row = rows[fid]
         files[fid] = history.file_header(row)
-        if fid in ids:
-            files[fid]["revisited"] = ids[fid]
+        if fid in read_turns and (row["session_id"], row["turn_id"]) != (batch["session_id"], read_turns[fid]):
+            files[fid]["revisited"] = read_turns[fid]
         if fid in positions:
             files[fid]["attached_to"] = f"msg:{row['message_id']} 附件{positions[fid]}"
     for fid, links in known.items():
@@ -259,7 +297,7 @@ def review_prompt(files, turns):
     return "\n【可辨认的部分资料，未核实内容】\n" + "\n".join(lines)
 
 
-def apply_review(conn, owner, batch, files, objects, changes, *, evidence_by_turn, observations):
+def apply_review(conn, owner, batch, files, objects, changes, *, evidence_by_turn, observations, readings):
     """One atomic set per identification. A failed correction keeps the old link."""
     if not changes:
         return 0, 0
@@ -274,6 +312,13 @@ def apply_review(conn, owner, batch, files, objects, changes, *, evidence_by_tur
             proof = link_evidence(change, statements, observations, evidence_by_turn)
             if not proof:
                 raise ValueError("unresolvable evidence")
+            # A person can independently identify another upload. With only
+            # tool readings, a different original is not the one cited.
+            if not any(("message", str(mid)) in statements for mid in proof):
+                cited = {f"source:{readings[mid]}" for mid in proof if mid in readings}
+                refs = change.get("sources")
+                if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in cited for ref in refs):
+                    raise ValueError("reading does not identify this original")
             with subjects.writing(conn):
                 params = history.access(conn, batch["person_id"], batch["session_id"], "",
                                         expected_owner=owner.key)

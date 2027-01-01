@@ -227,6 +227,33 @@ def test_group_subject_and_reread_older_than_review_directory(case):
     assert not c.call(subject_ref="s:1", session="bob", person="bob")["messages"]
 
 
+def test_review_inherits_subject_from_revisited_file_or_directed_search(case, monkeypatch):
+    c = case
+    c.turn("first", "这张照片是老屋。", b"one")
+    c.review(dict(operation="bind", subject="老屋", sources=["source:1"],
+                  **person_quote("这张照片是老屋")))
+    monkeypatch.setattr(c.short, "find_similar", lambda *a, **kw: [])
+    meta = {"turn_id": "open"}
+    c.db.log("later", "user", "翻翻看。", "alice", metadata=meta)
+    read = c.call("history_read", ref="source:1", session="later")
+    c.db.log("later", "tool", json.dumps(read), "alice", "history_read", "read", meta)
+    c.db.log("later", "assistant", "找到了。", "alice", metadata=meta)
+    _, prompt = c.review(session="later")
+    assert "原件 source:1" in prompt and "重查于T1" in prompt
+    assert "s:1 老屋" in prompt.split("仅作辨认线索】")[1].split("【相关历史经历】")[0]
+    meta = {"turn_id":"look"}
+    c.db.log("new", "user", "翻翻看。", "alice", metadata=meta)
+    calls = [dict(id="look", function=dict(name="history_search",
+                  arguments=json.dumps(dict(subject_ref="s:1"))))]
+    c.db.log("new", "assistant", "", "alice", metadata=dict(meta, tool_calls=calls))
+    c.db.log("new", "tool", json.dumps(c.call(subject_ref="s:1")), "alice",
+             "history_search", "look", meta)
+    c.db.log("new", "assistant", "找到了。", "alice", metadata=meta)
+    _, prompt = c.review(session="new")
+    assert "s:1 老屋" in prompt.split("仅作辨认线索】")[1].split("【相关历史经历】")[0]
+    assert "重查于" not in prompt and "[tool_result:1 " not in prompt
+
+
 def test_association_uses_the_identified_revision_not_latest(case, tmp_path):
     c = case
 
@@ -347,6 +374,43 @@ def test_inference_routes_are_labelled_and_pending_is_only_a_lead(case):
     assert not c.call(subject_ref=refs["开幕展"])["messages"]
 
 
+def test_same_name_readings_cannot_bind_the_other_attachment_by_position(case):
+    c = case
+    c.turn("a", "两份文件先收下。", b"east", b"west")
+    meta = {"turn_id": "b"}
+    c.db.log("old", "user", "看看分别是哪儿的。", "alice", metadata=meta)
+    for i, text in enumerate(("east", "west")):
+        c.db.log("old", "tool", json.dumps(dict(attachment_id=str(i), content=text)),
+                 "alice", "read_document", f"doc{i}", meta)
+    c.db.log("old", "assistant", "看过了。", "alice", metadata=meta)
+    west = dict(operation="bind", subject="西馆", evidence_turn_ids=["T2"],
+                evidence=["tool_result:1"], sources=["source:2"])
+    east = dict(west, subject="东馆", evidence=["tool_result:2"], sources=["source:1"])
+    result, prompt = c.review(dict(west, sources=east["sources"]), dict(east, sources=west["sources"]),
+                              west, east, turns=2)
+    assert '原件 source:2] "west"' in prompt and '原件 source:1] "east"' in prompt
+    assert result.source_link_changes == 2 and result.rejected == 2
+    for ref, subject in (("source:1", "东馆"), ("source:2", "西馆")):
+        bound, = c.call("history_read", ref=ref)["subjects"]
+        assert bound["name"] == subject
+
+
+def test_repeated_attachment_id_does_not_select_an_original_by_recency(case):
+    c = case
+    # Each upload uses the session-local ID "0", so this reading has two candidates.
+    c.turn("a", "第一份。", b"old")
+    c.turn("b", "第二份。", b"new")
+    meta = {"turn_id": "c"}
+    c.db.log("old", "user", "帮我看一下。", "alice", metadata=meta)
+    c.db.log("old", "tool", '{"attachment_id":"0","content":"new"}',
+             "alice", "read_document", "read", meta)
+    c.db.log("old", "assistant", "看完了。", "alice", metadata=meta)
+    result, prompt = c.review(dict(operation="bind", subject="展厅", sources=["source:2"],
+                                   evidence_turn_ids=["T3"], evidence=["tool_result:1"]), turns=3)
+    assert '原件编号未确定] "new"' in prompt
+    assert result.rejected == 1 and result.source_link_changes == 0
+
+
 def test_object_materials_distinguish_cited_originals_from_identifications(case):
     c = case
     c.turn("a", "两份先收下。", b"one", b"two")
@@ -363,7 +427,8 @@ def test_object_materials_distinguish_cited_originals_from_identifications(case)
     relation = dict(action, aspect="场地", related_subject="西馆", basis="inferred",
                     evidence=["tool_result:1"], content="据另一份资料推断，春展在西馆。")
     result, prompt = c.review(actions=[action, relation])
-    assert '[tool_result:2 阅读结果，仅作资料] "one"' in prompt
+    assert '[tool_result:1 阅读结果，仅作资料；原件 source:2] "two"' in prompt
+    assert '[tool_result:2 阅读结果，仅作资料；原件 source:1] "one"' in prompt
     assert result.added == 2 and result.source_link_changes == 0
     first, second = c.call(subject_ref="s:1")["messages"]
     assert (first["ref"], first["match"], first["evidence"]) == ("source:1", "evidence", f"tool:{reads[0]}")
@@ -397,7 +462,8 @@ def test_evidence_material_tracks_reread_not_neighbouring_files(case):
     c.db.log("later", "assistant", "已查阅。", "alice", metadata=meta)
     action = dict(nature="belief", subject="展览", basis="observed", aspect="版本",
                   evidence_turn_ids=["T1"], evidence=["tool_result:1"], content="展览的旧版资料。")
-    result, _ = c.review(session="later", actions=[action])
+    result, prompt = c.review(session="later", actions=[action])
+    assert 'tool_result:1 阅读结果，仅作资料；原件 source:1' in prompt
     assert result.added == 1 and result.source_link_changes == 0
     found, = c.call(subject_ref="s:1")["messages"]
     assert (found["ref"], found["match"], found["evidence"]) == ("source:1", "evidence", f"tool:{tool}")
