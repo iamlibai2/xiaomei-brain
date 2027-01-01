@@ -6,6 +6,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from xiaomei_brain.cognition import CognitiveSpace
 from xiaomei_brain.memory.conversation_db import ConversationDB
 from xiaomei_brain.memory.formation import MemoryFormationService
 from xiaomei_brain.memory.review import (
@@ -78,6 +79,51 @@ def _reviewer(tmp_path, response: str):
         longterm_memory=long_term,
     )
     return reviewer, db, short_term, llm
+
+
+def test_one_call_reviews_only_its_batch_and_inherits_previous_threads(tmp_path):
+    reviewer, db, _, llm = _reviewer(tmp_path, """{"actions":[],"threads":[
+        {"activity":"new","focus":"安排展览","open":"场馆未定"},
+        {"activity":"new","focus":"筹备用车","open":"时间未定"}]}""")
+    space = CognitiveSpace()
+    agent = SimpleNamespace(user_id="alice", memory_scope_id="alice", session_id="s")
+    space.begin_chat(agent)
+    for i in range(6):
+        _log_turn(db, person_id="alice", session_id="s", turn_id=str(i),
+                  user=f"讨论第{i}件事", assistant="收到")
+    result = reviewer.review_next(person_id="alice", session_id="s", cognition=space)
+    assert result.processed and not result.changed_count
+    assert len(llm.calls) == 1
+    assert "讨论第3件事" not in llm.calls[0]["messages"][0]["content"]
+    assert "场馆未定" in space.begin_chat(agent).prompt([])
+    llm.content = '{"actions":[],"threads":[{"activity":1,"open":null,"done":true}]}'
+    reviewer.review_next(person_id="alice", session_id="s", cognition=space)
+    assert len(llm.calls) == 2
+    assert "场馆未定" in llm.calls[1]["messages"][0]["content"]
+    prompt = space.begin_chat(agent).prompt([])
+    assert "已结束" in prompt and "场馆未定" not in prompt and "时间未定" in prompt
+    assert db.get_memory_review_checkpoint("alice", "s")["reviewed_turn_count"] == 6
+
+
+def test_thread_updates_wait_for_checkpoint_and_invalid_threads_do_not_block_memory(tmp_path, monkeypatch):
+    reviewer, db, _, llm = _reviewer(tmp_path, """{"actions":[],"threads":[
+        {"activity":"new","focus":"未提交"}]}""")
+    space = CognitiveSpace()
+    agent = SimpleNamespace(user_id="alice", memory_scope_id="alice", session_id="s")
+    space.begin_chat(agent)
+    space.begin_review("alice", "s", []).commit([{"activity":"new","focus":"原有思路"}])
+    for i in range(3):
+        _log_turn(db, person_id="alice", session_id="s", turn_id=str(i), user="场馆还没定", assistant="收到")
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "advance_memory_review_checkpoint", MagicMock(side_effect=RuntimeError("failed")))
+        with pytest.raises(RuntimeError, match="failed"):
+            reviewer.review_next(person_id="alice", session_id="s", cognition=space)
+    assert "未提交" not in space.begin_chat(agent).prompt([])
+    llm.content = """{"actions":[{"content":"场馆还没定","evidence_turn_ids":["T1"],
+                     "evidence":["person"]}],"threads":{"activity":"new"}}"""
+    result = reviewer.review_next(person_id="alice", session_id="s", cognition=space)
+    assert result.added == 1
+    assert "原有思路" in space.begin_chat(agent).prompt([])
 
 
 def test_review_links_only_selected_speakers_of_completed_turns(tmp_path):

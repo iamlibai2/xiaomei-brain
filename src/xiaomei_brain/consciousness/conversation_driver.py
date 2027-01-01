@@ -1309,6 +1309,7 @@ class ConversationDriver:
                             session_id=normalized_session,
                             user_name=user_name,
                             minimum_turns=3,
+                            cognition=_self.cognition,
                         )
                         if not result.processed:
                             break

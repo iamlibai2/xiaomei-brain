@@ -11,7 +11,10 @@ from __future__ import annotations
 import datetime
 import logging
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from xiaomei_brain.cognition import CognitiveSpace
 
 from .conversation_db import ConversationDB
 from .longterm import LongTermMemory
@@ -99,6 +102,7 @@ class MemoryExtractor:
         session_id: str,
         user_name: str = "",
         minimum_turns: int = 3,
+        cognition: CognitiveSpace | None = None,
     ) -> MemoryReviewResult:
         """Review the next scoped batch through the shared formation service."""
         if self._reviewer is None:
@@ -109,6 +113,7 @@ class MemoryExtractor:
             user_name=user_name,
             batch_turns=3,
             minimum_turns=minimum_turns,
+            cognition=cognition,
         )
 
     # CLI compatibility: the old command now delegates to the same scoped review.

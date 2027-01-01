@@ -21,7 +21,7 @@ from xiaomei_brain.memory.dag import DAGSummaryGraph
 from xiaomei_brain.memory.longterm import LongTermMemory
 from xiaomei_brain.memory.extractor import MemoryExtractor
 from xiaomei_brain.cognition import CognitiveTurn
-from xiaomei_brain.cognition.observations import visible_reply
+from xiaomei_brain.cognition.reply import public_reply, visible_reply
 from xiaomei_brain.tools.registry import (
     ToolRegistry,
     normalize_tool_result,
@@ -671,7 +671,7 @@ class Agent:
                     handoff_message = ""
                     tool_text = response.content
                     if cognition is not None and tool_text:
-                        tool_text = tool_text.partition("<MEMORY>")[0]
+                        tool_text = public_reply(tool_text)
                     tool_calls_data = [
                         {
                             "id": tc.id,
@@ -991,10 +991,8 @@ class Agent:
                 else:
                     content = response.content or ""
                     if content:
-                        public_reply = (
-                            content.partition("<MEMORY>")[0] if cognition is not None else content
-                        )
-                        completion_guard = self._completion_guard_result(public_reply)
+                        answer = public_reply(content) if cognition is not None else content
+                        completion_guard = self._completion_guard_result(answer)
                         if completion_guard:
                             retries = _completion_guard_retries.get(
                                 completion_guard.key,
@@ -1005,7 +1003,7 @@ class Agent:
                                 _completion_guard_retries[completion_guard.key] = retries
                                 guarded_assistant = {
                                     "role": "assistant",
-                                    "content": public_reply,
+                                    "content": answer,
                                 }
                                 guarded_user = {
                                     "role": "user",
@@ -1036,19 +1034,18 @@ class Agent:
                         )
                         # Strip the block now, but persist the reply before linking evidence.
                         memory_block, clean_content = "", content
+                        if cognition is not None:
+                            clean_content = public_reply(content).rstrip()
+                            if (
+                                not completion_guard and clean_content
+                                and response.finish_reason not in ("length", "max_tokens", "content_filter")
+                            ):
+                                cognition.finish()
                         has_extractor = hasattr(self, "memory_extractor") and self.memory_extractor
                         if has_extractor:
-                            memory_block, clean_content = self.memory_extractor.extract_memory_block(content)
-                            if cognition is not None:
-                                clean_content = clean_content.partition("<MEMORY>")[0]
-                                memory_block = cognition.receive(
-                                    memory_block,
-                                    complete=(
-                                        not completion_guard
-                                        and response.finish_reason not in ("length", "max_tokens", "content_filter")
-                                        and ("<MEMORY>" not in content or bool(memory_block))
-                                    ),
-                                )
+                            memory_block, without_memory = self.memory_extractor.extract_memory_block(content)
+                            if cognition is None:
+                                clean_content = without_memory
 
                             # Keep MEMORY out of the persisted reply even when there is no THINK block.
                             think_data, clean_content = self.memory_extractor.extract_think_block(clean_content)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 
 from xiaomei_brain.memory.review_focus import ReviewFocus
 
@@ -53,26 +53,3 @@ class Observations:
             kind + " " + ",".join(refs) for kind, refs in self._refs.items()
             if (kind == "自动呈现") == automatic
         )
-
-
-def visible_reply(chunks: Iterable[str]) -> Iterator[str]:
-    """Raw providers and non-stream fallbacks may expose the private reply suffix."""
-    marker = "<MEMORY>"
-    pending = ""
-    hidden = False
-    for chunk in chunks:
-        if hidden:
-            # The client sets its complete response only after the last chunk.
-            continue
-        text = pending + chunk
-        visible, start, _ = text.partition(marker)
-        hidden = bool(start)
-        pending = ""
-        if not hidden:
-            tail = visible.rfind("<")
-            if tail >= 0 and marker.startswith(visible[tail:]):
-                pending, visible = visible[tail:], visible[:tail]
-        if visible:
-            yield visible
-    if pending:
-        yield pending

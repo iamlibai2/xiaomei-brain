@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from datetime import datetime
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.llm.usage import usage_context
@@ -26,6 +26,9 @@ from .evolution import Revision, revise_belief
 from . import review_focus, source_subjects, subjects
 from .recall import active_relations, expand, reply_only
 from .scope import WORLD, MemoryScope, conversation_owner
+
+if TYPE_CHECKING:
+    from xiaomei_brain.cognition import CognitiveSpace
 
 logger = logging.getLogger(__name__)
 REVIEW_MESSAGE_CHARS = 2000
@@ -104,6 +107,7 @@ class TurnBatchMemoryReviewer:
         user_name: str = "",
         batch_turns: int = 3,
         minimum_turns: int | None = None,
+        cognition: CognitiveSpace | None = None,
     ) -> MemoryReviewResult:
         """Review one available batch and advance its cursor on success."""
         batch = self.db.get_next_memory_review_batch(
@@ -176,6 +180,16 @@ class TurnBatchMemoryReviewer:
             review_objects=subjects.label({"subjects": objects}) or "（无）",
             **self._format_candidates(candidates, set(direct)),
         )
+        thought_review = None
+        if cognition is not None:
+            # Use the scoped material in this batch, not a later chat's current focus.
+            refs = [ref for ref, item in candidates.items() if item.get("lookup")]
+            refs.extend(f"source:{fid}" for fid in readings.values())
+            refs.extend(obj["id"] for obj in objects[:4])
+            refs.extend(candidates)
+            thought_review = cognition.begin_review(owner, session_id, refs)
+            if thought_review is not None:
+                prompt += thought_review.prompt()
         with usage_context(category="memory_review", person_id=person_id, session_id=session_id):
             response = self.llm.chat(
                 messages=[{"role": "user", "content": prompt}],
@@ -281,6 +295,12 @@ class TurnBatchMemoryReviewer:
             last_message_id=int(batch["max_message_id"]),
             reviewed_turn_count=int(batch["turn_count"]),
         )
+        if thought_review is not None:
+            # This transient projection must never trigger a retry of committed memory work.
+            try:
+                thought_review.commit(parsed.get("threads"))
+            except Exception:
+                logger.exception("[MemoryReview] failed to update transient thought threads")
         result = MemoryReviewResult(
             person_id=person_id,
             session_id=session_id,
