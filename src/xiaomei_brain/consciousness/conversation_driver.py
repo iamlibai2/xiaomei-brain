@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 from .internal_display import InternalDisplay
+from ..cognition import CognitiveSpace
 from .living import LivingMessage
 from .round_scheduler import RoundScheduler
 from ..llm.client import FatalLLMError
@@ -81,6 +82,7 @@ class ConversationDriver:
         longterm_memory: Any = None,
     ) -> None:
         self._parent = parent
+        self.cognition = CognitiveSpace()
         self._drive = drive
         self._agent = agent
         self._config = config
@@ -831,12 +833,14 @@ class ConversationDriver:
                     )
 
                     from xiaomei_brain.base.shared_embedder import SharedEmbedder
+                    assemble = getattr(parent, "assemble_context", True)
+                    cognition = self.cognition.begin_chat(agent) if assemble else None
                     with SharedEmbedder.get_or_create().foreground():
                         with agent._vector_trace_scope():
                             assembled = build_context(
                                 agent, current_msg.content,
                                 consciousness_state=cs, intent_context=effective_context,
-                                assemble=getattr(parent, "assemble_context", True),
+                                assemble=assemble, cognition=cognition,
                                 images=routed_images,
                                 attachments=getattr(current_msg, "attachments", None),
                                 image_analysis=image_analysis,
@@ -862,7 +866,9 @@ class ConversationDriver:
                             )
                         )
                     )
-                    for chunk in agent.stream(messages=assembled, cancel_check=is_cancelled):
+                    for chunk in agent.stream(
+                        messages=assembled, cancel_check=is_cancelled, cognition=cognition,
+                    ):
                         chunks.append(chunk)
                         if on_chunk:
                             on_chunk(chunk)
@@ -891,6 +897,9 @@ class ConversationDriver:
                         logger.info("[ConversationDriver] LLM 结果已丢弃（取消请求）")
                         print("\n[取消] 已中断", flush=True)
                         return
+
+                    if cognition is not None:
+                        cognition.commit()
 
                     # resume_goal 工具触发：切换到 PACE 执行
                     if self._resume_trigger and self._resume_trigger[0]:

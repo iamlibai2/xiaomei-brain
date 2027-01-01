@@ -16,6 +16,7 @@ from typing import Any
 
 from xiaomei_brain.agent.message_utils import estimate_content_tokens
 from xiaomei_brain.base.message_utils import estimate_tokens
+from xiaomei_brain.cognition import CognitiveTurn
 from xiaomei_brain.consciousness.relationship import RelationshipView
 from xiaomei_brain.consciousness.workspace import inject_consciousness
 from xiaomei_brain.consciousness.workspace.salience_profile import SalienceProfile
@@ -191,6 +192,7 @@ def build_context(
     force_mode: str = "",
     inner_voice_mode: str = "",
     user_message_id: int | None = None,
+    cognition: CognitiveTurn | None = None,
 ) -> list[dict[str, Any]]:
     """Build a turn while attributing every retrieval to its execution scene."""
     from xiaomei_brain.base.vector_trace import vector_trace_context
@@ -215,6 +217,7 @@ def build_context(
             force_mode=force_mode,
             inner_voice_mode=inner_voice_mode,
             user_message_id=user_message_id,
+            cognition=cognition,
         )
 
 
@@ -232,6 +235,7 @@ def _build_context_impl(
     force_mode: str = "",
     inner_voice_mode: str = "",
     user_message_id: int | None = None,
+    cognition: CognitiveTurn | None = None,
 ) -> list[dict[str, Any]]:
     """组装完整上下文，返回可直接传入 ReAct 引擎的消息列表。
 
@@ -492,6 +496,9 @@ def _build_context_impl(
             last_user["content"] = intent_context + "\n\n" + last_user["content"]
         else:
             system_content += "\n" + intent_context
+
+    if cognition is not None:
+        system_content += "\n\n" + cognition.prompt(agent.current_memory_references)
 
     # 6. 过滤已压缩消息
     if agent.dag:

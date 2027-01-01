@@ -20,6 +20,8 @@ from xiaomei_brain.memory.self_model import SelfModel
 from xiaomei_brain.memory.dag import DAGSummaryGraph
 from xiaomei_brain.memory.longterm import LongTermMemory
 from xiaomei_brain.memory.extractor import MemoryExtractor
+from xiaomei_brain.cognition import CognitiveTurn
+from xiaomei_brain.cognition.observations import visible_reply
 from xiaomei_brain.tools.registry import (
     ToolRegistry,
     normalize_tool_result,
@@ -527,6 +529,8 @@ class Agent:
         self,
         messages: list[dict[str, Any]],
         cancel_check: Callable[[], bool] | None = None,
+        *,
+        cognition: CognitiveTurn | None = None,
     ) -> Generator[str, None, None]:
         """Run the agent with streaming output.
 
@@ -652,10 +656,10 @@ class Agent:
                         openai_tools,
                         cancel_check=cancel_check,
                     )
-                    stream_chunks: list[str] = []
-                    for chunk in gen:
-                        stream_chunks.append(chunk)
-                        yield chunk
+                    if cognition is not None:
+                        yield from visible_reply(gen)
+                    else:
+                        yield from gen
                 response = self.llm._last_stream_response
 
                 # 流式输出期间可能已被 Ctrl+C 取消
@@ -665,6 +669,9 @@ class Agent:
 
                 if response.tool_calls:
                     handoff_message = ""
+                    tool_text = response.content
+                    if cognition is not None and tool_text:
+                        tool_text = tool_text.partition("<MEMORY>")[0]
                     tool_calls_data = [
                         {
                             "id": tc.id,
@@ -678,7 +685,7 @@ class Agent:
                     ]
                     msg: dict[str, Any] = {
                         "role": "assistant",
-                        "content": response.content,
+                        "content": tool_text,
                         "tool_calls": tool_calls_data,
                         # DeepSeek/GLM require this field to be echoed on the
                         # following tool-result request.  An empty string is a
@@ -701,7 +708,7 @@ class Agent:
                         tool_msg_id = self.conversation_db.log(
                             session_id=self.session_id,
                             role="assistant",
-                            content=response.content or "",
+                            content=tool_text or "",
                             user_id=self.user_id,
                             metadata=meta,
                         )
@@ -899,6 +906,11 @@ class Agent:
                         if self.turn_id:
                             tool_message["turn_id"] = self.turn_id
                         self.messages.append(tool_message)
+                        if cognition is not None and observation["status"] == "completed":
+                            cognition.observations.tool(
+                                tc.name, tool_message["content"], tool_msg_id,
+                                subject_ref=args_dict.get("subject_ref"),
+                            )
 
                         if cancel_check and cancel_check():
                             logger.info(
@@ -979,7 +991,10 @@ class Agent:
                 else:
                     content = response.content or ""
                     if content:
-                        completion_guard = self._completion_guard_result(content)
+                        public_reply = (
+                            content.partition("<MEMORY>")[0] if cognition is not None else content
+                        )
+                        completion_guard = self._completion_guard_result(public_reply)
                         if completion_guard:
                             retries = _completion_guard_retries.get(
                                 completion_guard.key,
@@ -990,7 +1005,7 @@ class Agent:
                                 _completion_guard_retries[completion_guard.key] = retries
                                 guarded_assistant = {
                                     "role": "assistant",
-                                    "content": content,
+                                    "content": public_reply,
                                 }
                                 guarded_user = {
                                     "role": "user",
@@ -1024,6 +1039,16 @@ class Agent:
                         has_extractor = hasattr(self, "memory_extractor") and self.memory_extractor
                         if has_extractor:
                             memory_block, clean_content = self.memory_extractor.extract_memory_block(content)
+                            if cognition is not None:
+                                clean_content = clean_content.partition("<MEMORY>")[0]
+                                memory_block = cognition.receive(
+                                    memory_block,
+                                    complete=(
+                                        not completion_guard
+                                        and response.finish_reason not in ("length", "max_tokens", "content_filter")
+                                        and ("<MEMORY>" not in content or bool(memory_block))
+                                    ),
+                                )
 
                             # Keep MEMORY out of the persisted reply even when there is no THINK block.
                             think_data, clean_content = self.memory_extractor.extract_think_block(clean_content)
@@ -1056,7 +1081,9 @@ class Agent:
                                 logger.info("\033[91m[Procedure]\033[0m recorded execution: %s", proc_id)
 
                         # Use clean content for display and logging
-                        display_content = clean_content if memory_block else (clean_content or content)
+                        display_content = clean_content
+                        if not memory_block and cognition is None:
+                            display_content = clean_content or content
                         assistant_msg_id = None
                         if self.conversation_db:
                             meta = {}
