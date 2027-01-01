@@ -30,6 +30,16 @@ def relevance(query: str, item: dict) -> float:
     return score
 
 
+def _question_hit(item: dict, query: str = "") -> bool:
+    # The combined score also rewards recent/important rows. It is not a
+    # measure of how closely the question matches this particular memory.
+    text = item.get("text_match")
+    if text is None:
+        text = relevance(query, item) if query else 0.0
+    semantic = item.get("semantic_match", 0.0)
+    return text >= 0.35 or semantic >= 0.75 or (text >= 0.2 and semantic >= 0.5)
+
+
 def independent_episodes(items: list[dict], owner: MemoryScope) -> list[dict]:
     """Rank unbound episodes by the question, never by importance alone.
 
@@ -41,11 +51,7 @@ def independent_episodes(items: list[dict], owner: MemoryScope) -> list[dict]:
         if (item.get("nature") != "event" or item.get("subjects") or item.get("conclusions")
                 or (item.get("scope_type"), item.get("scope_id")) != owner):
             continue
-        text = item.get("text_match", 0.0)
-        semantic = max(0.0, item.get("semantic_match", 0.0))
-        # Require a strong signal or agreement between the two. Lexical
-        # retrieval must still work when the embedding service is offline.
-        if text >= 0.35 or semantic >= 0.75 or (text >= 0.2 and semantic >= 0.5):
+        if _question_hit(item):
             matches.append(item)
     matches.sort(key=lambda m: (m.get("score", 0.0), m.get("last_seen_at") or m.get("created_at", 0)),
                  reverse=True)
@@ -171,9 +177,10 @@ def _fetch_memories(conn, layer, ids, now, *, include_uncovered_events=False):
     return [m for m in items if m["id"] not in excluded]
 
 
-def _revisited_memories(conn, owner, refs, now):
+def _revisited_memories(conn, owner, refs, now, *, attention=None):
     """Resolve exact handles before following their UIDs across revisions and promotions."""
     seeds = []
+    origins = {}
     for layer, table in (("m0", "memories0"), ("m1", "memories")):
         ids = [int(ref[3:]) for ref in refs if ref.startswith(layer + ":") and evidence.memory_ref(ref) == ref]
         if not ids:
@@ -183,19 +190,67 @@ def _revisited_memories(conn, owner, refs, now):
         ).fetchone():
             continue
         verified = "AND (scope_type='person' OR scope_verified=1)" if layer == "m0" else ""
-        seeds.extend(conn.execute(f"""
-            SELECT memory_uid,scope_type,scope_id FROM {table}
+        for row in conn.execute(f"""
+            SELECT memory_uid,scope_type,scope_id,id FROM {table}
             WHERE id IN (SELECT value FROM json_each(?)) AND scope_type=? AND scope_id=?
               AND memory_uid IS NOT NULL AND basis IS NOT 'calculated' {verified}
               AND (status='historical' OR status='consolidated'
                    OR (status='active' AND (valid_until IS NULL OR valid_until>?)))
-        """, (json.dumps(ids), *owner, now)))
+        """, (json.dumps(ids), *owner, now)):
+            seeds.append(row)
+            if attention is not None:
+                origins[row["memory_uid"]] = attention[f"{layer}:{row['id']}"]
     ids = {"m0": set(), "m1": set()}
     if seeds:
-        for _, _, layer, mid, *_ in _connections(conn, seeds, now, revisit=True):
+        for seed, uid, layer, mid, *_ in _connections(conn, seeds, now, revisit=True):
             ids[layer].add(mid)
+            if attention is not None:
+                attention[uid] = max(attention.get(uid, ()), origins[seed])
     return [_fetch_memories(conn, layer, keys, now, include_uncovered_events=True)
             for layer, keys in ids.items()]
+
+
+def _attention_links(conn, owner, weights, session_id, turn_id, before_id, now):
+    """Resolve attended handles in this scope. Links are ranking hints, not new evidence."""
+    links = {ref: (level, ref) for ref, level in weights.items() if ref.startswith(("s:", "m0:", "m1:"))}
+    kinds = {"msg": "message", "tool": "tool_result", "source": "source_file", "group": "group_message"}
+    requested = {(kinds[tag], key) for tag, _, key in (ref.partition(":") for ref in weights)
+                 if tag in kinds}
+    if requested and owner.kind == "person" and isinstance(before_id, int):
+        try:
+            params = source_history.access(conn, owner.id, session_id, turn_id, source="person",
+                                           expected_owner=owner.key)
+            visible = source_history.visible_originals(conn, params, requested, before_id)
+            by_kind = defaultdict(dict)
+            for (kind, key), ref in visible.items():
+                by_kind[kind][int(key)] = (weights[ref], ref)
+            tools = by_kind["tool_result"]
+            files = by_kind["source_file"]
+            if tools:
+                batch = {"person_id": owner.id, "session_id": session_id}
+                for mid, fid in source_subjects.consulted_originals(conn, batch, owner, tools).items():
+                    files[fid] = max(files.get(fid, ()), tools[mid])
+            for fid, objects in source_subjects.for_sources(conn, params, files).items():
+                for item in objects:
+                    ref = item["subject_ref"]
+                    links[ref] = max(links.get(ref, ()), files[fid])
+            for kind, origins in by_kind.items():
+                if origins:
+                    for key, layer, mid in evidence.memories_from_messages(conn, owner, origins, kind=kind):
+                        ref = f"{layer}:{mid}"
+                        links[ref] = max(links.get(ref, ()), origins[int(key)])
+        except ValueError:
+            pass  # Session no longer bound; do not use raw originals.
+        except sqlite3.Error:
+            logger.warning("Attention source index unavailable; retaining direct handles", exc_info=True)
+    short, long = _revisited_memories(conn, owner, links, now, attention=links)
+    short = [m for m in short if m.get("belief_level") != "synthesis"]
+    long = [m for m in long if m.get("belief_level") != "synthesis"]
+    subjects.describe(conn, short + long)
+    for item in short + long:
+        if ref := subjects.primary_ref(item):
+            links[ref] = max(links.get(ref, ()), links[item["memory_uid"]])
+    return links, short, long
 
 
 def follow_beliefs(conn, items, *, now=None):
@@ -422,7 +477,7 @@ def _incident(edges, ids):
     return incident
 
 
-def _neighbours(items, roots, query, edges):
+def _neighbours(items, roots, query, edges, attention):
     """Rank only active, unambiguous edges actually present in the root window."""
     ranked = {}
     for item in items:
@@ -434,7 +489,9 @@ def _neighbours(items, roots, query, edges):
             continue
         other = right if left in roots else left
         item["via_relation"] = other
-        ranked[other] = max(ranked.get(other, 0), relevance(query, item))
+        score = relevance(query, item)
+        rank = (score, attention.get(other, (0,))[0])
+        ranked[other] = max(ranked.get(other, ()), rank)
     return sorted(ranked, key=ranked.get, reverse=True)
 
 
@@ -481,7 +538,8 @@ def _history(conn, owner, anchors, recent, permanent, now, *, include_calculated
                 yield old
 
 
-def _window_candidates(items, *, roots, neighbours, owned_edges, query, prior, ambiguous, directed, owner):
+def _window_candidates(items, *, roots, neighbours, owned_edges, query, prior, ambiguous, directed, owner,
+                       attention, named):
     """Round-robin across objects and tiers. Only the renderer knows text cost."""
     branches = defaultdict(list)
     other = []
@@ -489,6 +547,7 @@ def _window_candidates(items, *, roots, neighbours, owned_edges, query, prior, a
     # Directed lookup can page through all direct edges even when only the
     # leading branches are expanded. Their s: IDs allow a further explicit query.
     selected = roots.union(neighbours if directed else neighbours[:4])
+    visited = not selected.isdisjoint(attention)
     for item in items:
         refs = [obj["id"] for obj in item.get("subjects", ())]
         primary = subjects.primary_ref(item)
@@ -515,7 +574,14 @@ def _window_candidates(items, *, roots, neighbours, owned_edges, query, prior, a
         aspect = _compact(item.get("aspect") or "")
         match = max(relevance(query, item), item.get("semantic_match", 0) * 0.5,
                     relevance(query, item["previous"][0]) if previous else 0)
-        priority = (item.get("nature") == "belief", bool(via), bool(aspect and aspect in text),
+        exact = attention.get(item.get("memory_uid"))
+        level, origin = exact or attention.get(branch, (0, ""))
+        if exact:
+            item["attention_ref"] = origin
+        # Keep the previous ordering when none of the attended items belong here.
+        requested = bool(aspect and aspect in text)
+        priority = (item.get("nature") == "belief", bool(visited and branch in named),
+                    bool(visited and requested), level, bool(exact), bool(via), requested,
                     match, bool(previous), item.get("score", 0))
         branches[branch].append((priority, item))
 
@@ -604,7 +670,7 @@ def dream_overviews(conn, owner, ids, neighbours, shared, params, before_id, now
     return result
 
 
-def _evidence_clues(conn, owner, ids, selected, query, now, params, before_id, shared):
+def _evidence_clues(conn, owner, ids, selected, query, now, params, before_id, shared, *, backed=None):
     """One reverse lookup from the original roots; never walk from a new clue."""
     objects = subjects.identities(conn, owner, ids)
     terms = [o["name"] for o in objects] + [a for o in objects for a in o["aliases"]]
@@ -627,13 +693,16 @@ def _evidence_clues(conn, owner, ids, selected, query, now, params, before_id, s
             uid = m["memory_uid"]
             if (m["scope_type"], m["scope_id"]) != owner or not uid or m["basis"] == "calculated":
                 continue
-            if m["nature"] == "belief" and (uid in visible or m["state"] not in ("current", "pending")):
+            if m["nature"] == "belief" and m["state"] not in ("current", "pending"):
                 continue
             source = min(origins[m["id"]], key=lambda n: (messages[n] != "共同证据", -n))
             # A citation is not a conclusion. Keep each unabsorbed episode separate,
             # even when another episode from the same message supports a belief.
             if uid in visible:
-                visible[uid]["origin_ref"] = f"msg:{source}"
+                if m["nature"] == "event":
+                    visible[uid]["origin_ref"] = f"msg:{source}"
+                elif backed is not None:
+                    backed.add(uid)
                 continue
             m.update(memory_layer="short_term" if layer == "m0" else "long_term",
                      discovered_via=messages[source], origin_ref=f"msg:{source}")
@@ -657,9 +726,49 @@ def _evidence_clues(conn, owner, ids, selected, query, now, params, before_id, s
     return episodes + rows[:24] + raw[:3]
 
 
+def _chat_projection(recent, permanent, clues, query, owner, roots, edges, backed):
+    """Defer weak facets, not the direct relationship or its supporting evidence."""
+    # For A -> P <- B, reaching P from A does not make all of P's work
+    # relevant. Do not apply this to the reverse lookup of A and B from P.
+    linked = {f's:{e["dst"]}' for e in edges.values() if f's:{e["src"]}' in roots}
+    shared = linked.intersection(f's:{e["dst"]}' for e in edges.values() if f's:{e["src"]}' not in roots)
+    if roots and not shared:
+        return recent, permanent
+
+    deferred = {}
+    supported = set()
+    for m in recent + permanent:
+        if (m.get("scope_type"), m.get("scope_id")) != owner:
+            continue
+        direct = any(s["id"] in roots for s in m.get("subjects", ()))
+        if direct or m.get("origin_ref") or m.get("memory_uid") in backed or _question_hit(m, query):
+            supported.update(m.get("conclusions", ()))
+            supported.update(m.get("alternatives", ()))
+            continue
+        sid = subjects.primary_ref(m)
+        if sid and (not roots or sid in shared):
+            deferred[m["memory_uid"]] = sid
+
+    def project(group, layer):
+        visible = []
+        for m in group:
+            uid = m.get("memory_uid")
+            if uid in deferred and uid not in supported:
+                clues.append(dict(m, directory_only=True, directory_ref=deferred[uid], memory_layer=layer))
+                continue
+            if m.get("nature") == "event" and not m.get("origin_ref") and not _question_hit(m, query):
+                targets = m.get("conclusions") or ()
+                if targets and all(t in deferred and t not in supported for t in targets):
+                    continue
+            visible.append(m)
+        return visible
+
+    return project(recent, "short_term"), project(permanent, "long_term")
+
+
 def complete_window(conn, recent: list[dict], permanent: list[dict], query: str, *,
                     person_id=None, rank_extra=None, subject_ref="", include_calculated=False,
-                    session_id="", turn_id="", before_id=None, clues=None):
+                    session_id="", turn_id="", before_id=None, clues=None, chat=False, attention=None):
     """A hit and its conclusion may now be in different stores. Keep IDs separate."""
     if clues is not None:
         clues.clear()
@@ -686,10 +795,13 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         # Branches are local to the current roots, never persisted or reused.
         item.pop("via_relation", None)
         item.pop("unexpanded_relations", None)
+        item.pop("attention_ref", None)
     subjects.describe(conn, hits)
     owners = [owner] if owner else {MemoryScope(m["scope_type"], m["scope_id"]) for m in hits
                                     if m.get("scope_type") and m.get("scope_id")}
     ids = []
+    named = set()
+    links = {}
     ambiguous = False
     truncated = False
     for owner in owners:
@@ -699,13 +811,42 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
                 return [], []
             target = [sid]
         else:
-            matches = rank_roots(owner, subjects.mentions(conn, owner, query), recent, permanent)
+            mentions = subjects.mentions(conn, owner, query)
+            if mentions.literal:
+                named = {f"s:{sid}" for sid in mentions.ids}
+            matches = rank_roots(owner, mentions, recent, permanent)
             target, ambiguous, truncated = matches.ids, matches.ambiguous, matches.partial
         if not target and not ambiguous:
             # A semantic hit can identify the object even if no name was used.
-            seeds = [m for m in recent[:2] if m.get("semantic_match", 0) >= 0.5]
-            seeds += [m for m in permanent[:2] if m.get("semantic_match", 0) >= 0.5]
+            # Only a strong match may open an entire branch automatically.
+            # Weaker hits are still considered individually below.
+            threshold = 0.75 if chat else 0.5
+            seeds = [m for m in recent[:2] + permanent[:2] if m.get("semantic_match", 0) >= threshold]
             target = subjects.ids_for(seeds, owner)[:2]
+        if (chat and not subject_ref and attention is not None and attention.key == (person_id, session_id)
+                and attention.query == query):
+            initial = named or {f"s:{sid}" for sid in target}
+            weights = attention.select(recent, permanent, initial, ambiguous=ambiguous)
+            if weights and (target or hits):
+                links, short, long = _attention_links(conn, owner, weights, session_id, turn_id, before_id, now)
+                # Without a name or strong root, open only a unique object independently
+                # supported by this question AND a live consultation, never by recency alone.
+                if not target:
+                    candidates = {subjects.primary_ref(m) for m in hits
+                                  if (m.get("scope_type"), m.get("scope_id")) == owner
+                                  and links.get(subjects.primary_ref(m), (0,))[0] >= 2
+                                  and _question_hit(m, query)}
+                    if len(candidates) == 1:
+                        initial = candidates
+                        target = [int(next(iter(candidates))[2:])]
+                # A consulted facet can be older than the bounded member page. It may
+                # join an established root, not introduce a new branch by itself.
+                known = {m.get("memory_uid") for m in hits}
+                for rows, extra in ((recent, short), (permanent, long)):
+                    for m in extra:
+                        if subjects.primary_ref(m) in initial and m["memory_uid"] not in known:
+                            m["score"] = relevance(query, m)
+                            rows.append(m)
         if not target:
             continue
         ids.extend(target)
@@ -713,6 +854,7 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         recent = expand(conn, owner, target, query, recent, short=True, **opts)
         permanent = expand(conn, owner, target, query, permanent, short=False, **opts)
     roots = {f"s:{sid}" for sid in ids}
+    backed = set()
     neighbours, history = [], []
     branch_edges, owned_edges = {}, set()
     if person_id and ids:
@@ -721,7 +863,7 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
             # Traverse from the roots once. Read the neighbours' own claims
             # (including edges) without traversing to their other endpoints.
             root_edges = _active_edges(conn, owner, ids, now)
-            neighbours = _neighbours(recent + permanent, roots, query, root_edges)
+            neighbours = _neighbours(recent + permanent, roots, query, root_edges, links)
             linked = [int(ref[2:]) for ref in neighbours[:4]]
             branch_edges = _active_edges(conn, owner, linked, now)
             owned_edges = {uid for uid, edge in branch_edges.items() if edge["src"] in linked}
@@ -756,7 +898,7 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
         candidates.extend(dict(m, memory_layer="long_term") for m in permanent)
         detached = subjects.detached_relations(conn, candidates)
         candidates = [m for m in candidates if m.get("memory_uid") not in detached]
-        selected = _window_candidates(candidates, **kwargs)
+        selected = _window_candidates(candidates, **kwargs, attention=links, named=named)
         if truncated:
             for item in selected:
                 item.setdefault("window_notice", "partial")
@@ -774,7 +916,8 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
                             for m in selected if (m["scope_type"], m["scope_id"]) == owner
                             and any(s["id"] in roots for s in m.get("subjects", ()))]
                     shared = evidence.shared_messages(conn, owner, refs[:20], now)
-                    clues.extend(_evidence_clues(conn, owner, ids, selected, query, now, params, before_id, shared))
+                    clues.extend(_evidence_clues(conn, owner, ids, selected, query, now, params, before_id,
+                                                 shared, backed=backed if chat else None))
             except ValueError:
                 pass  # No active session matching the current memory owner.
             except sqlite3.Error:
@@ -801,6 +944,8 @@ def complete_window(conn, recent: list[dict], permanent: list[dict], query: str,
                     clues.append(dict(m, directory_only=True, directory_ref=sid))
         recent = [m for m in selected if m["memory_layer"] == "short_term"]
         permanent = [m for m in selected if m["memory_layer"] == "long_term"]
+    if chat and owner and clues is not None and not subject_ref and not ambiguous:
+        recent, permanent = _chat_projection(recent, permanent, clues, query, owner, roots, branch_edges, backed)
     for m in recent:
         if isinstance(m.get("structured_value"), str):
             m["structured_value"] = json.loads(m["structured_value"] or "{}")

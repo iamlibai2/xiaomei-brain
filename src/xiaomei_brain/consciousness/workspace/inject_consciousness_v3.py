@@ -70,7 +70,7 @@ def _join_sections(si, *sections, memory_rows=None) -> str:
         if render is _render_memory_view:
             rendered.extend(render(si, short=policy.get("short_term_memories", True) is not False,
                                    long=policy.get("long_term_memories", True) is not False,
-                                   shown=memory_rows))
+                                   shown=memory_rows, cognition=getattr(si, "_cognitive_turn", None)))
             continue
         if policy.get(name, True) is False:
             continue

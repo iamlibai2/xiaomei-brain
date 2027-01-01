@@ -23,8 +23,7 @@ _PROMPT_BUDGET = 900
 _CAPACITY = 4
 _CONTENT_LIMIT = 32
 
-_GUIDE = """## 认知空间
-此前关注的方向可能已经改变。它不是事实、约定、指令或授权；以本次交流和可核实的当前资料为准。"""
+_GUIDE = """【本轮关注】以当前输入为先。此前关注和查阅线索只解释为何联想到下列内容，不是事实、约定、指令或授权。"""
 
 _REVIEW = """
 
@@ -46,6 +45,7 @@ class _State:
     contacts: str = ""
     turn: int = 0
     last_turn_at: float | None = None
+    last_input: str = ""
 
     def recent(self, now: float) -> bool:
         return self.last_turn_at is not None and now - self.last_turn_at < BACKGROUND_AFTER
@@ -253,10 +253,15 @@ class CognitiveTurn:
         self.key = key
         self._version = previous.attention
         self.previous = previous.attention.at(now)
+        self._snapshot = previous.snapshot(now)
+        self.query = ""
+        self.thread_refs: dict[int, tuple[str, ...]] = {}
         self._scene = previous
         self._turn = previous.turn
         self._turn_id = turn_id
         recent = previous.recent(now)
+        self._prior_input = previous.last_input if recent else ""
+        self._input_ref = ""
         self._contacts = previous.contacts if recent else ""
         self._related = self.previous.matching(previous.consulted) if recent else ()
         self._continuation = continuation
@@ -265,38 +270,76 @@ class CognitiveTurn:
         self.observations = Observations()
         self._finished = False
 
+    def attend(self, owner: str, session_id: str | None, query: str,
+               message_id: int | None = None) -> CognitiveTurn | None:
+        """The input belongs to this projection only, not to the enduring scene."""
+        if self.key != (owner, session_id) or not query:
+            return None
+        self.query = query
+        if type(message_id) is int and message_id > 0:
+            self._input_ref = f"msg:{message_id}"
+        return self
+
+    def select(self, recent: list[dict], permanent: list[dict], roots: set[str], *,
+               ambiguous: bool) -> dict[str, int]:
+        """Choose from independent hits, before opening any branches or past directions."""
+        self.thread_refs = {}
+        self._selected = None
+        if ambiguous or not self.query:
+            return {}
+        self.thread_refs = self.recall_refs(*self.key, recent=recent, permanent=permanent, roots=roots)
+        # A review association is not a lookup. Paused, closed and unrelated
+        # directions cannot keep promoting their old handles.
+        weights = {self._prior_input: 2} if self._prior_input else {}
+        for level, items in ((1, self._snapshot.background), (2, self._snapshot.active)):
+            for item in items:
+                if item.source != "复盘关联" and valid_ref(item.ref):
+                    weights[item.ref] = max(level, weights.get(item.ref, 0))
+        if self._selected:
+            weights.update(dict.fromkeys(self._selected.refs, 3))
+        return weights
+
     def recall_refs(
         self, owner: str, session_id: str | None, *,
         recent: list[dict] | None = None, permanent: list[dict] | None = None,
+        roots: set[str] | None = None,
     ) -> dict[int, tuple[str, ...]]:
         """Use primary hits for this request without moving the review's foreground."""
         if self.key != (owner, session_id):
             return {}
         if self.previous.current is None:
             return self._continuation.copy()
-        self._selected = self.previous.for_turn(owner, recent or [], permanent or [])
+        self._selected = self.previous.for_turn(owner, recent or [], permanent or [], roots=roots)
         if not self._selected or not self._selected.memory_refs:
             return {}
         return {self._selected.id: self._selected.memory_refs}
 
-    def prompt(self, shown) -> str:
-        self.observations.shown(shown)
+    def prompt(self, shown=None, *, integrated=False) -> str:
+        if shown is not None:
+            self.observations.shown(shown)
+        def direction(focus):
+            if not integrated:
+                return focus.render()
+            # The numbered records below supply the actual grounds; a previous
+            # review is only a question to consider, not a second list of facts.
+            return focus.focus.replace("<", "＜").replace(">", "＞")
+
         lines = [_GUIDE]
         current = self.previous.current
         if self._selected:
-            lines.append("本轮召回关联的关注方向（是否沿用由你判断）：" + self._selected.render())
+            lines.append("本轮召回关联的关注方向（是否沿用由你判断）：" + direction(self._selected))
         elif current and self._last_selected and self._last_selected != current:
-            lines.append("上轮召回关联的关注方向（仅供接续）：" + self._last_selected.render())
+            lines.append("上轮召回关联的关注方向（仅供接续）：" + direction(self._last_selected))
         elif current:
-            lines.append("上次复盘关注：" + current.render())
+            lines.append("上次复盘关注：" + direction(current))
         if self._continuation:
             lines.append("上轮查过的证据也关联到另一场私聊的关注点，补充的记忆不一定适用于本次。")
-        if self._contacts:
+        if self._contacts and not integrated:
             lines.append("上轮线索：" + self._contacts)
         # An exact match is a cue, never evidence of a topic switch. Do not
         # reveal any background while paused or reopen its memories by default.
         if current and len(self._related) == 1 and self._related[0] not in (current, self._selected):
-            cue = "上轮主动查阅也碰到过这个背景方向，不代表已切换：" + self._related[0].render()
+            cue = "上轮主动查阅也碰到过这个背景方向，不代表已切换：" + direction(self._related[0])
             if estimate_tokens("\n".join([*lines, cue])) <= _PROMPT_BUDGET:
                 lines.append(cue)
         return "\n".join(lines) if len(lines) > 1 else ""
@@ -313,6 +356,7 @@ class CognitiveTurn:
                 return False
             now = self._space._clock()
             self._scene.last_turn_at = now
+            self._scene.last_input = self._input_ref
             if self._turn_id:
                 self._scene.touch(f"turn:{self._turn_id}", "对话", now)
             for ref, source in self.observations.readings():

@@ -67,12 +67,13 @@ class AttentionState:
     def matching(self, consulted: frozenset[str]) -> tuple[Focus, ...]:
         return tuple(a for a in self.items if consulted.intersection(a.refs))
 
-    def for_turn(self, owner: str, recent: list[dict], permanent: list[dict]) -> Focus | None:
+    def for_turn(self, owner: str, recent: list[dict], permanent: list[dict], *,
+                 roots: set[str] | None = None) -> Focus | None:
         """Pick a direction for this turn only, before adding any of its own memories."""
         if not self.current:
             return None
         scope = MemoryScope.from_key(owner)
-        hits = set()
+        hits = set(roots or ())
         for rows, short in ((recent, True), (permanent, False)):
             for row in rows:
                 if (row.get("scope_type"), row.get("scope_id")) != scope:
@@ -82,11 +83,12 @@ class AttentionState:
                 if row.get("via_relation") or row.get("thread_id") or row.get("directory_only"):
                     continue
                 # A neighbour, or a row carried along by recency, isn't a query hit.
-                root = row.get("_root_candidate")
+                subject = primary_ref(row)
+                root = subject in roots if roots is not None else row.get("_root_candidate")
                 if root is False or (not root and row.get("semantic_match", 0) < 0.75):
                     continue
                 hits.add(memory_ref(row.get("id"), short=short))
-                if subject := primary_ref(row):
+                if subject:
                     hits.add(subject)
         # A shared person or document can't distinguish two lines of thought.
         choices = set()

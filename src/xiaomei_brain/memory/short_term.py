@@ -722,7 +722,8 @@ class ShortTermMemoryStore(SQLiteStore):
         return recall_threads(self._get_conn(), thread_refs, person_id=person_id, query=query)
 
     def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None, subject_ref="",
-                        include_calculated=False, session_id="", turn_id="", before_id=None, clues=None):
+                        include_calculated=False, session_id="", turn_id="", before_id=None, clues=None,
+                        chat=False, attention=None):
         def score_facets(items):
             vectors = self._cached_vectors(items)
             for item in items:
@@ -731,7 +732,8 @@ class ShortTermMemoryStore(SQLiteStore):
 
         return complete_window(self._get_conn(), recent, permanent, query, person_id=person_id,
                                subject_ref=subject_ref, include_calculated=include_calculated,
-                               session_id=session_id, turn_id=turn_id, before_id=before_id, clues=clues,
+                               session_id=session_id, turn_id=turn_id, before_id=before_id, clues=clues, chat=chat,
+                               attention=attention,
                                rank_extra=score_facets if query_vector is not None else None)
 
     @staticmethod

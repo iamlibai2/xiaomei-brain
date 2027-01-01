@@ -368,8 +368,11 @@ def refresh_memory_window(
                     person_id=user_id, query_vector=semantic.get("query_vector"),
                     session_id=session_id or "", turn_id=turn_id, before_id=message_id,
                     clues=recall_clues if user_input else None,
+                    chat=bool(cognition and user_input and session_id),
+                    attention=cognition,
                 )
-                if any("window_rank" in m for m in short_term_memories + recalled_memories):
+                if (any("window_rank" in m for m in short_term_memories + recalled_memories)
+                        or any(m.get("directory_only") for m in recall_clues)):
                     # Important seeds were already considered by the object view.
                     # Do not reintroduce excluded branches via the legacy list.
                     included = {m["id"] for m in recalled_memories}
@@ -562,9 +565,7 @@ def refresh_memory_window(
     observe(experience, "experience")
     if user_input and session_id and cognition and short_term:
         try:
-            thread_refs = cognition.recall_refs(
-                user_id, session_id, recent=short_term_memories, permanent=recalled_memories,
-            )
+            thread_refs = cognition.thread_refs if cognition.key == (user_id, session_id) else {}
             # Keep the primary path, including its provenance and relation chains, intact.
             known = {m.get("memory_uid") for group in (short_term_memories, recalled_memories,
                                                        important_memories, recall_clues)
@@ -573,6 +574,10 @@ def refresh_memory_window(
                           if thread_refs else [])
             supplements = [m for m in candidates if m["memory_uid"] not in known]
             observe(supplements, "thread")
+            if supplements:
+                opened = {m["memory_uid"] for m in supplements}
+                recall_clues = [m for m in recall_clues
+                                if not m.get("directory_only") or m.get("memory_uid") not in opened]
             recall_clues.extend(supplements)
         except Exception:
             logger.warning("[MemoryWindow] 思路关联回查失败", exc_info=True)

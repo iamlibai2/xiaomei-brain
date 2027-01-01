@@ -13,6 +13,112 @@ from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _rende
 from xiaomei_brain.memory import subjects
 
 
+def _consult(space, agent, ref):
+    previous = space.begin_chat(agent)
+    if ref.startswith(("m0:", "m1:")):
+        previous.observations.tool("memory_evidence",
+            '{"memories":[{"ref":"' + ref + '","sources":[{"source":"message"}]}]}', 7)
+    else:
+        previous.observations.tool("history_read", '{"ref":"' + ref + '","text":"已读"}', 7)
+    previous.finish()
+    assert previous.commit()
+
+
+@patch("xiaomei_brain.consciousness.context_pipeline.render_execution_context", return_value="执行区")
+def test_attention_changes_real_view_before_review_not_the_facts(_execution, case):
+    _, service, _ = case
+    for tid, aspect, fact in (("1", "入口", "绿庭入口在北门。"), ("2", "展期", "绿庭展期三天。")):
+        reviewed_turn(case, tid, fact, [dict(BELIEF, subject="绿庭", aspect=aspect, content=fact)])
+
+    def assemble(ref, question="绿庭的情况？", message_id=9):
+        agent = _make_mock_agent(user_id="alice", session_id="a")
+        agent.memory_scope_id = "alice"
+        agent.short_term_memory = service.short_term
+        space = CognitiveSpace()
+        _consult(space, agent, ref)
+        view = SelfImage()
+        messages = build_context(agent, question, user_message_id=message_id, self_image=view,
+                                 cognition=space.begin_chat(agent))
+        text = messages[0]["content"]
+        assert text.count("<认知空间>") == 1
+        assert text.index("<认知空间>") < text.index("<对象记忆>") < text.index("</认知空间>") < text.index("执行区")
+        assert not getattr(view, "_cognitive_turn", None)
+        assert text.count("绿庭入口在北门。") == text.count("绿庭展期三天。") == 1
+        return [item["id"] for item in agent.current_memory_references], text
+
+    left, first = assemble("m0:1")
+    right, second = assemble("m0:2")
+    assert first.index("【本轮关注】") < first.index("<对象记忆>")
+    assert left == ["m0:1", "m0:2"] and right == left[::-1]
+    assert first.index("绿庭入口在北门。") < first.index("绿庭展期三天。")
+    assert second.index("绿庭展期三天。") < second.index("绿庭入口在北门。")
+    assert assemble("m0:1", "绿庭展期？")[0] == right
+    earlier, by_source = assemble("msg:1")
+    assert earlier == left and "关注线索：msg:1" in by_source
+    # The current message is never its own historical input, even with a stale handle.
+    same_turn = assemble("msg:3", message_id=3)[1]
+    assert "【本轮关注】" not in same_turn and "msg:3" not in same_turn
+
+
+def test_previous_input_needs_a_finished_turn_and_a_current_match(case):
+    _, service, _ = case
+    store = service.short_term
+    for tid, aspect, fact in (("1", "路线", "东游走河边。"), ("2", "时间", "东游周三出发。")):
+        reviewed_turn(case, tid, fact, [dict(BELIEF, subject="东游", aspect=aspect, content=fact)])
+    agent = _make_mock_agent(user_id="alice", session_id="a")
+    agent.memory_scope_id = "alice"
+    now = 0
+    space = CognitiveSpace(clock=lambda: now)
+    previous = space.begin_chat(agent).attend("alice", "a", "东游走河边。", 1)
+
+    def hits(question="周三出发"):
+        current = space.begin_chat(agent).attend("alice", "a", question, 6)
+        seed = store.get_active(2)
+        rows, _ = store.complete_window([seed], [], current.query, person_id="alice", session_id="a",
+                                        before_id=6, chat=True, attention=current, clues=[])
+        return [m["id"] for m in rows]
+
+    assert hits() == [2]
+    previous.finish()
+    assert previous.commit()
+    assert hits() == [1, 2]
+    assert hits("无关话题") == []
+    now = 301
+    assert hits() == [2]
+
+
+def test_attention_can_open_a_different_branch_without_widening_the_graph(case):
+    db, service, _ = case
+    venues = ("秋园", "凉亭", "东湖", "溪谷", "山坡")
+    for i, name in enumerate(venues):
+        link, fact = f"写生班去{name}。", f"{name}在第{i}区。"
+        reviewed_turn(case, str(i), link + fact, [
+            dict(BELIEF, subject="写生班", aspect="地点", related_subject=name, content=link),
+            dict(BELIEF, subject=name, aspect="位置", content=fact)])
+    agent = _make_mock_agent(user_id="alice", session_id="a")
+    agent.memory_scope_id = "alice"
+    space = CognitiveSpace()
+
+    def branches(chat=True):
+        current = space.begin_chat(agent).attend("alice", "a", "写生班")
+        rows, _ = service.short_term.complete_window(
+            [], [], current.query, person_id="alice", session_id="a", before_id=12,
+            chat=chat, attention=current, clues=[])
+        return {m["subject"] for m in rows if m["aspect"] == "位置"}
+
+    baseline = branches()
+    assert len(baseline) == 4
+    fifth, = set(venues) - baseline
+    sid, = subjects.subject_ids(db._get_conn(), ALICE, fifth)
+    previous = space.begin_chat(agent)
+    previous.observations.tool("history_search", '{"messages":[{}]}', 11, subject_ref=f"s:{sid}")
+    previous.finish()
+    assert previous.commit()
+    changed = branches()
+    assert len(changed) == 4 and fifth in changed
+    assert branches(chat=False) == baseline
+
+
 def test_thread_handles_are_scoped_and_inactive_threads_are_not_expanded():
     agent = _make_mock_agent(user_id="alice", session_id="a")
     agent.memory_scope_id = "alice"
@@ -58,11 +164,14 @@ def test_turn_reopens_background_without_changing_review_focus(_execution, case)
         messages = build_context(agent, query, self_image=SelfImage(), cognition=space.begin_chat(agent))
         return messages[0]["content"]
 
-    # A broad recall already supplies both. Focus must not suppress or duplicate either.
+    # No query hit: the two handles are discoverable but neither is a fact for this turn.
     for change in (dict(activity=1), dict(activity=2), dict(activity="pause")):
         text = project(change)
-        assert text.count("翠苑入口在西侧") == text.count("合兴从南门进") == 1
+        assert "翠苑入口在西侧" not in text and "合兴从南门进" not in text
+        assert "s:1 翠苑" in text and "s:2 合兴" in text
         assert "此前思路补充" not in text
+        both = project(change, "翠苑、合兴怎么进？")
+        assert both.count("翠苑入口在西侧") == both.count("合兴从南门进") == 1
 
     # The named subject is unrelated to either direction.
     reviewed_turn(case, "3", "花展在周日。", [
@@ -93,6 +202,49 @@ def test_turn_reopens_background_without_changing_review_focus(_execution, case)
     following.finish()
     assert following.commit()
     assert "留意会馆入口" in space.begin_chat(agent).prompt([])
+
+
+def test_shared_neighbour_keeps_current_evidence_and_explicit_search(case):
+    _, service, _ = case
+    for tid, venue, aspect, detail in (("1", "夏展", "无障碍", "林安会准备坡道。"),
+                                      ("2", "秋游", "路线", "林安决定走西山线。")):
+        edge = f"{venue}由林安负责。"
+        reviewed_turn(case, tid, edge + detail, [
+            dict(BELIEF, subject=venue, aspect="负责人", related_subject="林安", content=edge),
+            dict(BELIEF, subject="林安", aspect=aspect, content=detail)])
+    store = service.short_term
+    clues = []
+
+    def project(query, chat=True):
+        recent, _ = store.complete_window(
+            [], [], query, person_id="alice", session_id="a", before_id=5, clues=clues, chat=chat)
+        return {m["content"] for m in recent}
+
+    assert project("夏展") == {"夏展由林安负责。", "林安会准备坡道。"}
+    assert [(m["aspect"], m["directory_ref"]) for m in clues if m.get("directory_only")] == [
+        ("路线", "s:2")]
+    assert "林安决定走西山线。" in project("夏展", chat=False)
+    assert project("林安") == {"夏展由林安负责。", "林安会准备坡道。", "秋游由林安负责。", "林安决定走西山线。"}
+
+
+def test_weak_hit_does_not_open_whole_branch_or_hide_independent_hits(case):
+    _, service, _ = case
+    store = service.short_term
+    reviewed_turn(case, "1", "夏展九点开始，入口朝北。", [
+        dict(BELIEF, subject="夏展", aspect="时间", content="夏展九点开始。"),
+        dict(BELIEF, subject="夏展", aspect="入口", content="夏展入口朝北。")])
+    seed = dict(store.get_active(1), semantic_match=.58, text_match=0)
+    clues = []
+
+    def project(hit, chat=True):
+        short, _ = store.complete_window([hit], [], "继续", person_id="alice", clues=clues, chat=chat)
+        return {m["id"] for m in short}
+
+    assert project(seed) == set()
+    assert [(m["id"], m["directory_only"]) for m in clues] == [(1, True)]
+    assert project(dict(seed, text_match=.4)) == {1}
+    assert project(dict(seed, semantic_match=.83)) == {1, 2}
+    assert project(seed, chat=False) == {1, 2}
 
 
 def test_turn_ignores_neighbours_shared_handles_and_conflicting_hits():

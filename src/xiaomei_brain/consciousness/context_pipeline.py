@@ -388,6 +388,12 @@ def _build_context_impl(
     consciousness_ms = 0
     execution_ms = 0
     execution_wait_ms = 0
+    session_id = getattr(agent, "session_id", None)
+    memory_scope_id = getattr(agent, "memory_scope_id", None)
+    if not isinstance(memory_scope_id, str) or not memory_scope_id:
+        memory_scope_id = getattr(agent, "user_id", "global")
+    if cognition is not None:
+        cognition = cognition.attend(memory_scope_id, session_id, user_input, user_msg_id)
     if self_image is not None:
         execution_future: Future[tuple[str, int]] = _EXECUTION_CONTEXT_EXECUTOR.submit(
             contextvars.copy_context().run,
@@ -402,11 +408,8 @@ def _build_context_impl(
         # ── 统一路径：SelfImage + memory_window ──
         from .memory_window import refresh_memory_window
 
-        # session_id 从 agent 获取
-        session_id = getattr(agent, "session_id", None)
-        memory_scope_id = getattr(agent, "memory_scope_id", None)
-        if not isinstance(memory_scope_id, str) or not memory_scope_id:
-            memory_scope_id = getattr(agent, "user_id", "global")
+        # Only the per-request projection sees this turn, never the shared SelfImage.
+        self_image._cognitive_turn = cognition
         timing["memory_at"] = _time.time()
         memory_started = _time.perf_counter()
         refresh_memory_window(
@@ -449,6 +452,8 @@ def _build_context_impl(
             self_image, mode=mode, user_input=user_input, profile=profile, memory_rows=shown,
         )
         agent.current_memory_references = build_memory_references(shown, limit=len(shown))
+        if cognition is not None:
+            cognition.observations.shown(agent.current_memory_references)
         from xiaomei_brain.memory.recall_trace import observe
         observe(shown, shown=True)
         consciousness_ms = round((_time.perf_counter() - consciousness_started) * 1000)
@@ -481,6 +486,10 @@ def _build_context_impl(
             round((_time.perf_counter() - pipeline_started) * 1000),
         )
 
+    elif cognition is not None:
+        # A stripped-down runtime with no SelfImage has no memory view at all.
+        system_content = cognition.prompt()
+
     # intent_context: 任务约束放入最后一条用户消息（优先于 system prompt）
     # 放在 self_image 块外部，确保 PACE 等不传 self_image 的路径也能注入 PROGRESS 指令
     if intent_context:
@@ -497,9 +506,6 @@ def _build_context_impl(
             last_user["content"] = intent_context + "\n\n" + last_user["content"]
         else:
             system_content += "\n" + intent_context
-
-    if cognition is not None:
-        system_content += "\n\n" + cognition.prompt(agent.current_memory_references)
 
     # 6. 过滤已压缩消息
     if agent.dag:

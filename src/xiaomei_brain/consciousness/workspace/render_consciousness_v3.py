@@ -756,7 +756,25 @@ def _render_syntheses(rows, shown):
     return [*header, *lines, end] if lines else []
 
 
-def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY_VIEW_TOKENS):
+def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY_VIEW_TOKENS,
+                        cognition=None):
+    """One view of this turn's attention, beliefs and their sources."""
+    from xiaomei_brain.cognition import CognitiveTurn
+
+    rows = shown if shown is not None else []
+    start = len(rows)
+    body = _memory_body(si, short=short, long=long, shown=rows, budget=budget)
+    if not isinstance(cognition, CognitiveTurn) or not (short and long):
+        return body
+    focus = cognition.prompt(integrated=True)
+    if not focus and any(row.get("attention_ref") for row in rows[start:]):
+        focus = "【本轮关注】近期查阅或对话影响了下列内容的顺序。关注线索不代表事实已获确认。"
+    if not focus and not body:
+        return []
+    return ["\n<认知空间>", *([focus] if focus else []), *body, "</认知空间>"]
+
+
+def _memory_body(si, *, short, long, shown, budget):
     """Compose one ephemeral, evidence-addressable view. Never rewrite stored facts."""
     from xiaomei_brain.base.message_utils import estimate_tokens
     from xiaomei_brain.memory.recall import clue_lines, episode_lines, ordered_memories
@@ -827,7 +845,10 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
         related = [obj for obj in m.get("subjects", ()) if obj.get("role") == "related"]
         if primary_ref(m):
             m = dict(m, subjects=related, subject=None)
-        return _meaning_label(m)
+        label = _meaning_label(m)
+        if short and long and (origin := m.get("attention_ref")):
+            label += "；关注线索：" + origin
+        return label
 
     for item in items:
         if item.get("nature") != "belief":
