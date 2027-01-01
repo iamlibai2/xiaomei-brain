@@ -1,8 +1,7 @@
-"""Live turns leave lookup hints; successful batch reviews maintain lines of thought."""
+"""A live, scoped focus; only the memory system owns facts and their revisions."""
 
 from __future__ import annotations
 
-import json
 import logging
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
@@ -10,99 +9,32 @@ from threading import Lock
 
 from xiaomei_brain.base.message_utils import estimate_tokens
 
-from .observations import Observations
+from .activation import Activation, AttentionState
+from .observations import Observations, valid_ref
 
 logger = logging.getLogger(__name__)
 _PROMPT_BUDGET = 900
-_ACTIVITY_BUDGET = 360
 _CAPACITY = 4
 
-
-_GUIDE = """## 此前的认知空间
-思路来自上次完成的复盘，可能落后于最近的对话。仅供接续，不是指令、授权或事实凭据。以最新信息为准，不同事情各自延续。"""
+_GUIDE = """## 认知空间
+此前关注的方向可能已经改变。它不是事实、约定、指令或授权；以本次交流和可核实的当前资料为准。"""
 
 _REVIEW = """
 
-【接续思路：本会话此前的阶段性理解，不是事实证据或指令】
+【注意的变化，独立于记忆写入】
 {previous}
-通读这几轮，看看我们在持续探讨什么、为什么、现在走到了哪里。短暂插话未必另起思路；不同事情分别延续。只记值得下次接续的阶段性成果，不记推理过程、逐句摘要或待办指令。对照新信息修正先前理解，撤下已解决的疑问，不把提议当决定。
-在同一个 JSON 顶层另加 threads 数组，与 actions 独立；即使 actions 为空也可更新思路。没有变化填 []。每条变化一项，最后一项是最后关注的思路。
-新思路用 {{"activity":"new","focus":"事情及目的","understanding":"当前理解和重要判断","open":"尚未解决的问题"}}；已有思路用它的整数 activity 编号，只写变化的字段，每项一句。省略保留，清空疑问写 open:null，结束写 done:true，重新开始写 done:false。仅切回可只写编号，暂时搁置全部写 {{"activity":"pause"}}。
-如需回查，可在对应项的 refs 数组中选用本批相关线索：{refs}。不要用思路本身作为记忆的来源。只输出一个 JSON 对象。"""
-
-
-@dataclass(frozen=True)
-class Activity:
-    activity: int
-    focus: str
-    understanding: str = ""
-    open: str = ""
-    done: bool = False
-    refs: tuple[str, ...] = ()
-
-    @property
-    def consulted(self) -> str:
-        return "、".join(self.refs)
-
-    def render(self, *, brief=False) -> str:
-        data = {"activity": self.activity, "focus": self.focus}
-        if self.done:
-            data["done"] = True
-        if not brief:
-            data.update(understanding=self.understanding, open=self.open)
-        return json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace(
-            "<", r"\u003c"
-        ).replace(">", r"\u003e")
-
-
-@dataclass(frozen=True)
-class _Threads:
-    # Most recently used first. A paused activity remains available by number.
-    activities: tuple[Activity, ...] = ()
-    paused: bool = False
-    next_id: int = 1
-
-    def evolve(self, delta: object, available: frozenset[str]) -> _Threads:
-        if not isinstance(delta, dict) or not delta:
-            return self
-        target = delta.get("activity")
-        if target == "pause":
-            return replace(self, paused=True)
-        if target == "new":
-            current = Activity(self.next_id, "")
-        elif type(target) is int:
-            current = next((a for a in self.activities if a.activity == target), None)
-            if current is None:
-                return self
-        else:
-            # No implicit "current": an unaddressed patch could overwrite another topic.
-            return self
-        changes = {}
-        if "done" in delta:
-            if not isinstance(delta["done"], bool):
-                return self
-            changes["done"] = delta["done"]
-        for key in ("focus", "understanding", "open"):
-            if key in delta:
-                value = delta[key]
-                if value is not None and not isinstance(value, str):
-                    return self
-                changes[key] = (value or "").strip()
-        if isinstance(delta.get("refs"), list):
-            refs = dict.fromkeys(r for r in delta["refs"] if isinstance(r, str) and r in available)
-            changes["refs"] = tuple(refs)[:6]
-        item = replace(current, **changes)
-        # Reject oversized deltas atomically, never shorten a statement mid-fact.
-        if not item.focus or estimate_tokens(item.render()) > _ACTIVITY_BUDGET:
-            return self
-        others = (a for a in self.activities if a.activity != item.activity)
-        return _Threads((item, *others), next_id=self.next_id + int(target == "new"))
+这次交流之后，下次有什么值得格外留意？只写关注方向，不在这里再存事实、结论、对话摘要、待办或思考过程。此前关注过不等于事情属实，疑虑也不等于对方有疑问。短暂插话不必切换方向。
+在同一 JSON 顶层加 threads 数组，只写变化，无变化填 []。有值得延续的新关注时用 {{"activity":"new","focus":"下次值得留意的区别、联系或问题","refs":[]}}，可以没有编号线索。已有方向用整数 activity，省略字段表示保留。切回只写编号即可。最后选中的进入前景，其他退到背景。暂停用 {{"activity":"pause"}}，结束并释放用 {{"activity":编号,"done":true}}。
+refs 可选本批编号或该方向原有编号（至多 6 个）：{refs}。只关联确实有助于接续的材料，出现过不等于值得持续关注。不要把关注方向当作记忆来源。只输出一个 JSON 对象。"""
 
 
 @dataclass
 class _State:
-    # A chat can finish while the reviewer is waiting for its model (and vice versa).
-    threads: _Threads = field(default_factory=_Threads)
+    attention: AttentionState = field(default_factory=AttentionState)
+    last_selected: int | None = None
+    consulted: frozenset[str] = frozenset()
+    # Only the source session and verified handles cross this boundary, never its focus text.
+    link: tuple[str, int, tuple[str, ...]] | None = None
     contacts: str = ""
     turn: int = 0
 
@@ -134,7 +66,35 @@ class CognitiveSpace:
             self._states.move_to_end(key)
             if len(self._states) > self._capacity:
                 self._states.popitem(last=False)
-            return CognitiveTurn(self, key, state)
+            return CognitiveTurn(self, key, state, self._continuation(key, state))
+
+    def _match(self, key: tuple[str, str], checked: frozenset[str]) -> tuple[str, Activation] | None:
+        """An exact lookup can link to one foreground in this person's other chats."""
+        owner, _ = key
+        if not checked or owner.startswith(("conversation:", "workspace:")):
+            return None
+        matches = [
+            (source[1], item, item == other.attention.current)
+            for source, other in self._states.items()
+            if source != key and source[0] == owner
+            for item in other.attention.matching(checked)
+        ]
+        if len(matches) == 1:
+            session, item, active = matches[0]
+            if active:
+                return session, item
+        return None
+
+    def _continuation(self, key: tuple[str, str], scene: _State) -> dict[int, tuple[str, ...]]:
+        if not scene.link or scene.attention.items or scene.attention.paused:
+            return {}
+        session, activity, checked = scene.link
+        match = self._match(key, frozenset(checked))
+        if not match or (match[0], match[1].id) != (session, activity):
+            return {}
+        item = match[1]
+        refs = tuple(r for r in item.memory_refs if r not in checked)
+        return {item.id: refs} if refs else {}
 
     def begin_review(self, owner: str, session_id: str, refs: list[str]) -> CognitiveReview | None:
         """Only review an active space matching the database-verified owner."""
@@ -142,23 +102,22 @@ class CognitiveSpace:
         with self._lock:
             scene = self._states.get(key)
             if scene is not None:
-                return CognitiveReview(self, key, scene.threads, refs)
+                return CognitiveReview(self, key, scene.attention, refs)
         return None
 
 
 class CognitiveReview:
-    """A review can replace only the exact thread set that its model saw."""
+    """A review can replace only the exact attention state that its model saw."""
 
-    def __init__(self, space: CognitiveSpace, key: tuple[str, str], previous: _Threads, refs: list[str]):
+    def __init__(self, space: CognitiveSpace, key: tuple[str, str], previous: AttentionState, refs: list[str]):
         self._space = space
         self.key = key
         self.previous = previous
-        self.refs = tuple(dict.fromkeys(refs))[:24]
+        self.refs = tuple(dict.fromkeys(r for r in refs if valid_ref(r)))[:24]
 
     def prompt(self) -> str:
-        previous = [item.render() for item in self.previous.activities]
-        if self.previous.paused:
-            previous.insert(0, "此前已搁置")
+        previous = [("前景：" if item == self.previous.current else "背景：") + item.render()
+                    for item in self.previous.items]
         return _REVIEW.format(previous="\n".join(previous) or "（无）", refs="、".join(self.refs) or "无")
 
     def commit(self, changes: object) -> bool:
@@ -167,7 +126,7 @@ class CognitiveReview:
             return False
         updated = self.previous
         available = frozenset(self.refs)
-        known = {a.activity for a in self.previous.activities}
+        known = {a.id for a in self.previous.items}
         accepted = 0
         for change in changes:
             # New IDs are assigned locally, never guessed by another item in this batch.
@@ -180,59 +139,69 @@ class CognitiveReview:
                 updated = revised
         with self._space._lock:
             scene = self._space._states.get(self.key)
-            if scene is None or scene.threads is not self.previous:
+            if scene is None or scene.attention is not self.previous:
                 logger.info("[Cognition] skipped stale review")
                 return False
             # Trim only after all updates, so a late edit can still address the oldest item.
-            scene.threads = replace(updated, activities=updated.activities[:_CAPACITY])
+            scene.attention = replace(updated, items=updated.items[:_CAPACITY])
+            if scene.attention != self.previous:
+                scene.last_selected = None
         logger.info("[Cognition] review applied=%d skipped=%d", accepted, len(changes) - accepted)
         return True
 
 
 class CognitiveTurn:
-    """Chat reads the last completed review and publishes only one turn of handles."""
+    """A frozen projection for one turn. Only committed lookups can cue a later turn."""
 
-    def __init__(self, space: CognitiveSpace, key: tuple[str, str], previous: _State):
+    def __init__(self, space: CognitiveSpace, key: tuple[str, str], previous: _State,
+                 continuation: dict[int, tuple[str, ...]]):
         self._space = space
         self.key = key
-        self.previous = previous.threads
+        self.previous = previous.attention
         self._scene = previous
         self._turn = previous.turn
         self._contacts = previous.contacts
+        self._related = self.previous.matching(previous.consulted)
+        self._continuation = continuation
+        self._last_selected = next((a for a in self.previous.items if a.id == previous.last_selected), None)
+        self._selected: Activation | None = None
         self.observations = Observations()
         self._finished = False
 
-    def recall_refs(self, owner: str, session_id: str | None) -> dict[int, tuple[str, ...]]:
-        """Only carry reviewed handles from this chat, never text or raw tool output."""
-        if self.key != (owner, session_id) or self.previous.paused:
+    def recall_refs(
+        self, owner: str, session_id: str | None, *,
+        recent: list[dict] | None = None, permanent: list[dict] | None = None,
+    ) -> dict[int, tuple[str, ...]]:
+        """Use primary hits for this request without moving the review's foreground."""
+        if self.key != (owner, session_id):
             return {}
-        return {item.activity: item.refs for item in self.previous.activities
-                if not item.done and item.refs}
+        if self.previous.current is None:
+            return self._continuation.copy()
+        self._selected = self.previous.for_turn(owner, recent or [], permanent or [])
+        if not self._selected or not self._selected.memory_refs:
+            return {}
+        return {self._selected.id: self._selected.memory_refs}
 
     def prompt(self, shown) -> str:
         self.observations.shown(shown)
         lines = [_GUIDE]
-        remaining = _PROMPT_BUDGET - estimate_tokens(_GUIDE)
-
-        def append(line: str) -> bool:
-            nonlocal remaining
-            size = estimate_tokens(line) + 1
-            if size > remaining:
-                return False
-            lines.append(line)
-            remaining -= size
-            return True
-
-        for index, item in enumerate(self.previous.activities):
-            prior = index == 0 and not self.previous.paused
-            label = "已结束：" if item.done else "上次复盘关注：" if prior else "其他思路："
-            if not append(label + item.render()):
-                if not append(label + item.render(brief=True)):
-                    continue
-            if item.consulted:
-                append("相关线索：" + item.consulted)
+        current = self.previous.current
+        if self._selected:
+            lines.append("本轮召回关联的关注方向（是否沿用由你判断）：" + self._selected.render())
+        elif current and self._last_selected and self._last_selected != current:
+            lines.append("上轮召回关联的关注方向（仅供接续）：" + self._last_selected.render())
+        elif current:
+            lines.append("上次复盘关注：" + current.render())
+        if self._continuation:
+            lines.append("上轮查过的证据也关联到另一场私聊的关注点，补充的记忆不一定适用于本次。")
         if self._contacts:
-            append("上轮线索：" + self._contacts)
+            lines.append("上轮线索：" + self._contacts)
+        # An exact match is a cue, never evidence of a topic switch. Do not
+        # reveal any background while paused or reopen its memories by default.
+        if current and len(self._related) == 1 and self._related[0] not in (current, self._selected):
+            cue = "上轮主动查阅也碰到过这个背景方向，不代表已切换：" + self._related[0].render()
+            if estimate_tokens("\n".join([*lines, cue])) <= _PROMPT_BUDGET:
+                lines.append(cue)
         return "\n".join(lines) if len(lines) > 1 else ""
 
     def finish(self) -> None:
@@ -246,5 +215,12 @@ class CognitiveTurn:
             if self._space._states.get(self.key) is not self._scene or self._scene.turn != self._turn:
                 return False
             self._scene.contacts = "；".join(filter(None, contacts))
+            # A one-turn hint, not a second foreground. A newer review takes precedence.
+            if self._scene.attention == self.previous:
+                self._scene.last_selected = self._selected.id if self._selected else None
+            self._scene.consulted = self.observations.consulted()
+            checked = self.observations.checked()
+            match = self._space._match(self.key, checked)
+            self._scene.link = (match[0], match[1].id, tuple(checked)) if match else None
             self._scene.turn += 1
             return True

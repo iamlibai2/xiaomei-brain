@@ -39,27 +39,56 @@ def update(turn, **delta):
 def test_revise_switch_pause_and_resume():
     space = CognitiveSpace()
     scene = chat()
-    update(space.begin_chat(scene), activity="new", focus="准备展览", understanding="周五开幕", open="场地待定")
-    update(space.begin_chat(scene), activity="new", focus="写游记", open="照片待选")
-    assert space.begin_chat(scene).previous.activities[0].understanding == ""
+    update(space.begin_chat(scene), activity="new", focus="核对展览场地", understanding="周五开幕", open="场地待定")
+    update(space.begin_chat(scene), activity="new", focus="挑选游记照片")
+    assert "核对展览场地" not in space.begin_chat(scene).prompt([])
     update(space.begin_chat(scene), activity="pause")
-    assert "上次复盘关注：" not in space.begin_chat(scene).prompt([])
-    update(space.begin_chat(scene), activity=1, understanding="周四在东馆开幕", open=None)
-    exhibition, diary = space.begin_chat(scene).previous.activities
-    assert (exhibition.focus, exhibition.understanding, exhibition.open) == (
-        "准备展览", "周四在东馆开幕", "",
-    )
-    assert diary.open == "照片待选"
+    assert not space.begin_chat(scene).prompt([])
+    review = space.begin_review("alice", "one", [])
+    assert "核对展览场地" in review.prompt() and "挑选游记照片" in review.prompt()
+    assert "周五开幕" not in review.prompt() and "场地待定" not in review.prompt()
+    assert review.commit([dict(activity=1, focus="留意展览日期变化")])
     no_update = space.begin_chat(scene)
     no_update.finish()
     assert no_update.commit()
     assert "周五" not in space.begin_chat(scene).prompt([])
-    assert "周四" in space.begin_chat(scene).prompt([])
-    update(space.begin_chat(scene), activity=2, open=None, done=True)
+    assert "留意展览日期变化" in space.begin_chat(scene).prompt([])
+    update(space.begin_chat(scene), activity=1, done=True)
+    assert not space.begin_chat(scene).prompt([])
     update(space.begin_chat(scene), activity=1)
-    assert space.begin_chat(scene).previous.activities[1].done
-    update(space.begin_chat(scene), activity=2, done=False, open="需要重排")
-    assert not space.begin_chat(scene).previous.activities[0].done
+    assert not space.begin_chat(scene).prompt([])
+    update(space.begin_chat(scene), activity=2)
+    assert "挑选游记照片" in space.begin_chat(scene).prompt([])
+
+
+def test_review_keeps_focus_without_usable_refs():
+    space = CognitiveSpace()
+    key = space.begin_chat(chat()).key
+    assert space.begin_review(*key, []).commit([
+        dict(activity="new", focus="保护隐私与保留现场感", refs=["T2", "T3"]),
+        dict(activity="new", focus="入口从何时开始计时", refs=["T3"]),
+    ])
+    turn = space.begin_chat(chat())
+    assert [(a.focus, a.refs) for a in turn.previous.items] == [
+        ("入口从何时开始计时", ()), ("保护隐私与保留现场感", ()),
+    ]
+    assert "入口从何时开始计时" in turn.prompt([])
+    assert not turn.recall_refs(*key)
+
+
+@pytest.mark.parametrize("invalid", [["T3", "m0:99"], "m0:2"])
+def test_bad_refs_do_not_erase_prior_links_or_block_focus_changes(invalid):
+    space = CognitiveSpace()
+    key = space.begin_chat(chat()).key
+    assert space.begin_review(*key, ["m0:2"]).commit([
+        dict(activity="new", focus="选取片段", refs=["T2", "m0:2", "s:99"]),
+    ])
+    update(space.begin_chat(chat()), activity=1, focus="核对许可", refs=invalid)
+    turn = space.begin_chat(chat())
+    assert turn.previous.current.focus == "核对许可"
+    assert turn.previous.current.refs == ("m0:2",)
+    update(turn, activity=1, refs=[])
+    assert not space.begin_chat(chat()).previous.current.refs
 
 
 def test_scope_owned_by_runtime_not_model():
@@ -77,25 +106,92 @@ def test_scope_owned_by_runtime_not_model():
     assert space.begin_chat(chat(group="alice")) is None
 
 
+def test_cross_chat_only_after_evidence_and_without_other_chat_text():
+    space = CognitiveSpace()
+    first = space.begin_chat(chat())
+    refs = ["m1:7", "m0:9", "source:6", "s:2"]
+    assert space.begin_review(*first.key, refs).commit([dict(
+        activity="new", focus="私聊中的关注点", refs=refs)])
+
+    def after_reading(scene):
+        prior = space.begin_chat(scene)
+        prior.observations.tool("memory_evidence", json.dumps({
+            "memories": [{"ref": "m1:7", "sources": [{"source": "message"}]}]}), 4)
+        prior.finish()
+        assert prior.commit()
+        return space.begin_chat(scene)
+
+    second = chat(session="two")
+    start = space.begin_chat(second)
+    assert not start.recall_refs(*start.key) and not start.prompt([])
+    for outsider in (chat("bob", "two"), chat(session="two", group="conversation:g")):
+        turn = after_reading(outsider)
+        assert not turn.recall_refs(*turn.key) and "私聊" not in turn.prompt([])
+    turn = after_reading(second)
+    assert turn.recall_refs(*turn.key) == {1: ("m0:9", "s:2")}
+    assert "私聊中的关注点" not in turn.prompt([]) and "source:6" not in turn.prompt([])
+    turn.finish()
+    assert turn.commit()
+    assert not space.begin_chat(second).recall_refs(*turn.key)
+    update(space.begin_chat(chat()), activity="pause")
+    assert not after_reading(second).recall_refs(*turn.key)
+    update(space.begin_chat(chat()), activity=1)
+    assert not space.begin_chat(second).recall_refs(*turn.key)
+    assert after_reading(second).recall_refs(*turn.key)
+    update(space.begin_chat(chat()), activity=1, done=True)
+    assert not space.begin_chat(second).recall_refs(*turn.key)
+
+
 def test_staged_turns_do_not_clobber_newer_or_evicted_activities():
     space = CognitiveSpace(capacity=1)
     scene = space.begin_chat(chat())
     stale = space.begin_review(*scene.key, [])
-    assert not space.begin_chat(chat()).previous.activities
+    assert not space.begin_chat(chat()).previous.items
     update(space.begin_chat(chat()), activity="new", focus="新想法")
     assert not stale.commit([dict(activity="new", focus="旧想法")])
     for change in ({"activity": 500, "open": "?"}, {"activity": 1, "focus": []},
-                   {"activity": 1, "understanding": "大" * 900}, {"focus": "未选编号"}):
+                   {"activity": 1, "focus": "大" * 900}, {"focus": "未选编号"}):
         update(space.begin_chat(chat()), **change)
     turn = space.begin_chat(chat())
-    assert turn.previous.activities[0].focus == "新想法"
-    assert not turn.previous.activities[0].open
+    assert turn.previous.items[0].focus == "新想法"
+    assert not turn.previous.items[0].refs
     review = space.begin_review(*turn.key, [])
     turn.finish()
     space.begin_chat(chat("bob"))
     assert not turn.commit()
     assert not review.commit([dict(activity=1, focus="过期")])
-    assert not space.begin_chat(chat()).previous.activities
+    assert not space.begin_chat(chat()).previous.items
+
+
+def test_only_deliberate_lookup_cues_background_without_switching_or_self_reinforcement():
+    space = CognitiveSpace()
+    key = space.begin_chat(chat()).key
+    assert space.begin_review(*key, ["m1:5", "source:3", "source:6"]).commit([
+        dict(activity="new", focus="辨认老屋", refs=["m1:5", "source:3", "source:6"]),
+        dict(activity="new", focus="选相册照片", refs=["source:6"]),
+    ])
+    passive = space.begin_chat(chat())
+    passive.prompt([dict(id="m1:5")])
+    passive.observations.tool("memory_search", "- [m1:5] [event] 照片", 1)
+    passive.observations.tool("history_read", '{"ref":"source:3","name":"老照片"}', 2)
+    passive.finish()
+    assert passive.commit()
+    direct = space.begin_chat(chat())
+    assert "辨认老屋" not in direct.prompt([])
+    direct.observations.tool("history_read", '{"ref":"source:3","text":"正文"}', 3)
+    direct.finish()
+    assert direct.commit()
+    following = space.begin_chat(chat())
+    assert "辨认老屋" in following.prompt([]) and "选相册照片" in following.prompt([])
+    assert following.previous.current.id == 2 and not following.recall_refs(*key)
+    following.finish()
+    assert following.commit()
+    ambiguous = space.begin_chat(chat())
+    assert "辨认老屋" not in ambiguous.prompt([])
+    ambiguous.observations.tool("history_read", '{"ref":"source:6","text":"正文"}', 4)
+    ambiguous.finish()
+    assert ambiguous.commit()
+    assert "辨认老屋" not in space.begin_chat(chat()).prompt([])
 
 
 def test_observations_retain_only_bounded_handles_for_one_turn():
@@ -141,14 +237,14 @@ def test_review_and_chat_can_finish_in_either_order_without_losing_newer_contact
     update(second, activity=1)
     second.finish()
     assert second.commit()
-    current, other = space.begin_chat(chat()).previous.activities
-    assert not other.consulted
-    assert current.consulted == "s:43、source:3"
+    current, other = space.begin_chat(chat()).previous.items
+    assert not other.refs
+    assert current.refs == ("s:43", "source:3")
     assert "source:4" not in space.begin_chat(chat()).prompt([])
     for i in range(5):
-        update(space.begin_chat(chat()), activity="new", focus=f"焦点{i}", understanding="事" * 200)
+        update(space.begin_chat(chat()), activity="new", focus=f"焦点{i}" + "事" * 95)
     turn = space.begin_chat(chat())
-    assert len(turn.previous.activities) == 4
+    assert len(turn.previous.items) == 4
     assert "焦点4" in turn.prompt([])
     assert estimate_tokens(turn.prompt([])) <= 900
 
@@ -191,8 +287,8 @@ def test_two_real_chat_turns_inherit_without_message_history(runtime):
     assert "".join(c.args[0] for c in parent.on_chat_chunk.call_args_list) == "收到。"
     assert agent.conversation_db.get_recent(1, session_id="main")[0]["content"] == "收到。"
     assert json.loads(agent.memory_extractor.execute_block.call_args.args[0]) == payload
-    assert not driver.cognition.begin_chat(agent).previous.activities
-    update(driver.cognition.begin_chat(agent), activity="new", focus="核对修订", open="缺少签收依据")
+    assert not driver.cognition.begin_chat(agent).previous.items
+    update(driver.cognition.begin_chat(agent), activity="new", focus="核对修订的签收依据")
 
     # Remove every previous chat message. Only the driver's live space can supply this clue.
     agent.messages.clear()
@@ -202,12 +298,12 @@ def test_two_real_chat_turns_inherit_without_message_history(runtime):
     run(driver, "second", "现在呢？")
     sent = agent.llm.chat_stream.call_args.args[0]
     assert sent[0]["role"] == "system"
-    assert "缺少签收依据" in sent[0]["content"]
+    assert "核对修订的签收依据" in sent[0]["content"]
     assert "上次复盘关注：" in sent[0]["content"]
     assert "## 记忆决策" in sent[0]["content"]
     assert "COGNITION" not in sent[0]["content"]
-    assert all("缺少签收依据" not in m["content"] for m in sent[1:])
-    assert driver.cognition.begin_chat(agent).previous.activities[0].open == "缺少签收依据"
+    assert all("核对修订的签收依据" not in m["content"] for m in sent[1:])
+    assert driver.cognition.begin_chat(agent).previous.items[0].focus == "核对修订的签收依据"
     assert agent.memory_extractor.execute_block.call_count == 1
     assert agent.llm.chat_stream.call_count == 2
     agent.llm.chat.assert_not_called()
@@ -253,7 +349,7 @@ def test_cancel_after_stream_and_incomplete_reply_do_not_replace_current_activit
         content="打断", user_id="alice", session_id="main", source="human", turn_id="stop",
     ))
     assert driver.status_updates[-1] == ("stop", "interrupted")
-    assert driver.cognition.begin_chat(agent).previous.activities[0].focus == "原来的思路"
+    assert driver.cognition.begin_chat(agent).previous.items[0].focus == "原来的思路"
     parent.on_chat_flush = None
     parent._cancel_requested = False
     for i, truncated in enumerate((text.split("</COGNITION>")[0], text)):
@@ -262,7 +358,7 @@ def test_cancel_after_stream_and_incomplete_reply_do_not_replace_current_activit
         run(driver, f"incomplete-{i}", "继续")
     assert agent.messages[-1]["content"] == "回复"
     assert "新的思路" not in "".join(c.args[0] for c in parent.on_chat_chunk.call_args_list)
-    assert driver.cognition.begin_chat(agent).previous.activities[0].focus == "原来的思路"
+    assert driver.cognition.begin_chat(agent).previous.items[0].focus == "原来的思路"
 
 
 def test_chat_cannot_update_thoughts_even_with_legacy_suffix(runtime):
@@ -276,7 +372,7 @@ def test_chat_cannot_update_thoughts_even_with_legacy_suffix(runtime):
     run(driver, "no-memory", "先帮我看看")
     system = agent.llm.chat_stream.call_args.args[0][0]["content"]
     assert "## 记忆决策" not in system and "COGNITION" not in system
-    assert not driver.cognition.begin_chat(agent).previous.activities
+    assert not driver.cognition.begin_chat(agent).previous.items
     assert agent.conversation_db.get_recent(1, session_id="main")[0]["content"] == "继续。"
     assert agent.llm.chat_stream.call_count == 1
 
@@ -303,7 +399,7 @@ def test_bad_or_missing_decision_does_not_block_memory_or_trigger_retries(runtim
     agent.llm._last_stream_response = NormalizedResponse(content=reply, finish_reason="stop")
     run(driver, "bad", "交接")
     assert agent.llm.chat_stream.call_count == 1
-    assert not driver.cognition.begin_chat(agent).previous.activities
+    assert not driver.cognition.begin_chat(agent).previous.items
     assert json.loads(agent.memory_extractor.execute_block.call_args.args[0])["actions"][0]["content"] == "交接"
     assert agent.messages[-1]["content"] == "已收到。"
     assert "".join(c.args[0] for c in parent.on_chat_chunk.call_args_list) == "已收到。"

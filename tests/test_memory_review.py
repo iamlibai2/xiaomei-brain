@@ -81,10 +81,10 @@ def _reviewer(tmp_path, response: str):
     return reviewer, db, short_term, llm
 
 
-def test_one_call_reviews_only_its_batch_and_inherits_previous_threads(tmp_path):
+def test_one_call_reviews_only_its_batch_and_reactivates_previous_focus(tmp_path):
     reviewer, db, _, llm = _reviewer(tmp_path, """{"actions":[],"threads":[
-        {"activity":"new","focus":"安排展览","open":"场馆未定"},
-        {"activity":"new","focus":"筹备用车","open":"时间未定"}]}""")
+        {"activity":"new","focus":"核实展览场馆","open":"场馆未定"},
+        {"activity":"new","focus":"筹备用车","understanding":"时间未定"}]}""")
     space = CognitiveSpace()
     agent = SimpleNamespace(user_id="alice", memory_scope_id="alice", session_id="s")
     space.begin_chat(agent)
@@ -95,13 +95,15 @@ def test_one_call_reviews_only_its_batch_and_inherits_previous_threads(tmp_path)
     assert result.processed and not result.changed_count
     assert len(llm.calls) == 1
     assert "讨论第3件事" not in llm.calls[0]["messages"][0]["content"]
-    assert "场馆未定" in space.begin_chat(agent).prompt([])
-    llm.content = '{"actions":[],"threads":[{"activity":1,"open":null,"done":true}]}'
+    prompt = space.begin_chat(agent).prompt([])
+    assert "筹备用车" in prompt and "核实展览场馆" not in prompt and "时间未定" not in prompt
+    llm.content = '{"actions":[],"threads":[{"activity":2,"done":true},{"activity":1}]}'
     reviewer.review_next(person_id="alice", session_id="s", cognition=space)
     assert len(llm.calls) == 2
-    assert "场馆未定" in llm.calls[1]["messages"][0]["content"]
+    second = llm.calls[1]["messages"][0]["content"]
+    assert "核实展览场馆" in second and "场馆未定" not in second and "时间未定" not in second
     prompt = space.begin_chat(agent).prompt([])
-    assert "已结束" in prompt and "场馆未定" not in prompt and "时间未定" in prompt
+    assert "核实展览场馆" in prompt and "筹备用车" not in prompt
     assert db.get_memory_review_checkpoint("alice", "s")["reviewed_turn_count"] == 6
 
 

@@ -419,7 +419,7 @@ def _build_context_impl(
             session_id=session_id,
             user_id=memory_scope_id,
             user_input=user_input,
-            thread_refs=cognition.recall_refs(memory_scope_id, session_id) if cognition else None,
+            cognition=cognition,
             message_id=user_msg_id,
             turn_id=turn_id if isinstance(turn_id, str) else "",
             dag_max_tokens=max_tokens // 5,

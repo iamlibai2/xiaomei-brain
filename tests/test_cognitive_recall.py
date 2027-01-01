@@ -20,17 +20,98 @@ def test_thread_handles_are_scoped_and_inactive_threads_are_not_expanded():
     chat = space.begin_chat(agent)
     refs = ["s:1", "m0:2"]
     review = space.begin_review(*chat.key, refs)
-    assert review.commit([dict(activity="new", focus="展览", refs=refs + ["s:99"]),
-                          dict(activity="new", focus="摄影", refs=["m0:2"], done=True)])
+    assert review.commit([dict(activity="new", focus="摄影", refs=["m0:2"]),
+                          dict(activity="new", focus="展览", refs=refs + ["s:99"])])
     current = space.begin_chat(agent)
-    assert current.recall_refs("alice", "a") == {1: tuple(refs)}
-    assert not current.recall_refs("bob", "a")
-    assert not current.recall_refs("alice", "b")
-    assert not chat.recall_refs(*chat.key)
+    hit = dict(id=3, nature="belief", subjects=[{"id": "s:1"}], scope_type="person",
+               scope_id="alice", _root_candidate=True)
+    assert current.recall_refs("alice", "a", recent=[hit]) == {2: tuple(refs)}
+    assert not current.recall_refs("bob", "a", recent=[hit])
+    assert not current.recall_refs("alice", "b", recent=[hit])
+    assert not chat.recall_refs(*chat.key, recent=[hit])
     assert space.begin_review(*chat.key, []).commit([dict(activity="pause")])
-    assert not space.begin_chat(agent).recall_refs(*chat.key)
-    assert space.begin_review(*chat.key, []).commit([dict(activity=2, done=False)])
-    assert list(space.begin_chat(agent).recall_refs(*chat.key)) == [2, 1]
+    assert not space.begin_chat(agent).recall_refs(*chat.key, recent=[hit])
+    assert space.begin_review(*chat.key, []).commit([dict(activity=1)])
+    direct = dict(hit, id=2, subjects=[], semantic_match=.85)
+    assert not space.begin_chat(agent).recall_refs(*chat.key, recent=[direct])
+    assert space.begin_review(*chat.key, []).commit([dict(activity=1, done=True)])
+    assert not space.begin_chat(agent).recall_refs(*chat.key, recent=[direct])
+
+
+@patch("xiaomei_brain.consciousness.context_pipeline.render_execution_context", return_value="")
+def test_turn_reopens_background_without_changing_review_focus(_execution, case):
+    _, service, _ = case
+    for tid, subject, fact in (("1", "翠苑", "翠苑入口在西侧。"), ("2", "合兴", "合兴从南门进。")):
+        reviewed_turn(case, tid, fact, [dict(BELIEF, subject=subject, aspect="入口", content=fact)])
+    agent = _make_mock_agent(user_id="alice", session_id="a")
+    agent.memory_scope_id = "alice"
+    agent.short_term_memory = service.short_term
+    space = CognitiveSpace()
+    key = space.begin_chat(agent).key
+    assert space.begin_review(*key, ["m0:1", "m0:2"]).commit([
+        dict(activity="new", focus="留意老宅入口", refs=["m0:1"]),
+        dict(activity="new", focus="留意会馆入口", refs=["m0:2"]),
+    ])
+
+    def project(change, query="接着看"):
+        assert space.begin_review(*key, []).commit([change])
+        messages = build_context(agent, query, self_image=SelfImage(), cognition=space.begin_chat(agent))
+        return messages[0]["content"]
+
+    # A broad recall already supplies both. Focus must not suppress or duplicate either.
+    for change in (dict(activity=1), dict(activity=2), dict(activity="pause")):
+        text = project(change)
+        assert text.count("翠苑入口在西侧") == text.count("合兴从南门进") == 1
+        assert "此前思路补充" not in text
+
+    # The named subject is unrelated to either direction.
+    reviewed_turn(case, "3", "花展在周日。", [
+        dict(BELIEF, subject="花展", aspect="日期", content="花展在周日。")])
+    query = "花展在什么时候？"
+    first = project(dict(activity=1), query)
+    other = project(dict(activity=2), query)
+    paused = project(dict(activity="pause"), query)
+    for text in (first, other, paused):
+        assert "翠苑入口在西侧" not in text and "合兴从南门进" not in text
+        assert "此前思路补充" not in text and "花展在周日" in text
+    assert "留意老宅入口" in first and "留意会馆入口" in other
+    assert "留意老宅入口" not in paused and "留意会馆入口" not in paused
+
+    # Add a second handle to the background and revisit only its first one.
+    assert space.begin_review(*key, ["m0:3"]).commit([
+        dict(activity=1, refs=["m0:1", "m0:3"]), dict(activity=2)])
+    turn_now = space.begin_chat(agent)
+    text = build_context(agent, "翠苑怎么进？", self_image=SelfImage(), cognition=turn_now)[0]["content"]
+    assert "留意老宅入口" in text and "留意会馆入口" not in text
+    assert "花展在周日" in text and "此前思路补充" in text
+    turn_now.finish()
+    assert turn_now.commit()
+    following = space.begin_chat(agent)
+    assert following.previous.current.id == 2
+    assert not following.recall_refs(*key, recent=[], permanent=[])
+    assert "留意老宅入口" in following.prompt([]) and "留意会馆入口" not in following.prompt([])
+    following.finish()
+    assert following.commit()
+    assert "留意会馆入口" in space.begin_chat(agent).prompt([])
+
+
+def test_turn_ignores_neighbours_shared_handles_and_conflicting_hits():
+    space = CognitiveSpace()
+    agent = _make_mock_agent(user_id="alice", session_id="a")
+    agent.memory_scope_id = "alice"
+    key = space.begin_chat(agent).key
+    assert space.begin_review(*key, ["s:1", "m0:2", "m1:2"]).commit([
+        dict(activity="new", focus="甲", refs=["s:1", "m0:2"]),
+        dict(activity="new", focus="乙", refs=["s:1", "m1:2"])])
+    hit = dict(id=2, nature="belief", subjects=[{"id": "s:1"}], scope_type="person",
+               scope_id="alice", semantic_match=.86)
+    turn_now = space.begin_chat(agent)
+    for indirect in (dict(hit, id=7), dict(hit, via_relation="s:1"),
+                     dict(hit, scope_id="bob"), dict(hit, window_notice="ambiguous")):
+        assert not turn_now.recall_refs(*key, recent=[indirect])
+    assert not turn_now.recall_refs(*key, recent=[hit], permanent=[hit])
+    assert turn_now.recall_refs(*key, permanent=[hit]) == {2: ("s:1", "m1:2")}
+    assert turn_now.recall_refs(*key, recent=[hit]) == {1: ("s:1", "m0:2")}
 
 
 @patch("xiaomei_brain.consciousness.context_pipeline.render_execution_context", return_value="")

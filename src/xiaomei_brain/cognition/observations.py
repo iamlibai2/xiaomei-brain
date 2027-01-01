@@ -9,15 +9,19 @@ from collections.abc import Iterable
 from xiaomei_brain.memory.review_focus import ReviewFocus
 
 
+def valid_ref(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"(?:s|m[01]|msg|group|source|tool):[1-9][0-9]{0,18}", value
+    ))
+
+
 class Observations:
     def __init__(self):
         self._refs: dict[str, list[str]] = {}
 
     def _add(self, kind: str, refs: Iterable[str]) -> None:
         for ref in refs:
-            if not isinstance(ref, str) or not re.fullmatch(
-                r"(?:s|m[01]|msg|group|source|tool):[1-9][0-9]{0,18}", ref
-            ):
+            if not valid_ref(ref):
                 continue
             rows = self._refs.setdefault(kind, [])
             if len(rows) >= 4:
@@ -27,6 +31,14 @@ class Observations:
 
     def shown(self, references) -> None:
         self._add("自动呈现", (row.get("id") for row in references if isinstance(row, dict)))
+
+    def consulted(self) -> frozenset[str]:
+        """Only deliberate lookups, not all hits returned alongside them."""
+        return frozenset(ref for kind in ("查询对象", "查过证据", "查阅")
+                         for ref in self._refs.get(kind, ()))
+
+    def checked(self) -> frozenset[str]:
+        return frozenset(self._refs.get("查过证据", ()))
 
     def tool(self, name: str, result: str, message_id: int | None, *, subject_ref="") -> None:
         if name in ("memory_search", "memory_evidence", "history_search"):
