@@ -176,6 +176,7 @@ def refresh_memory_window(
     session_id: str | None = None,
     user_id: str = "global",
     user_input: str | None = None,
+    thread_refs: dict[int, tuple[str, ...]] | None = None,
     message_id: int | None = None,
     turn_id: str = "",
     dag_max_tokens: int = 2000,
@@ -558,6 +559,18 @@ def refresh_memory_window(
     observe(recalled_memories, "window")
     observe(recall_clues, "clue")
     observe(experience, "experience")
+    if user_input and session_id and thread_refs and short_term:
+        try:
+            # Keep the primary path, including its provenance and relation chains, intact.
+            known = {m.get("memory_uid") for group in (short_term_memories, recalled_memories,
+                                                       important_memories, recall_clues)
+                     for m in group if not m.get("directory_only")}
+            candidates = short_term.recall_threads(thread_refs, person_id=user_id, query=user_input)
+            supplements = [m for m in candidates if m["memory_uid"] not in known]
+            observe(supplements, "thread")
+            recall_clues.extend(supplements)
+        except Exception:
+            logger.warning("[MemoryWindow] 思路关联回查失败", exc_info=True)
     # ── 统一推入 SelfImage ──────────────────────────────
     si.contribute_memory_window(
         memories={

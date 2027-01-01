@@ -777,6 +777,8 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
     clues = [m for m in clues if m.get("belief_level") != "synthesis"]
     if not items and not clues:
         return overviews
+    supplements = [m for m in clues if m.get("thread_id")]
+    clues = [m for m in clues if not m.get("thread_id")]
     title = "对象记忆" if short and long else ("短期记忆" if short else "长期记忆")
     prefix = [f"\n<{title}>", "以下为摘要，经历不等于现状，未决事项不可定论。用 memory_evidence 按 m0/m1 编号核实原话。"]
     suffix = f"</{title}>"
@@ -879,6 +881,21 @@ def _render_memory_view(si, *, short=True, long=True, shown=None, budget=_MEMORY
         heading = "【联想到的经历】相似不代表同一事项，是否适用于本次需结合上下文判断。" if is_event else ""
         line = f"- {ref_for(item)}[{detail(item)}；{_format_memory_time(item)}] {item['content']}"
         add("events" if is_event else "other", heading, line, item)
+
+    # Never reserve space at the expense of this turn's recall or evidence.
+    if supplements:
+        seen = set(selected)
+        seen.update(m.get("memory_uid") for m in highlighted)
+        heading = "【此前思路补充】仅供接续，不代表与本轮问题有关。"
+        for item in supplements:
+            if item["memory_uid"] in seen:
+                continue
+            state = _memory_groups([item])[0][0]
+            observe([item], section=state)
+            line = (f"- {ref_for(item)}[思路 {item['thread_id']} · {state} · {_meaning_label(item)}；"
+                    f"{_format_memory_time(item)}] {item['content']}")
+            if add("threads", heading, line, item):
+                seen.add(item["memory_uid"])
 
     lines = prefix + notices
     if omitted and not notices:

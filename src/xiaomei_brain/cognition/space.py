@@ -38,7 +38,11 @@ class Activity:
     understanding: str = ""
     open: str = ""
     done: bool = False
-    consulted: str = ""
+    refs: tuple[str, ...] = ()
+
+    @property
+    def consulted(self) -> str:
+        return "、".join(self.refs)
 
     def render(self, *, brief=False) -> str:
         data = {"activity": self.activity, "focus": self.focus}
@@ -86,7 +90,7 @@ class _Threads:
                 changes[key] = (value or "").strip()
         if isinstance(delta.get("refs"), list):
             refs = dict.fromkeys(r for r in delta["refs"] if isinstance(r, str) and r in available)
-            changes["consulted"] = "、".join(list(refs)[:6])
+            changes["refs"] = tuple(refs)[:6]
         item = replace(current, **changes)
         # Reject oversized deltas atomically, never shorten a statement mid-fact.
         if not item.focus or estimate_tokens(item.render()) > _ACTIVITY_BUDGET:
@@ -197,6 +201,13 @@ class CognitiveTurn:
         self._contacts = previous.contacts
         self.observations = Observations()
         self._finished = False
+
+    def recall_refs(self, owner: str, session_id: str | None) -> dict[int, tuple[str, ...]]:
+        """Only carry reviewed handles from this chat, never text or raw tool output."""
+        if self.key != (owner, session_id) or self.previous.paused:
+            return {}
+        return {item.activity: item.refs for item in self.previous.activities
+                if not item.done and item.refs}
 
     def prompt(self, shown) -> str:
         self.observations.shown(shown)

@@ -108,9 +108,10 @@ def reply_only(conn: sqlite3.Connection, items: list[dict], *, short: bool) -> s
     return {row[0] for row in rows}
 
 
-def _connections(conn: sqlite3.Connection, seeds: list[dict], now: float):
+def _connections(conn: sqlite3.Connection, seeds: list[dict], now: float, *, revisit=False):
     """Follow event -> belief -> revisions, including promotions, inside one owner.
 
+    Revisited handles may start at an old version, but can only return live rows.
     A conflict is symmetric and only meaningful between still-live beliefs.
     UNION (not UNION ALL) terminates even on duplicate or cyclic edges.
     """
@@ -129,7 +130,7 @@ def _connections(conn: sqlite3.Connection, seeds: list[dict], now: float):
             WHERE (uid,scope_type,scope_id) IN (
                 SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'),
                        json_extract(value,'$[2]') FROM json_each(:seeds)
-            ) AND live
+            ) AND (live OR :revisit)
             UNION
             SELECT w.seed, v.uid, w.scope_type, w.scope_id FROM walk w
             JOIN memory_links l ON l.source_uid=w.uid AND l.relation='supports'
@@ -138,16 +139,16 @@ def _connections(conn: sqlite3.Connection, seeds: list[dict], now: float):
             UNION
             SELECT w.seed, v.uid, w.scope_type, w.scope_id FROM walk w
             JOIN memory_links l ON l.target_uid=w.uid AND l.relation IN ('corrects','supersedes')
-            JOIN versions v ON v.uid=l.source_uid AND v.nature='belief'
+            JOIN versions v ON v.uid=l.source_uid AND (v.nature='belief' OR :revisit)
               AND v.scope_type=w.scope_type AND v.scope_id=w.scope_id
         )
         SELECT w.seed, v.uid, v.layer, v.id, p.uid, p.layer, p.id FROM walk w
-        JOIN versions v ON v.uid=w.uid AND v.live AND v.nature='belief'
+        JOIN versions v ON v.uid=w.uid AND v.live AND (v.nature='belief' OR :revisit)
         LEFT JOIN memory_links c ON c.relation='conflicts'
            AND (c.target_uid=w.uid OR c.source_uid=w.uid)
         LEFT JOIN versions p ON p.uid=CASE WHEN c.source_uid=w.uid THEN c.target_uid ELSE c.source_uid END
             AND p.live AND p.scope_type=w.scope_type AND p.scope_id=w.scope_id AND p.nature='belief'
-    """, dict(now=now, seeds=json.dumps([
+    """, dict(now=now, revisit=revisit, seeds=json.dumps([
         (m["memory_uid"], m["scope_type"], m["scope_id"]) for m in seeds
     ])))
 
@@ -168,6 +169,33 @@ def _fetch_memories(conn, layer, ids, now, *, include_uncovered_events=False):
     """, dict(ids=json.dumps(sorted(ids)), now=now, episodes=include_uncovered_events))]
     excluded = reply_only(conn, items, short=layer == "m0")
     return [m for m in items if m["id"] not in excluded]
+
+
+def _revisited_memories(conn, owner, refs, now):
+    """Resolve exact handles before following their UIDs across revisions and promotions."""
+    seeds = []
+    for layer, table in (("m0", "memories0"), ("m1", "memories")):
+        ids = [int(ref[3:]) for ref in refs if ref.startswith(layer + ":") and evidence.memory_ref(ref) == ref]
+        if not ids:
+            continue
+        if layer == "m1" and not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+        ).fetchone():
+            continue
+        verified = "AND (scope_type='person' OR scope_verified=1)" if layer == "m0" else ""
+        seeds.extend(conn.execute(f"""
+            SELECT memory_uid,scope_type,scope_id FROM {table}
+            WHERE id IN (SELECT value FROM json_each(?)) AND scope_type=? AND scope_id=?
+              AND memory_uid IS NOT NULL AND basis IS NOT 'calculated' {verified}
+              AND (status='historical' OR status='consolidated'
+                   OR (status='active' AND (valid_until IS NULL OR valid_until>?)))
+        """, (json.dumps(ids), *owner, now)))
+    ids = {"m0": set(), "m1": set()}
+    if seeds:
+        for _, _, layer, mid, *_ in _connections(conn, seeds, now, revisit=True):
+            ids[layer].add(mid)
+    return [_fetch_memories(conn, layer, keys, now, include_uncovered_events=True)
+            for layer, keys in ids.items()]
 
 
 def follow_beliefs(conn, items, *, now=None):
@@ -243,6 +271,40 @@ def expand(conn, owner, ids, query, items, *, short, now, events=True, owned_edg
             m["tags"] = []
     extra.sort(key=lambda m: (m["score"], m["created_at"]), reverse=True)
     return items + extra
+
+
+def recall_threads(conn, thread_refs, *, person_id, query):
+    """Reopen reviewed handles and their direct facets, not another semantic search."""
+    owner = MemoryScope.from_key(person_id)
+    now = time.time()
+    result = {}
+    for activity, refs in thread_refs.items():
+        ids = [sid for ref in refs if (sid := subjects.resolve(conn, owner, ref)) is not None]
+        recent, permanent = _revisited_memories(conn, owner, refs, now)
+        direct = recent + permanent
+        if not direct and not ids:
+            continue
+        subjects.describe(conn, direct)
+        for item in direct:
+            if primary := subjects.primary_ref(item):
+                ids.append(int(primary[2:]))
+        ids = list(dict.fromkeys(ids))
+        recent = expand(conn, owner, ids, query, recent, short=True, now=now, events=False)
+        permanent = expand(conn, owner, ids, query, permanent, short=False, now=now, events=False)
+        # Retain conflicts even if the other claim wasn't among the original handles.
+        short, long = follow_beliefs(conn, recent + permanent, now=now)
+        items = ordered_memories(recent + short, permanent + long)
+        detached = subjects.detached_relations(conn, items)
+        subjects.describe(conn, items)
+        anchors = {m["memory_uid"] for m in direct}
+        items.sort(key=lambda m: (m["memory_uid"] in anchors, m.get("score", 0), m["created_at"]),
+                   reverse=True)
+        for m in prioritize(items):
+            uid = m["memory_uid"]
+            if (uid and uid not in detached and m.get("belief_level") != "synthesis"
+                    and (m["scope_type"], m["scope_id"]) == owner):
+                result.setdefault(uid, dict(m, thread_id=activity, discovered_via=f"思路 {activity}"))
+    return list(result.values())
 
 
 def object_order(items: list[dict], ids: list[int], query: str, *, seeds=False) -> list[dict]:
