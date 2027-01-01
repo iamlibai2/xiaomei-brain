@@ -851,6 +851,9 @@ def clue_lines(clues, *, budget, omitted=(), shown=None):
                      if via else "直接关联")
             if via and via.get("basis") == "inferred":
                 route += "，关系为推断"
+            if row.get("match") == "evidence":
+                label = "推断依据" if row["basis"] == "inferred" else "认知依据"
+                route = (route + "，" if via else "") + label + "，不代表资料归属"
             add(f'资料线索（{route}，非内容核实）{sid} {row["name"]}：'
                 f'{"、".join(row["sources"])}。history_read 重读，history_search(subject_ref="{sid}") 查更多。')
     heading = "【未展开，归属需核实】memory_search 传 subject_ref：\n"

@@ -41,9 +41,8 @@ class Meaning:
         subject, aspect = raw.get("subject"), raw.get("aspect")
         if not all(isinstance(v, str) and v.strip() for v in (subject, aspect)):
             raise ValueError("a belief needs a subject and aspect")
-        # Do not turn an unspecified inference into a traversable relationship.
-        state = raw.get("state") or (
-            "pending" if basis == "inferred" and raw.get("related_subject") else "current")
+        # Provenance and validity are independent, including for relationships.
+        state = raw.get("state", "current")
         if state not in ("current", "pending"):
             raise ValueError("invalid belief state")
         ref = raw.get("subject_id") or ""

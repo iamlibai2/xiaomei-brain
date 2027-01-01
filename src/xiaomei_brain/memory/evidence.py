@@ -286,6 +286,44 @@ def document_backed_refs(conn, owner: MemoryScope, refs, now) -> set[str]:
     return {r[0] for r in rows}
 
 
+def subject_readings(conn, owner: MemoryScope, ids, now):
+    """Direct readings behind live beliefs. Follow promotion, never infer file ownership."""
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('memories0','memories')"
+    )}
+    if not ids or owner.kind != "person" or "memories0" not in tables:
+        return []
+    tiers = [("memories0", "m0")]
+    if "memories" in tables:
+        tiers.append(("memories", "m1"))
+    queries = [f"""
+        SELECT ms.subject_id, '{prefix}:'||m.id, m.basis, m.aspect
+        FROM json_each(:ids) i JOIN memory_subjects ms ON ms.subject_id=i.value
+        JOIN {table} m ON m.memory_uid=ms.memory_uid
+        WHERE ms.retired_at IS NULL AND COALESCE(ms.role,'primary')='primary'
+          AND m.scope_type='person' AND m.scope_id=:owner AND m.nature='belief'
+          AND m.status='active' AND m.state='current' AND m.basis IS NOT 'calculated'
+          AND (m.valid_from IS NULL OR m.valid_from<=:now)
+          AND (m.valid_until IS NULL OR m.valid_until>:now)
+    """ for table, prefix in tiers]
+    params = dict(ids=json.dumps(list(ids)), owner=owner.id, now=now,
+                  group=owner.id.startswith("conversation:"))
+    by_ref = {ref: dict(sid=sid, memory_ref=ref, basis=basis, aspect=aspect)
+              for sid, ref, basis, aspect in conn.execute(" UNION ALL ".join(queries), params)}
+    if not by_ref:
+        return []
+    rows = conn.execute(f"""
+        SELECT l.ref,m.id,
+               CASE WHEN m.tool_name='history_read' THEN json_extract(m.content,'$.ref')
+                    ELSE json_extract(m.content,'$.attachment_id') END
+        {_sources_for(by_ref)}
+        AND {_DOCUMENT} AND m.tool_name IN ('read_document','history_read')
+        AND m.created_at<=:now
+    """, dict(params, refs=json.dumps(list(by_ref))))
+    return [dict(by_ref[ref], mid=mid, file_key=key)
+            for ref, mid, key in rows if isinstance(key, str) and key]
+
+
 def inference_backed_refs(conn, owner: MemoryScope, refs, now) -> set[str]:
     """Require all cited premises, not just one surviving message or document."""
     if not refs or owner.kind != "person":

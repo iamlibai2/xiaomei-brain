@@ -29,9 +29,9 @@ def create_history_search_tool(agent: Any) -> Tool:
         name="history_search",
         description=(
             "回查过去的对话原文和附件，不需要记忆编号。也可按 kind 找文件、工具结果或投递记录。"
-            "只传 subject_ref 分页找资料，先列直接关联，再列经一条当前关系找到的原件。"
+            "只传 subject_ref 分页找资料，先列对象的直接关联和认知依据，再列经一条当前关系找到的原件。"
             "via.basis=inferred 表示关系是推断，不是直接确认，可用 memory_evidence 查 via.memory_ref。"
-            "subject_ref 是原件实际关联对象，via 是查找路径，不表示原件归属转移或内容已核实。"
+            "match=evidence 表示该对象的认知 memory_ref 引用了此原件，不表示资料归属。via 仅是查找路径。"
             "结果中的 files 列出随附原件，用 history_read 读取文件内容。"
             "私聊查同一人物各会话，群聊只查本群。默认只查人物原话。多词查询任一命中即可，"
             "matched_terms 只列返回片段或名称中实际出现的查询词。"
@@ -91,7 +91,7 @@ def create_history_search_tool(agent: Any) -> Tool:
     schema = history_search.parameters
     schema["additionalProperties"] = False
     fields = schema["properties"]
-    fields["subject_ref"]["description"] = "对象编号 s:数字。direct 为直接关联，related 为一跳线索，evidence 为原件指认依据。仅与 offset、limit 合用。"
+    fields["subject_ref"]["description"] = "对象编号 s:数字。match 区分直接关联 direct、认知依据 evidence、一跳关联 related。仅与 offset、limit 合用。"
     fields["query"] = {
         "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string", "minLength": 1},
                                        "minItems": 1, "maxItems": MAX_TERMS}],

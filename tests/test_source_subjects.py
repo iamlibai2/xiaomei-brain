@@ -319,9 +319,9 @@ def test_inference_routes_are_labelled_and_pending_is_only_a_lead(case):
     c.turn("b", text, session="later")
     relation = dict(nature="belief", basis="inferred", aspect="场地", **person_quote(text))
     result, _ = c.review(session="later", actions=[
-        dict(relation, subject="开幕展", related_subject="东馆", content="开幕展据此在东馆。", state="current"),
+        dict(relation, subject="开幕展", related_subject="东馆", content="开幕展据此在东馆。"),
         dict(relation, subject="闭幕展", related_subject="西馆", content="闭幕展可能在西馆。", state="pending"),
-        dict(relation, subject="另一展览", related_subject="西馆", content="展览场馆未定。"),
+        dict(relation, subject="另一展览", related_subject="西馆", content="另一展览在西馆。", state="current"),
     ])
     assert result.added == 3 and result.rejected == 0
     conn = c.db._get_conn()
@@ -330,8 +330,8 @@ def test_inference_routes_are_labelled_and_pending_is_only_a_lead(case):
     assert item["ref"] == "source:1" and item["subject_ref"] == refs["东馆"]
     assert item["via"]["basis"] == "inferred" and item["via"]["memory_ref"] == "m0:1"
     assert not c.call(person="bob", session="bob", subject_ref=refs["开幕展"])["messages"]
-    for name in ("闭幕展", "另一展览"):
-        assert not c.call(subject_ref=refs[name])["messages"]
+    assert not c.call(subject_ref=refs["闭幕展"])["messages"]
+    assert c.call(subject_ref=refs["另一展览"])["messages"][0]["via"]["basis"] == "inferred"
     clues = []
     recent, _ = c.short.complete_window([], [], "开幕展", person_id="alice", session_id="new",
                                         before_id=100, clues=clues)
@@ -345,3 +345,61 @@ def test_inference_routes_are_labelled_and_pending_is_only_a_lead(case):
     assert "尚待核实 · 推断" in pending and "source:2" not in pending
     c.people.delete_session("later", "person", "alice")
     assert not c.call(subject_ref=refs["开幕展"])["messages"]
+
+
+def test_object_materials_distinguish_cited_originals_from_identifications(case):
+    c = case
+    c.turn("a", "两份先收下。", b"one", b"two")
+    c.review()
+    # Two reads in the same turn, same file names, only one cited by each belief.
+    meta = {"turn_id": "b"}
+    c.db.log("old", "user", "再看看两份资料。", "alice", metadata=meta)
+    reads = [c.db.log("old", "tool", json.dumps(dict(attachment_id=str(i), content=v)),
+                      "alice", "read_document", f"doc{i}", meta) for i, v in enumerate(("one", "two"))]
+    c.db.log("old", "assistant", "看过了。", "alice", metadata=meta)
+    # Review numbers the most recent reading first, not by attachment order.
+    action = dict(nature="belief", subject="春展", basis="observed", aspect="展期",
+                  evidence_turn_ids=["T1"], evidence=["tool_result:2"], content="春展为期一天。")
+    relation = dict(action, aspect="场地", related_subject="西馆", basis="inferred",
+                    evidence=["tool_result:1"], content="据另一份资料推断，春展在西馆。")
+    result, prompt = c.review(actions=[action, relation])
+    assert '[tool_result:2 阅读结果，仅作资料] "one"' in prompt
+    assert result.added == 2 and result.source_link_changes == 0
+    first, second = c.call(subject_ref="s:1")["messages"]
+    assert (first["ref"], first["match"], first["evidence"]) == ("source:1", "evidence", f"tool:{reads[0]}")
+    assert (first["memory_ref"], first["aspect"], first["basis"]) == ("m0:1", "展期", "observed")
+    assert (second["ref"], second["basis"]) == ("source:2", "inferred")
+    assert "subjects" not in c.call("history_read", ref=first["ref"])
+    via = c.call(subject_ref="s:2")["messages"][0]
+    assert via["via"]["basis"] == "inferred" and via["ref"] == "source:1"
+    text = c.call("memory_search", query="春展", subject_ref="s:1")
+    assert "认知依据" in text and "推断依据" in text
+    assert not c.call(subject_ref="s:1", person="bob", session="bob")["messages"]
+    assert not c.call(subject_ref="s:1", session="room")["messages"]
+
+    c.turn("c", "这张是春展的。", session="later")
+    c.review(dict(operation="bind", sources=["source:2"], subject_id="s:1",
+                  **person_quote("这张是春展的")), session="later")
+    page = c.call(subject_ref="s:1", limit=1)
+    assert page["messages"][0]["match"] == "direct"
+    last = c.call(subject_ref="s:1", limit=1, offset=page["next_offset"])
+    assert not last["has_more"] and last["messages"] == [first]
+
+
+def test_evidence_material_tracks_reread_not_neighbouring_files(case):
+    c = case
+    c.turn("a", "不同的资料。", b"old", b"other")
+    c.review()
+    meta = {"turn_id": "b"}
+    c.db.log("later", "user", "翻一下旧档。", "alice", metadata=meta)
+    read = c.call("history_read", ref="source:1", session="later")
+    tool = c.db.log("later", "tool", json.dumps(read), "alice", "history_read", "r", meta)
+    c.db.log("later", "assistant", "已查阅。", "alice", metadata=meta)
+    action = dict(nature="belief", subject="展览", basis="observed", aspect="版本",
+                  evidence_turn_ids=["T1"], evidence=["tool_result:1"], content="展览的旧版资料。")
+    result, _ = c.review(session="later", actions=[action])
+    assert result.added == 1 and result.source_link_changes == 0
+    found, = c.call(subject_ref="s:1")["messages"]
+    assert (found["ref"], found["match"], found["evidence"]) == ("source:1", "evidence", f"tool:{tool}")
+    c.people.delete_session("old", "person", "alice")
+    assert not c.call(subject_ref="s:1")["messages"]

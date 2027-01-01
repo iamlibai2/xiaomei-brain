@@ -6,7 +6,7 @@ import json
 import time
 
 from . import history, subjects
-from .evidence import link_evidence
+from .evidence import link_evidence, subject_readings
 from .scope import MemoryScope
 
 
@@ -74,29 +74,63 @@ def _paths(roots, edges):
     return paths
 
 
+# A reread names the exact archive entry. read_document uses a session-local
+# attachment ID instead. Never choose between occurrences by filename or recency.
+_READINGS = f"""
+    WITH reads AS (
+        SELECT json_extract(r.value,'$.sid') AS sid, r.value AS citation, t.id AS mid,
+               t.session_id, t.tool_name, json_extract(r.value,'$.file_key') AS file_key
+        FROM json_each(:readings) r JOIN ({history._TOOLS}) t ON t.id=json_extract(r.value,'$.mid')
+        WHERE (:before IS NULL OR t.id<:before)
+    ), candidates AS (
+        SELECT r.*, f.id AS fid, count(*) OVER (PARTITION BY r.citation) AS matches
+        FROM reads r JOIN ({history._FILES}) f ON
+            (r.tool_name='history_read' AND 'source:'||f.id=r.file_key)
+            OR (r.tool_name='read_document' AND f.kind='attachment'
+                AND f.session_id=r.session_id AND f.attachment_id=r.file_key
+                AND f.message_id<r.mid)
+    )
+    SELECT f.*, s.id AS sid, s.name AS subject_name, c.mid AS evidence_id,
+           'tool:'||c.mid AS proof, '[]' AS proofs, c.citation
+    FROM candidates c JOIN source_files f ON f.id=c.fid
+    JOIN subjects s ON s.id=c.sid AND s.scope_type='person' AND s.scope_id=:key
+    WHERE c.matches=1 AND (:before IS NULL OR f.message_id IS NULL OR f.message_id<:before)
+      AND NOT EXISTS (SELECT 1 FROM source_subjects old WHERE old.subject_id=s.id
+                      AND old.source_id=f.id AND old.retired_at IS NOT NULL)
+"""
+
+
 def _materials(conn, params, paths, *, before=None, limit=None, offset=0):
     # Roots precede neighbours in paths. Pick one visible path per original
     # BEFORE paginating. Neither a shared filename nor a digest identifies a version.
+    readings = subject_readings(conn, scope(params), paths, time.time())
+    extra = f"UNION ALL SELECT * FROM ({_READINGS})" if readings else ""
     sql = f"""
-        WITH ranked AS (
-            SELECT links.*, t.key AS priority,
-                   row_number() OVER (PARTITION BY links.id ORDER BY t.key) AS choice
+        WITH candidates AS (
+            SELECT links.*, t.key AS priority, t.key>=:root_count AS neighbour,
+                   CASE WHEN citation IS NULL THEN 0
+                        WHEN json_extract(citation,'$.basis')='inferred' THEN 2 ELSE 1 END AS rank
             FROM json_each(:targets) t JOIN (
-                {_LINKS}
-                WHERE (:before IS NULL OR
-                       (m.id < :before AND (f.message_id IS NULL OR f.message_id < :before)))
+                SELECT *, NULL AS citation FROM ({_LINKS}
+                    WHERE (:before IS NULL OR
+                           (m.id < :before AND (f.message_id IS NULL OR f.message_id < :before))))
+                {extra}
             ) links ON links.sid=t.value
+        ), ranked AS (
+            SELECT *, row_number() OVER (PARTITION BY id ORDER BY
+                   neighbour,rank,priority,evidence_id DESC,citation) AS choice FROM candidates
         )
     """
     if limit is not None:
         sql += """SELECT * FROM ranked WHERE choice=1
-                  ORDER BY (priority<>0), occurred_at DESC, id DESC LIMIT :size OFFSET :offset"""
+                  ORDER BY neighbour,rank,occurred_at DESC,id DESC LIMIT :size OFFSET :offset"""
     else:
         sql += """SELECT * FROM (
-                    SELECT *, row_number() OVER (PARTITION BY sid ORDER BY occurred_at DESC,id DESC) AS pos
+                    SELECT *, row_number() OVER (PARTITION BY sid ORDER BY rank,occurred_at DESC,id DESC) AS pos
                     FROM ranked WHERE choice=1
                   ) WHERE pos<=3 ORDER BY priority,pos"""
     return conn.execute(sql, dict(params, key=scope(params).id, role="user", before=before,
+                                  readings=json.dumps(readings), root_count=sum(v is None for v in paths.values()),
                                   targets=json.dumps(list(paths)), size=limit, offset=offset))
 
 
@@ -115,6 +149,10 @@ def for_subject(conn, params, sid, *, offset=0, limit=8):
         item = dict(history.file_header(row), subject_ref=f"s:{row['sid']}",
                     subject_name=row["subject_name"], **_proof(row),
                     match="related" if via else "direct")
+        if row["citation"]:
+            citation = json.loads(row["citation"])
+            item.update(match="evidence", memory_ref=citation["memory_ref"],
+                        basis=citation["basis"], aspect=citation["aspect"])
         if via:
             item["via"] = via
         files.append(item)
@@ -130,11 +168,15 @@ def directory(conn, params, sids, before_id, *, edges=()):
     items = {}
     for row in _materials(conn, params, paths, before=before_id):
         sid = row["sid"]
-        if sid not in items:
-            items[sid] = dict(source_subject=f"s:{sid}", name=row["subject_name"], sources=[])
+        key = sid, row["rank"]
+        if key not in items:
+            items[key] = dict(source_subject=f"s:{sid}", name=row["subject_name"], sources=[])
+            if row["citation"]:
+                items[key]["match"] = "evidence"
+                items[key]["basis"] = json.loads(row["citation"])["basis"]
             if paths[sid]:
-                items[sid]["via"] = paths[sid]
-        items[sid]["sources"].append(f"source:{row['id']}")
+                items[key]["via"] = paths[sid]
+        items[key]["sources"].append(f"source:{row['id']}")
     return list(items.values())
 
 

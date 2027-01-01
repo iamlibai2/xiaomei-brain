@@ -1283,16 +1283,19 @@ def test_relationship_needs_verifiable_evidence_not_matching_grammar(case):
     assert len(service.short_term.list_active()) == 2
 
 
-def test_inference_keeps_both_sources_and_direct_confirmation_after_promotion(case):
+def test_inference_keeps_both_sources_and_direct_confirmation_after_promotion(case, tmp_path):
     from xiaomei_brain.gateway.methods.memory_analysis import MemoryInspector
+    from xiaomei_brain.memory.history import search_history
     from xiaomei_brain.memory.recall import active_relations, material_edges
+    from xiaomei_brain.memory.sources import preserve
     import time
 
     db, service, _ = case
     conn = db._get_conn()
     text = "排在最前面的是东馆。"
-    statement = db.log("a", "user", text, "alice", metadata={"turn_id": "1"})
-    reading = db.log("a", "tool", json.dumps({"content": "第一项：晨展"}), "alice",
+    file = dict(id="schedule", name="展期.txt", size=3, _original_digest=preserve(tmp_path, b"one"))
+    statement = db.log("a", "user", text, "alice", metadata={"turn_id": "1", "attachments": [file]})
+    reading = db.log("a", "tool", json.dumps({"content": "第一项：晨展", "attachment_id": "schedule"}), "alice",
                      "read_document", "call", {"turn_id": "1"})
     db.log("a", "assistant", "收到", "alice", metadata={"turn_id": "1"})
     item = dict(BELIEF, subject="晨展", aspect="场馆", related_subject="东馆",
@@ -1305,11 +1308,18 @@ def test_inference_keeps_both_sources_and_direct_confirmation_after_promotion(ca
     assert result.added == 1 and result.rejected_relations == 3
     assert "basis=inferred" in prompt and "state=current" in prompt
     sid, = subjects.subject_ids(conn, ALICE, "晨展")
+
+    def files():
+        return search_history(conn, person_id="alice", session_id="a", turn_id="next",
+                              subject_ref=f"s:{sid}")["messages"]
+
     for ref in ("m0:1", "m1:1"):
         if ref == "m1:1":
             assert service.consolidate_for_dream()["created"] == 1
         rel, = material_edges(conn, ALICE, [sid], time.time())
         assert rel["ref"] == ref and rel["basis"] == "inferred"
+        original, = files()
+        assert (original["ref"], original["match"], original["memory_ref"]) == ("source:1", "evidence", ref)
         assert not active_relations(conn, ALICE, [sid], time.time(), require_statement=True)
         rec, = MemoryInspector(conn, "alice").records([ref])
         assert rec["section"] == "current" and rec["basis"] == "inferred"
@@ -1321,10 +1331,12 @@ def test_inference_keeps_both_sources_and_direct_confirmation_after_promotion(ca
     conn.execute("SAVEPOINT missing_reading")
     conn.execute("UPDATE messages SET content=? WHERE id=?", ('{"error":"missing"}', reading))
     assert not list(material_edges(conn, ALICE, [sid], time.time()))
+    assert not files()
     conn.execute("ROLLBACK TO missing_reading")
     conn.execute("RELEASE missing_reading")
     direct = dict(item, basis="stated", evidence=["person"], supersedes=["m1:1"], quote=item["content"])
     assert reviewed_turn(case, "2", item["content"], [direct]) == [2]
+    assert not files()  # Only the superseded claim cites this reading.
     rel, = material_edges(conn, ALICE, [sid], time.time())
     assert rel["basis"] == "stated" and rel["ref"] == "m0:2"
     assert read_evidence(conn, "alice", "a", ["m1:1"])["memories"][0]["state"] == "superseded"
