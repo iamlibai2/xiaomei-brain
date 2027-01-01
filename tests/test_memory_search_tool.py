@@ -99,6 +99,7 @@ def test_memory_search_distinguishes_event_time_from_formation_time():
             "content": "有可信消息证据",
             "event_time": datetime(2026, 8, 17, 16, 12).timestamp(),
             "event_time_end": datetime(2026, 8, 17, 16, 14).timestamp(),
+            "evidence_time": datetime(2026, 8, 18, 7, 45).timestamp(),
             "created_at": datetime(2026, 8, 18, 8, 0).timestamp(),
             "score": 0.9,
         },
@@ -114,5 +115,6 @@ def test_memory_search_distinguishes_event_time_from_formation_time():
 
     result = create_memory_search_tools(agent)[0].execute(query="时间")
 
-    assert "发生于 2026-08-17 16:12 至 2026-08-17 16:14" in result
-    assert "形成于 2026-08-18 08:00，发生时间未知" in result
+    assert "发生于 2026-08-17 16:12:00 至 2026-08-17 16:14:00" in result
+    assert "证据时间 2026-08-18 07:45:00" in result
+    assert "形成于 2026-08-18 08:00:00（发生时间未知）" in result

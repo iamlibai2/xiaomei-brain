@@ -19,10 +19,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from ...memory.evidence import memory_ref
+from ...memory.evidence import format_memory_time as time_label, memory_ref
 from ...memory.recall import clue_lines, ordered_memories
 from ...memory.scope import conversation_owner
-from ...memory.subjects import label
+from ...memory.subjects import label, needs_verification
 from ..base import Tool, tool
 from ..execution_context import current_tool_execution
 from .history_search import create_history_read_tool, create_history_search_tool
@@ -134,22 +134,6 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
         if not rows and not clues:
             return f"没有找到与「{query}」相关的记忆。"
 
-        import time as _time
-
-        def time_label(memory: dict) -> str:
-            event_start = memory.get("event_time")
-            event_end = memory.get("event_time_end")
-            if event_start:
-                start = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(float(event_start)))
-                if event_end and abs(float(event_end) - float(event_start)) >= 60:
-                    end = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(float(event_end)))
-                    return f"发生于 {start} 至 {end}"
-                return f"发生于 {start}"
-            formed = memory.get("created_at")
-            if formed:
-                value = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(float(formed)))
-                return f"形成于 {value}，发生时间未知"
-            return "发生时间未知"
         offset = max(0, int(offset))
         page = rows[offset:offset + 20]
         lines = [f"「{query}」检索到的候选记忆（共 {len(rows)} 条）："]
@@ -163,8 +147,9 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
             if m.get("basis") == "calculated":
                 kind = "历史计算，非当前事实，需按有效依据重算"
             elif m.get("nature") == "belief":
-                kind = "尚待核实" if (m.get("disputed") or m.get("state") == "pending"
-                                     or m.get("basis") == "inferred") else "当前认知"
+                kind = "尚待核实" if needs_verification(m) else "当前认知"
+                if m.get("basis") == "inferred":
+                    kind += " · 推断，非直接确认"
             elif m.get("nature") == "event":
                 kind = "经历，非现状" if m.get("subjects") else "经历，非现状 · 未关联对象"
             topic = " · ".join(filter(None, [label(m), m.get("aspect")]))

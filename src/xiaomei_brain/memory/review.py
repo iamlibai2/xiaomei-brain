@@ -20,8 +20,8 @@ from typing import Any
 from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.llm.usage import usage_context
 from xiaomei_brain.prompts import SOURCE_LINK_REVIEW, TURN_BATCH_MEMORY_REVIEW_PROMPT
-from .evidence import (artifact_snapshot_name, episode_sources, memory_ref, person_evidence_time,
-                       prior_statements, speaker_name)
+from .evidence import artifact_snapshot_name, episode_sources, memory_ref, prior_statements, speaker_name
+from .evidence import format_memory_time
 from .evolution import Revision, revise_belief
 from . import source_subjects, subjects
 from .recall import active_relations, expand, reply_only
@@ -126,7 +126,8 @@ class TurnBatchMemoryReviewer:
             excerpt = original[:REVIEW_MESSAGE_CHARS]
             visible.append(dict(message, content=excerpt, truncated=excerpt != original))
         batch = dict(batch, messages=visible)
-        messages_text, evidence_by_turn, turn_labels = self._format_batch(batch, outputs)
+        observations = {}
+        messages_text, evidence_by_turn, turn_labels = self._format_batch(batch, outputs, observations)
         statements = [str(m["content"]) for m in batch["messages"] if m["role"] == "user"]
         query = "\n".join(statements)
         embedder = self._embedding_batch
@@ -221,14 +222,11 @@ class TurnBatchMemoryReviewer:
             if operation == "NOOP":
                 counts["noop"] += 1
                 continue
-            # A reply may explain an event, but cannot co-author a person's statement.
-            wrong_source = (raw.get("nature") == "belief" and raw.get("basis") == "stated"
-                            and raw.get("evidence") != ["person"])
-            if operation not in labels or wrong_source:
+            if operation not in labels:
                 counts["rejected"] += 1
                 if raw.get("related_subject") or raw.get("related_subject_id"):
                     counts["rejected_relations"] += 1
-                    logger.warning("[MemoryReview] relation rejected: invalid operation or source")
+                    logger.warning("[MemoryReview] relation rejected: invalid operation")
                 continue
             pending.append(raw)
         # New beliefs and revisions are written together; known pairs can
@@ -250,7 +248,7 @@ class TurnBatchMemoryReviewer:
             subject_links=links, changes=inline, review_candidates=candidates,
             review_subject_ids={int(obj["id"][2:]) for obj in objects},
             prior_sources=prior,
-            review_messages=batch["messages"], review_counts=counts,
+            review_messages=batch["messages"], review_counts=counts, observations=observations,
             allowed_support_refs={
                 ref for ref, item in candidates.items() if item.get("nature") == "event"
             },
@@ -263,11 +261,12 @@ class TurnBatchMemoryReviewer:
 
         if existing:
             self._apply_changes(existing, candidates, self.formation.local_refs(results),
-                                batch, scope, counts)
+                                scope, counts)
 
         conn = self.short_term._get_conn()
         updates, rejected = source_subjects.apply_review(
-            conn, scope, batch, materials, objects, source_links, evidence_by_turn=evidence_by_turn,
+            conn, scope, batch, materials, objects, source_links,
+            evidence_by_turn=evidence_by_turn, observations=observations,
         )
         counts["rejected"] += rejected
         touched = subjects.touched(conn, scope, memory_ids, batch["messages"]) if memory_ids or links else set()
@@ -311,16 +310,14 @@ class TurnBatchMemoryReviewer:
 
     def _apply_changes(
         self, changes: list[Any], candidates: dict[str, dict[str, Any]],
-        local: dict[str, str | None], batch: dict[str, Any], owner: MemoryScope,
+        local: dict[str, str | None], owner: MemoryScope,
         counts: dict[str, int],
     ) -> None:
         # Only the reviewer sees both earlier beliefs and all completed turns.
         allowed = {ref for ref, item in candidates.items() if item.get("nature") == "belief"}
         allowed.update(ref for ref in local.values() if ref)
-        originals = {str(m["id"]) for m in batch["messages"] if m["role"] == "user"}
         conn = self.short_term._get_conn()
-        stamps = {}
-        pairs = []
+        pending = {}
         for change in changes:
             if not isinstance(change, dict):
                 counts["rejected"] += 1
@@ -330,24 +327,32 @@ class TurnBatchMemoryReviewer:
                 counts["rejected"] += 1
                 continue
             old, new = local.get(old, old), local.get(new, new)
-            if not old or not new or old not in allowed or new not in allowed:
+            if (old == new or not old or not new or old not in allowed or new not in allowed
+                    or change.get("relation") not in ("supersedes", "corrects", "conflicts")):
                 counts["rejected"] += 1
                 continue
-            if new not in stamps:
-                stamps[new] = person_evidence_time(conn, owner.id, new, originals)
-            pairs.append((new, Revision(old, change.get("relation"), change.get("same_aspect_reason", ""))))
-        # Apply A->B before B->C even when the model lists the latest change first.
-        for new, revision in sorted(pairs, key=lambda pair: stamps[pair[0]] or 0):
-            try:
-                with subjects.writing(conn):
-                    revise_belief(conn, owner, new, (revision,), originals)
-                counts["updated"] += 1
-            except subjects.InvalidBinding as exc:
-                logger.info("[MemoryReview] revision rejected: %s", exc)
-                counts["rejected"] += 1
+            pending.setdefault(new, []).append(Revision(
+                old, change.get("relation"), change.get("same_aspect_reason", ""), change.get("reason", "")))
+        # Follow explicit A -> B -> C links. Neither message age nor JSON order
+        # determines which version succeeds another. A cycle has no first write.
+        while pending:
+            ready = [ref for ref, updates in pending.items()
+                     if all(r.old not in pending for r in updates)]
+            if not ready:
+                counts["rejected"] += sum(map(len, pending.values()))
+                break
+            for new in ready:
+                updates = pending.pop(new)
+                try:
+                    with subjects.writing(conn):
+                        revise_belief(conn, owner, new, tuple(updates))
+                    counts["updated"] += len(updates)
+                except subjects.InvalidBinding as exc:
+                    logger.info("[MemoryReview] revision rejected: %s", exc)
+                    counts["rejected"] += len(updates)
 
     def _format_batch(
-        self, batch: dict[str, Any], outputs: dict,
+        self, batch: dict[str, Any], outputs: dict, observations: dict,
     ) -> tuple[str, dict[str, tuple[tuple[str, str], ...]], dict[str, str]]:
         grouped: dict[str, list[dict[str, Any]]] = {turn_id: [] for turn_id in batch["turn_ids"]}
         for message in batch["messages"]:
@@ -393,6 +398,7 @@ class TurnBatchMemoryReviewer:
                 statements_for_tools = self._read_observations(batch["session_id"], tool_ids)
                 for n, (mid, excerpt) in enumerate(statements_for_tools, 1):
                     selector = f"tool_result:{n}"
+                    observations[("tool_result", mid)] = json.loads(excerpt)
                     statements.append(f"[{selector} 阅读结果，仅作资料] {excerpt}")
                     refs.append((selector, mid))
             statements.append("</turn>")
@@ -423,7 +429,7 @@ class TurnBatchMemoryReviewer:
                 data = json.loads(tool_text(row))
             except (ValueError, RecursionError):
                 continue
-            if not isinstance(data, dict) or data.get("error"):
+            if not isinstance(data, dict) or data.get("error") or data.get("success") is False:
                 continue
             if row["tool_name"] == "history_read" and data.get("source") not in (
                 "resource", "artifact", "attachment",
@@ -487,24 +493,25 @@ class TurnBatchMemoryReviewer:
     def _mark_episode_sources(self, direct, owner, batch, evidence_by_turn):
         """Expose the exact turn, never infer the source from rank or wording."""
         conn = self.short_term._get_conn()
-        labels = {mid: (label, speaker) for label, refs in evidence_by_turn.items()
-                  if label not in batch["turn_ids"] for speaker, mid in refs
-                  if speaker in ("person", "agent")}
+        labels = {("message" if speaker in ("person", "agent") else speaker.partition(":")[0], mid):
+                  f"{label}/{speaker}" for label, refs in evidence_by_turn.items()
+                  if label not in batch["turn_ids"] for speaker, mid in refs}
         messages = {str(m["id"]): m for m in batch["messages"]}
         for ref, item in direct.items():
             if item.get("nature") != "event":
                 continue
             sources = episode_sources(conn, owner, ref)
-            primary = [mid for kind, mid in sources if kind == "message"]
-            if len(primary) != 1 or primary[0] not in labels:
+            primary = [(kind, mid) for kind, mid in sources if kind != "context_message"]
+            if not primary or any(key not in labels for key in primary):
                 continue
-            mid = primary[0]
-            label, speaker = labels[mid]
-            item["source_turn"] = f"{label}/{speaker}"
-            # Person revisions must quote the visible excerpt. Agent revisions
-            # do not carry quotes, so require the full reply in that case.
-            if speaker == "person" or not messages[mid].get("truncated"):
-                item["review_source"] = mid
+            item["source_turn"] = ", ".join(labels[key] for key in primary)
+            if not any(kind == "message" and messages[mid].get("truncated")
+                       and messages[mid]["role"] == "assistant" for kind, mid in primary):
+                item["review_source"] = True
+            person_ids = [mid for kind, mid in primary if kind == "message" and messages[mid]["role"] == "user"]
+            if len(person_ids) != 1:
+                continue
+            mid = person_ids[0]
             for kind, previous in sources:
                 if kind != "context_message":
                     continue
@@ -540,14 +547,14 @@ class TurnBatchMemoryReviewer:
                   AND (s.scope_type='person' OR s.scope_verified=1)
             )
             SELECT 'm0:' || id AS ref, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
-                    content, event_time, event_time_end, created_at
+                    content, event_time, event_time_end, created_at, evidence_time, evidence_time_end
             FROM short WHERE status='active' AND (valid_until IS NULL OR valid_until>:now)
         """
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'").fetchone():
             sql += """
                 UNION ALL
                 SELECT 'm1:' || id, id, memory_uid, scope_type, scope_id, nature, subject, aspect, basis, state,
-                       content, event_time, event_time_end, created_at
+                       content, event_time, event_time_end, created_at, evidence_time, evidence_time_end
                 FROM memories WHERE scope_type=:scope AND scope_id=:owner AND status='active'
                   AND (valid_until IS NULL OR valid_until>:now)
                   AND id IN (
@@ -635,7 +642,7 @@ class TurnBatchMemoryReviewer:
             identity += f' 指代依据={json.dumps(item["source_context"], ensure_ascii=False)}'
         if item.get("prior_quote"):
             identity += f' 历史原话={json.dumps(item["prior_quote"], ensure_ascii=False)}'
-        return (f'- [{ref} {cls._format_meaning(item)} time={cls._format_time_range(item)}{identity}] '
+        return (f'- [{ref} {cls._format_meaning(item)} {format_memory_time(item)}{identity}] '
                 f'{item.get("content", "")}')
 
     @classmethod
@@ -659,14 +666,6 @@ class TurnBatchMemoryReviewer:
             return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S")
         except (TypeError, ValueError, OSError, OverflowError):
             return "time-unknown"
-
-    @staticmethod
-    def _format_time_range(item: dict[str, Any]) -> str:
-        start = item.get("event_time") or item.get("created_at")
-        end = item.get("event_time_end") or start
-        start_text = TurnBatchMemoryReviewer._format_timestamp(start)
-        end_text = TurnBatchMemoryReviewer._format_timestamp(end)
-        return start_text if start_text == end_text else f"{start_text}..{end_text}"
 
     @staticmethod
     def _parse_response(content: str) -> dict[str, Any]:

@@ -6,7 +6,7 @@ import json
 import time
 
 from . import history, subjects
-from .evidence import quoted_source, resolve_evidence
+from .evidence import link_evidence
 from .scope import MemoryScope
 
 
@@ -17,15 +17,28 @@ def scope(params):
     return MemoryScope.from_key(key)
 
 
-# An association is visible only while BOTH its version and its identifying
-# statement are visible. The source and statement can be in different sessions.
+# One material can have multiple identifying sources. Recheck every one;
+# never report a tool's observation as a person's statement.
 _LINKS = f"""
-    SELECT f.*, s.id AS sid, s.name AS subject_name, l.evidence_id
+    WITH available AS NOT MATERIALIZED (
+        SELECT id, 'msg:'||id AS ref FROM ({history._DIALOGUE}) WHERE role='user'
+        UNION ALL SELECT id, 'tool:'||id FROM ({history._TOOLS})
+    )
+    SELECT f.*, s.id AS sid, s.name AS subject_name, l.evidence_id, m.ref AS proof,
+           (SELECT json_group_array(v.ref) FROM json_each(l.evidence_ids) r
+            JOIN available v ON v.id=r.value) AS proofs
     FROM ({history._FILES}) f
     JOIN source_subjects l ON l.source_id=f.id AND l.retired_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM json_each(l.evidence_ids) r
+                        WHERE NOT EXISTS (SELECT 1 FROM available v WHERE v.id=r.value))
     JOIN subjects s ON s.id=l.subject_id AND s.scope_type='person' AND s.scope_id=:key
-    JOIN ({history._DIALOGUE}) m ON m.id=l.evidence_id AND m.role='user'
+    JOIN available m ON m.id=l.evidence_id
 """
+
+
+def _proof(row):
+    refs = json.loads(row["proofs"])
+    return dict(evidence=row["proof"], **({"evidence_refs": refs} if len(refs) > 1 else {}))
 
 
 def visible(conn, params, where, **bindings):
@@ -41,7 +54,7 @@ def for_sources(conn, params, ids):
                        ids=json.dumps(list(ids))):
         result.setdefault(row["id"], []).append({
             "subject_ref": f"s:{row['sid']}", "name": row["subject_name"],
-            "evidence": f"msg:{row['evidence_id']}",
+            **_proof(row),
         })
     return result
 
@@ -49,12 +62,15 @@ def for_sources(conn, params, ids):
 def _paths(roots, edges):
     # An edge is a route to the actual attachment, never a new identification.
     paths = dict.fromkeys(roots)
-    for edge in edges:
+    # If several paths point at one original, prefer direct evidence over inference.
+    for edge in sorted(edges, key=lambda e: e["basis"] == "inferred"):
         src, dst = edge["src"], edge["dst"]
         other = dst if src in roots else src
         if other not in paths:
             paths[other] = {"from": f"s:{src}", "aspect": edge["aspect"],
                             "to": f"s:{dst}", "memory_ref": edge["ref"]}
+            if edge["basis"] == "inferred":
+                paths[other]["basis"] = "inferred"
     return paths
 
 
@@ -97,7 +113,7 @@ def for_subject(conn, params, sid, *, offset=0, limit=8):
     for row in rows[:limit]:
         via = paths[row["sid"]]
         item = dict(history.file_header(row), subject_ref=f"s:{row['sid']}",
-                    subject_name=row["subject_name"], evidence=f"msg:{row['evidence_id']}",
+                    subject_name=row["subject_name"], **_proof(row),
                     match="related" if via else "direct")
         if via:
             item["via"] = via
@@ -201,7 +217,7 @@ def review_prompt(files, turns):
     return "\n【可辨认的部分资料，未核实内容】\n" + "\n".join(lines)
 
 
-def apply_review(conn, owner, batch, files, objects, changes, *, evidence_by_turn):
+def apply_review(conn, owner, batch, files, objects, changes, *, evidence_by_turn, observations):
     """One atomic set per identification. A failed correction keeps the old link."""
     if not changes:
         return 0, 0
@@ -211,31 +227,28 @@ def apply_review(conn, owner, batch, files, objects, changes, *, evidence_by_tur
     applied = rejected = 0
     for change in changes:
         try:
-            if not isinstance(change, dict) or change.get("evidence") != ["person"]:
-                raise ValueError("identification requires a person statement")
-            evidence = resolve_evidence(change, evidence_by_turn=evidence_by_turn)
-            statement = quoted_source(evidence, statements, change.get("quote"))
-            if statement is None:
-                raise ValueError("identification requires a unique quote in the selected turns")
+            if not isinstance(change, dict) or not change.get("evidence"):
+                raise ValueError("missing link evidence")
+            proof = link_evidence(change, statements, observations, evidence_by_turn)
+            if not proof:
+                raise ValueError("unresolvable evidence")
             with subjects.writing(conn):
                 params = history.access(conn, batch["person_id"], batch["session_id"], "",
                                         expected_owner=owner.key)
-                applied += _identify(conn, params, owner, change, files, allowed, int(statement[1]))
+                applied += _identify(conn, params, owner, change, files, allowed, proof)
         except ValueError:
             rejected += 1
     return applied, rejected
 
 
-def _identify(conn, params, owner, change, files, allowed, mid):
+def _identify(conn, params, owner, change, files, allowed, proof):
+    mid = proof[0]
     refs = change.get("sources")
     if (not isinstance(refs, list) or not refs or len(refs) > len(files)
             or any(not isinstance(ref, str) or ref not in files for ref in refs)):
         raise ValueError("missing material")
-    row = conn.execute(history._DIALOGUE + """
-        AND m.session_id=:current AND m.role='user' AND m.user_id=:person AND m.id=:mid
-    """, dict(params, mid=mid)).fetchone()
-    if not row or change["quote"].strip() not in history.visible_message_text(row["content"], "user"):
-        raise ValueError("statement no longer visible")
+    if not subjects.visible_link_evidence(conn, owner, proof):
+        raise ValueError("source no longer visible")
     ids = [int(ref[7:]) for ref in dict.fromkeys(refs)]
     found = conn.execute(history._FILES + " AND f.id IN (SELECT value FROM json_each(:ids))",
                          dict(params, ids=json.dumps(ids)))
@@ -267,22 +280,21 @@ def _identify(conn, params, owner, change, files, allowed, mid):
         if prior:
             previous = next(s for s in files[f"source:{fid}"]["subjects"] if s["subject_ref"] == prior)
             old = visible(conn, params, "f.id=:fid AND s.id=:old", fid=fid, old=int(prior[2:])).fetchone()
-            if (not old or previous["evidence"] != f"msg:{old['evidence_id']}"
-                    or old["evidence_id"] >= mid):
+            if not old or previous["evidence"] != old["proof"]:
                 raise ValueError("stale correction")
             conn.execute("""
-                UPDATE source_subjects SET retired_at=?,retired_by=?
+                UPDATE source_subjects SET retired_at=?,retired_by=?,retired_evidence_ids=?
                 WHERE source_id=? AND subject_id=? AND retired_at IS NULL
-            """, (stamp, mid, fid, old["sid"]))
+            """, (stamp, mid, json.dumps(proof), fid, old["sid"]))
             changed += 1
         if op != "unbind":
             if conn.execute("""
                 SELECT 1 FROM source_subjects WHERE source_id=? AND subject_id=?
-                  AND (evidence_id>=? OR retired_by>=?) AND retired_at IS NOT NULL
-            """, (fid, sid, mid, mid)).fetchone():
+                  AND evidence_id=? AND retired_at IS NOT NULL
+            """, (fid, sid, mid)).fetchone():
                 raise ValueError("cannot replay an obsolete identification")
             changed += conn.execute("""
-                INSERT OR IGNORE INTO source_subjects(source_id,subject_id,evidence_id,created_at)
-                VALUES (?,?,?,?)
-            """, (fid, sid, mid, stamp)).rowcount
+                INSERT OR IGNORE INTO source_subjects(source_id,subject_id,evidence_id,evidence_ids,created_at)
+                VALUES (?,?,?,?,?)
+            """, (fid, sid, mid, json.dumps(proof), stamp)).rowcount
     return changed

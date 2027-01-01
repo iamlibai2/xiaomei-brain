@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
-from .evidence import episode_sources, evidence_time, person_evidence_time
+from .evidence import episode_sources, inference_backed_refs
 from .scope import MemoryScope
 from . import subjects
 
@@ -41,7 +41,9 @@ class Meaning:
         subject, aspect = raw.get("subject"), raw.get("aspect")
         if not all(isinstance(v, str) and v.strip() for v in (subject, aspect)):
             raise ValueError("a belief needs a subject and aspect")
-        state = raw.get("state") or "current"
+        # Do not turn an unspecified inference into a traversable relationship.
+        state = raw.get("state") or (
+            "pending" if basis == "inferred" and raw.get("related_subject") else "current")
         if state not in ("current", "pending"):
             raise ValueError("invalid belief state")
         ref = raw.get("subject_id") or ""
@@ -101,6 +103,7 @@ def ensure_evolution_schema(conn: sqlite3.Connection, table: str) -> None:
         ("memory_uid", "TEXT"), ("nature", "TEXT"), ("basis", "TEXT"),
         ("subject", "TEXT"), ("aspect", "TEXT"), ("state", "TEXT"),
         ("valid_from", "REAL"), ("valid_until", "REAL"),
+        ("evidence_time", "REAL"), ("evidence_time_end", "REAL"),
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
@@ -153,10 +156,12 @@ def reject_replay(conn, owner: MemoryScope, meaning: Meaning, content: str,
         rows = conn.execute(f"""
             SELECT m.id, m.memory_uid FROM memory_evidence_links e JOIN {table} m ON m.id=e.memory_id
             WHERE e.memory_layer=? AND e.evidence_type=? AND e.evidence_id=?
-              AND m.scope_type=? AND m.scope_id=? AND m.nature=? AND m.content=?
-              AND m.subject IS ? AND m.aspect IS ? AND m.basis IS ? {status}
-        """, (layer, *evidence[0], *owner, meaning.nature, content, meaning.subject,
-              meaning.aspect, meaning.basis))
+              AND m.scope_type=? AND m.scope_id=? AND m.nature=?
+              AND (m.content=? OR (? AND m.status='historical'))
+              AND m.subject IS ? AND m.aspect IS ? AND m.basis IS ?
+              AND (m.nature!='belief' OR m.state=? OR m.status!='active') {status}
+        """, (layer, *evidence[0], *owner, meaning.nature, content, bool(meaning.related_subject), meaning.subject,
+              meaning.aspect, meaning.basis, meaning.state))
         for mid, uid in rows:
             if not meaning.same_occurrence(conn, owner, uid):
                 continue
@@ -196,51 +201,34 @@ class Revision:
 
 
 def revise_belief(conn: sqlite3.Connection, owner: MemoryScope, new: str,
-                  revisions: tuple[Revision, ...], person_messages: set[str], *,
-                  dream_source: tuple[str, str] | None = None) -> None:
+                  revisions: tuple[Revision, ...], *, dream_source=None) -> None:
     """Apply one judgment in the caller's transaction, or reject all its changes."""
     now = time.time()
     after = _belief(conn, owner, new, now)
-    if owner.kind != "person" or not after or after["basis"] == "inferred":
+    if owner.kind != "person" or not after:
         raise subjects.InvalidBinding("new belief unavailable")
-    if dream_source and dream_source[0] == "tool_result" and after["basis"] == "observed":
-        stamp = evidence_time(conn, owner.id, new, {dream_source[1]}, tool=True)
-    else:
-        stamp = person_evidence_time(conn, owner.id, new, person_messages)
-    if not stamp:
+    # Validate the originals under the write lock, not how the reviewer read them.
+    if not inference_backed_refs(conn, owner, [new], now):
         raise subjects.InvalidBinding("no authorized evidence for revision")
     for revision in revisions:
         old, relation = revision.old, revision.relation
         if relation not in ("supersedes", "corrects", "conflicts"):
             raise subjects.InvalidBinding("invalid change type")
         before = _belief(conn, owner, old, now)
-        if (not before or before["content"] == after["content"]
-                or before["memory_uid"] == after["memory_uid"]):
+        if not before or before["memory_uid"] == after["memory_uid"]:
             raise subjects.InvalidBinding("old belief unavailable or unchanged")
         if not subjects.same_object(conn, owner, before["memory_uid"], after["memory_uid"]):
             raise subjects.InvalidBinding("different primary subjects")
-        if (subjects.name_key(before["aspect"]) != subjects.name_key(after["aspect"])
-                and not (isinstance(revision.same_aspect_reason, str)
-                         and revision.same_aspect_reason.strip())):
-            raise subjects.InvalidBinding("different aspects without equivalence explanation")
-        # Experiment: a previously unknown value may resolve to a concrete object.
-        # if bool(subjects.endpoints(conn, before["memory_uid"])[1]) != bool(
-        #         subjects.endpoints(conn, after["memory_uid"])[1]):
-        #     raise subjects.InvalidBinding("relationship and scalar are not interchangeable")
-        previous = before["event_time_end"] or before["event_time"] or before["created_at"]
-        reason = revision.reason.strip() if isinstance(revision.reason, str) else ""
-        # A reinterpretation changes what we know now, not when the event occurred.
-        # Only a fresh version grounded in the very same direct source qualifies.
-        if stamp <= previous:
-            if not (dream_source and relation == "corrects" and reason
-                    and stamp == previous and len(revisions) == 1
-                    and [tuple(r) for r in episode_sources(conn, owner, old)] == [dream_source]):
-                raise subjects.InvalidBinding("revision needs newer evidence")
-            effective_at = now
-            conn.execute("UPDATE memories0 SET valid_from=?,valid_until=? WHERE memory_uid=?",
-                         (now, before["valid_until"], after["memory_uid"]))
-        else:
-            effective_at = max(stamp, after["since"], before["since"])
+        reason = revision.reason or revision.same_aspect_reason
+        reason = reason.strip() if isinstance(reason, str) else ""
+        # A new interpretation takes effect at formation, not at the source date.
+        effective_at = after["since"] if after["since"] > before["since"] else now
+        # Keep the separate dream contract for rereading a single original.
+        if dream_source and [tuple(r) for r in episode_sources(conn, owner, old)] == [dream_source]:
+            if relation != "corrects" or not reason or len(revisions) != 1:
+                raise subjects.InvalidBinding("dream correction needs a reason and one original")
+            conn.execute("UPDATE memories0 SET valid_until=? WHERE memory_uid=?",
+                         (before["valid_until"], after["memory_uid"]))
         linked = conn.execute(
             """INSERT OR IGNORE INTO memory_links(source_uid,target_uid,relation,created_at,reason)
                VALUES (?,?,?,?,?)""", (after["memory_uid"], before["memory_uid"], relation, now,
@@ -274,11 +262,11 @@ def correct_episode(conn, owner: MemoryScope, new_id: int, revision: Revision) -
         raise subjects.InvalidBinding("episode changed during review")
 
     def primary(ref):
-        return [tuple(r) for r in episode_sources(conn, owner, ref) if r[0] != "context_message"]
+        return {tuple(r) for r in episode_sources(conn, owner, ref) if r[0] != "context_message"}
 
     before = primary(old)
-    if len(before) != 1 or before[0][0] != "message" or primary(new) != before:
-        raise subjects.InvalidBinding("correction must keep the same original statement")
+    if not before or primary(new) != before:
+        raise subjects.InvalidBinding("correction must keep the original evidence")
     table = "memories0" if old.startswith("m0:") else "memories"
     conn.execute("""INSERT INTO memory_links(source_uid,target_uid,relation,created_at)
                     VALUES (?,?,'corrects',?)""", (uids[new], uids[old], now))

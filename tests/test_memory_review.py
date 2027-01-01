@@ -134,7 +134,7 @@ def test_review_keeps_person_statements_separate_from_own_doubts(tmp_path):
          "evidence_turn_ids":["T1"],"evidence":["person"]},
         {"nature":"belief","basis":"stated","subject":"春展","aspect":"是否计入总数",
          "state":"pending","content":"新增名额是否计入总数待定。",
-         "evidence_turn_ids":["T1"],"evidence":["person","agent"]},
+         "evidence_turn_ids":["T1"],"evidence":["agent"]},
         {"nature":"belief","basis":"stated","subject":"春展","aspect":"费用",
          "state":"pending","content":"春展的场地费未定。","quote":"场地费还没定",
          "evidence_turn_ids":["T2"],"evidence":["person"]},
@@ -236,7 +236,7 @@ def test_three_turn_review_is_scoped_and_links_exact_evidence(tmp_path):
     assert checkpoint_b["last_message_id"] == 0
 
 
-def test_review_uses_source_message_time_as_memory_event_range(tmp_path):
+def test_review_uses_source_message_time_as_evidence_range(tmp_path):
     response = """{
       "actions": [{
         "operation": "ADD",
@@ -277,8 +277,9 @@ def test_review_uses_source_message_time_as_memory_event_range(tmp_path):
     reviewer.review_next(person_id="person-a", session_id="session-a", user_name="博士")
 
     memory = short_term.list_active()[0]
-    assert memory["event_time"] == datetime(2026, 8, 17, 16, 12, 40).timestamp()
-    assert memory["event_time_end"] == datetime(2026, 8, 17, 16, 14, 25).timestamp()
+    assert memory["event_time"] is None and memory["event_time_end"] is None
+    assert memory["evidence_time"] == datetime(2026, 8, 17, 16, 12, 40).timestamp()
+    assert memory["evidence_time_end"] == datetime(2026, 8, 17, 16, 14, 25).timestamp()
     prompt = llm.calls[0]["messages"][0]["content"]
     assert "2026-08-17 16:12:40" in prompt
     assert "2026-08-17 16:14:25" in prompt

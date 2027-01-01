@@ -67,7 +67,7 @@ def record_download(conn, mid, session_id, user_id, metadata, call, stamp, downl
 
 
 def initialize(conn: sqlite3.Connection) -> None:
-    from .subjects import ensure_identities
+    from .subjects import ensure_identities, ensure_link_evidence
 
     ensure_identities(conn)
     conn.executescript("""
@@ -121,6 +121,7 @@ def initialize(conn: sqlite3.Connection) -> None:
                 SELECT 1 FROM source_files f WHERE f.artifact_row=a.id AND f.received_at=a.updated_at
             );
     """)
+    ensure_link_evidence(conn, "source_subjects")
 
 
 def root_for(db_path: Path) -> Path:

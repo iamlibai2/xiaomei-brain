@@ -10,7 +10,7 @@ from typing import Any
 
 from .models import FormationResult, MemoryCandidate
 from .policies import ready_for_consolidation
-from ..evidence import artifact_snapshot_name, memory_ref, person_evidence_time, quoted_source, resolve_evidence
+from ..evidence import artifact_snapshot_name, memory_ref, quoted_source, resolve_evidence, review_premises
 from .. import subjects
 from ..evolution import Meaning, Revision, link_support
 from ..recall import reply_only
@@ -29,6 +29,21 @@ def _valid_until(day: str) -> float:
         return datetime.combine(until + timedelta(days=1), datetime.min.time()).timestamp()
     except (TypeError, ValueError, OverflowError, OSError):
         raise subjects.InvalidBinding("unverified validity date") from None
+
+
+def _event_range(raw):
+    """Read only explicit ISO dates/times. No fallback from conversation timestamps."""
+    if not raw.get("event_time"):
+        return None, None
+    try:
+        start = datetime.fromisoformat(raw["event_time"]).timestamp()
+        end = datetime.fromisoformat(raw.get("event_time_end") or raw["event_time"]).timestamp()
+        if end >= start:
+            return start, end
+    except (ValueError, TypeError, OSError, OverflowError):
+        pass
+    logger.warning("[MemoryFormation] invalid event date, left unknown")
+    return None, None
 
 
 class MemoryFormationService:
@@ -62,6 +77,7 @@ class MemoryFormationService:
         prior_sources: dict[str, dict] | None = None,
         review_messages: list[dict] | None = None,
         review_counts: dict[str, int] | None = None,
+        observations: dict[tuple[str, str], str] | None = None,
         embedder: Any = None,
     ) -> list[FormationResult]:
         if not isinstance(actions, list):
@@ -108,15 +124,17 @@ class MemoryFormationService:
                     messages.append(message)
         person_text = {("message", str(m["id"])): m["content"] or ""
                        for m in messages if m["role"] == "user"}
-        # The dream reader resolves scoped document excerpts, never free model text.
-        documents = {("tool_result", str(m["id"])): m["content"] or ""
-                     for m in messages if source == "dream_review" and m["role"] == "tool"}
+        documents = dict(observations or {})
+        if source == "dream_review":
+            documents.update({("tool_result", str(m["id"])): m["content"] or ""
+                              for m in messages if m["role"] == "tool"})
+        link_sources = dict(evidence_by_turn=evidence_by_turn, observations=documents)
         # Independent aliases may be the only information in a turn. Resolve them
         # before claims so a new name and its alias refer to the same identity.
         deferred = []
         for link in links:
             if isinstance(link, dict) and "subject_id" not in link and "subject" in link:
-                ok = subjects.review_link(self.short_term._get_conn(), owner, link, {}, messages)
+                ok = subjects.review_link(self.short_term._get_conn(), owner, link, {}, messages, **link_sources)
                 if review_counts is not None:
                     review_counts["updated" if ok else "rejected"] += 1
             else:
@@ -158,63 +176,60 @@ class MemoryFormationService:
             if edge:
                 rejected_edges[index] = "invalid turn or quote"
             action_session = session_id
+            inherited = ()
             if "prior_event" in raw:
                 prior_ref = raw["prior_event"]
                 prior = (prior_sources or {}).get(prior_ref) if isinstance(prior_ref, str) else None
-                quote = raw.get("quote")
-                if edge:
-                    rejected_edges[index] = "unverified or obsolete historical relation"
-                if (not edge or not prior or raw.get("operation", "ADD") != "ADD"
-                        or raw.get("type", "ADD") != "ADD" or raw.get("state", "current") != "current"
-                        or raw.get("basis") != "stated" or raw.get("evidence") != ["person"]
-                        or not isinstance(quote, str) or not quote.strip()
-                        or quote.strip() not in prior["content"]
-                        or revisions.get(key) or any(raw.get(k) for k in (
-                            "evidence_turn_ids", "context_quote", "corrects", "supersedes", "conflicts"))
-                        or not subjects.missing_relation(self.short_term._get_conn(), owner, raw,
-                                                         prior["created_at"])):
+                if (not prior or raw.get("nature") != "belief" or raw.get("evidence") != ["person"]
+                        or "evidence_turn_ids" in raw or "context_quote" in raw):
                     continue
                 action_session = prior["session_id"]
                 evidence = (("message", str(prior["id"])),)
                 person_text[evidence[0]] = prior["content"]
                 raw = dict(raw, supported_by=[prior_ref])
             else:
-                evidence = resolve_evidence(
-                    raw, evidence_by_turn=evidence_by_turn, sources=sources,
-                )
+                selectors = raw.get("evidence")
+                if selectors is not None and not isinstance(selectors, list):
+                    continue
+                historical = [s for s in selectors or ()
+                              if isinstance(s, str) and s.startswith(("m0:", "m1:"))]
+                selected = raw
+                if historical:
+                    if source != "turn_batch_review" or raw.get("nature") != "belief":
+                        continue
+                    inherited = review_premises(
+                        self.short_term._get_conn(), owner, historical, review_candidates or {},
+                    )
+                    if not inherited:
+                        continue
+                    selected = dict(raw, evidence=[s for s in selectors if s not in historical])
+                evidence = resolve_evidence(selected, evidence_by_turn=evidence_by_turn, sources=sources)
+                if inherited and not evidence and (selected["evidence"] or selected.get("evidence_turn_ids")):
+                    continue
             if "quote" in raw:
-                texts = documents if documents else person_text
+                # A quote identifies one source. It must not erase other selected premises.
+                texts = {**person_text, **documents}
                 match = quoted_source(evidence, texts, raw["quote"])
                 if match is None:
                     logger.warning("[MemoryFormation] quote has no unique source")
                     continue
-                evidence = tuple(r for r in evidence if r not in texts or r == match)
-            if raw.get("nature") == "event":
-                selectors = raw.get("evidence")
-                if isinstance(selectors, list) and "person" in selectors and selectors != ["person"]:
-                    continue  # Do not attribute our own interpretation to the speaker.
-                if source == "immediate" and selectors == ["person"]:
-                    if len(evidence) != 1:
-                        continue
-                    original = person_text.get(evidence[0], "").strip()
-                    if not original:
-                        continue
-                    # Keep a grounded summary. Older quote-only replies are still readable.
-                    summary = raw.get("content")
-                    if not isinstance(summary, str) or not summary.strip() or "quote" not in raw:
-                        summary = f"对方原话：「{raw.get('quote', original).strip()}」"
-                    raw = dict(raw, content=summary, structured_value={})
-                elif source == "immediate" and selectors == ["agent"] and raw.get("content"):
-                    raw = dict(raw, content=f"我当时的回复：{raw['content']}")
+                turns = raw.get("evidence_turn_ids")
+                if match in person_text and (raw.get("context_quote") or not isinstance(turns, list) or len(turns) <= 1):
+                    evidence = tuple(r for r in evidence if r not in person_text or r == match)
+            original = [r for r in evidence if r in person_text]
+            if source == "immediate" and raw.get("nature") == "event" and not raw.get("content"):
+                if raw.get("quote") and original:
+                    raw = dict(raw, content=f"对方原话：「{raw['quote'].strip()}」")
             if "context_quote" in raw:
-                if (raw.get("nature") not in ("event", "belief")
-                        or raw.get("evidence") != ["person"] or "quote" not in raw
-                        or len(evidence) != 1 or evidence[0] not in person_text):
+                if raw.get("nature") not in ("event", "belief") or len(original) != 1:
                     continue
-                context = self._antecedent(session_id, evidence[0][1], raw["context_quote"])
+                context = self._antecedent(session_id, original[0][1], raw["context_quote"])
                 if not context:
                     continue
                 evidence += (("context_message", context),)
+            if inherited:
+                original_refs = tuple((kind, mid) for kind, mid, _ in inherited)
+                evidence = tuple(dict.fromkeys(evidence + original_refs))
             if evidence_by_turn is not None and not evidence:
                 logger.warning(
                     "[MemoryFormation] rejected review action without valid evidence turns",
@@ -232,9 +247,13 @@ class MemoryFormationService:
                 if edge:
                     rejected_edges[index] = "invalid relation fields"
                 continue
+            if inherited:
+                times = [stamp for kind, _, stamp in inherited if kind != "context_message"]
+                times.extend(t for t in (candidate.evidence_time, candidate.evidence_time_end) if t is not None)
+                candidate = replace(candidate, evidence_time=min(times), evidence_time_end=max(times))
             if edge:
                 rejected_edges[index] = "unsupported relation evidence"
-            if source == "turn_batch_review" and any(kind == "artifact" for kind, _ in evidence):
+            if source == "turn_batch_review" and evidence and all(kind == "artifact" for kind, _ in evidence):
                 # A snapshot proves only that a particular revision was produced.
                 # Use the stored name, not a free-form claim about sending or receipt.
                 if (len(evidence) != 1 or not candidate.meaning or candidate.meaning.nature != "event"
@@ -246,24 +265,21 @@ class MemoryFormationService:
                 candidate = replace(candidate, content=f"生成产物《{name}》，不代表已经送达。")
             if candidate.meaning and candidate.meaning.nature == "belief":
                 meaning = candidate.meaning
-                original = [r for r in evidence if r in person_text]
                 if source == "turn_batch_review" and raw.get("valid_through") is not None:
                     try:
-                        if not original:
-                            raise subjects.InvalidBinding("missing person evidence")
                         until = _valid_until(raw["valid_through"])
                     except subjects.InvalidBinding as exc:
                         logger.warning("[MemoryFormation] skipped unsupported validity date: %s", exc)
                         continue
                     candidate = replace(candidate, valid_until=until)
-                if meaning.related_subject:
-                    stated = (meaning.basis == "stated" and len(original) == 1
-                              and self._has_relation_evidence(raw, owner, original[0][1], allowed_support_refs))
-                    observed = (meaning.basis == "observed" and "quote" in raw
-                                and len(evidence) == 1 and evidence[0] in documents)
-                    if owner.kind != "person" or not (stated or observed):
-                        logger.warning("[MemoryFormation] relation needs direct evidence")
-                        continue
+                # The reviewer decides whether these premises imply a relationship.
+                # A "stated" attribution still needs a real speaker; a reply alone
+                # cannot turn into an external fact, regardless of its label.
+                if evidence_by_turn is not None and (
+                    not original and (meaning.basis == "stated" or
+                                      (not inherited and not any(r in documents for r in evidence)))
+                ):
+                    continue
                 if len(original) == 1:
                     candidate = replace(candidate, meaning=replace(
                         meaning, evidence_id=int(original[0][1])))
@@ -286,13 +302,9 @@ class MemoryFormationService:
                         candidate.operation,
                     )
                     continue
-                if not self._target_is_related(
-                    candidate,
-                    target_memory_id,
-                    embedder=embedder,
-                ):
+                if not self._valid_target(candidate, target_memory_id):
                     logger.warning(
-                        "[MemoryFormation] rejected unrelated target #%s for %s",
+                        "[MemoryFormation] rejected invalid target #%s for %s",
                         target_memory_id,
                         candidate.operation,
                     )
@@ -302,7 +314,7 @@ class MemoryFormationService:
                 updates = self._revisions(linked, local, review_candidates)
                 episode = candidate.meaning and candidate.meaning.nature == "event"
                 if source == "turn_batch_review":
-                    updates += self._inline_revisions(raw, review_candidates, evidence)
+                    updates += self._inline_revisions(raw, review_candidates)
                 if episode and updates and (linked or source != "turn_batch_review"):
                     raise subjects.InvalidBinding("episode corrections must cite the original inline")
                 if updates and ((linked and ids[key] != 1) or not candidate.meaning
@@ -346,7 +358,7 @@ class MemoryFormationService:
             available = {**(review_candidates or {}), **local}
             for link in deferred:
                 ok = subjects.review_link(self.short_term._get_conn(), owner, link, available, messages,
-                                          review_subject_ids=review_subject_ids)
+                                          review_subject_ids=review_subject_ids, **link_sources)
                 if review_counts is not None:
                     review_counts["updated" if ok else "rejected"] += 1
         return results
@@ -363,21 +375,8 @@ class MemoryFormationService:
             LIMIT 2""", (session_id, message_id, quote.strip())).fetchall()
         return str(rows[0][0]) if len(rows) == 1 else None
 
-    def _has_relation_evidence(self, raw, owner, message_id, events):
-        """Quotes are already verified. Otherwise require an episode from the same message."""
-        if "quote" in raw:
-            return True
-        refs = raw.get("supported_by")
-        if not events or not isinstance(refs, list):
-            return False
-        return any(
-            isinstance(ref, str) and ref in events
-            and person_evidence_time(self.short_term._get_conn(), owner.id, ref, {message_id}) is not None
-            for ref in refs
-        )
-
     @staticmethod
-    def _inline_revisions(raw, candidates, evidence):
+    def _inline_revisions(raw, candidates):
         """An ADD can cite existing claims directly, without a generated local id."""
         if raw.get("nature") == "event" and (raw.get("supersedes") or raw.get("conflicts")):
             raise subjects.InvalidBinding("later facts cannot replace an episode")
@@ -386,11 +385,9 @@ class MemoryFormationService:
             if not isinstance(refs, list) or len(refs) != 1 or not isinstance(refs[0], str):
                 raise subjects.InvalidBinding("expected one corrected episode")
             old = (candidates or {}).get(refs[0], {})
-            if (old.get("nature") != "event" or not old.get("review_source")
-                    or [mid for kind, mid in evidence if kind == "message"] != [old["review_source"]]
-                    or (raw.get("evidence") == ["person"] and "quote" not in raw)):
-                raise subjects.InvalidBinding("episode correction must cite the same reviewed message")
-            return (Revision(refs[0], "corrects"),)
+            if old.get("nature") != "event" or not old.get("review_source"):
+                raise subjects.InvalidBinding("episode correction must cite a reviewed event")
+            return (Revision(refs[0], "corrects", reason=raw.get("reason", "")),)
         result = []
         for relation in ("corrects", "supersedes", "conflicts"):
             refs = raw.get(relation, [])
@@ -401,7 +398,7 @@ class MemoryFormationService:
                         or not ref[3:].isdecimal() or candidates is None
                         or candidates.get(ref, {}).get("nature") != "belief"):
                     raise subjects.InvalidBinding("not an exposed prior belief")
-                result.append(Revision(ref, relation, raw.get("same_aspect_reason", "")))
+                result.append(Revision(ref, relation, raw.get("same_aspect_reason", ""), raw.get("reason", "")))
         return tuple(result)
 
     @staticmethod
@@ -484,21 +481,10 @@ class MemoryFormationService:
         corrected = {raw["corrects"][0]: memory_ref(result.memory_id, short=True)
                      for raw, result in accepted if raw.get("nature") == "event"
                      and result.operation == "UPDATE" and raw.get("corrects")}
-        events = [raw for raw, _ in accepted if raw.get("nature") == "event"
-                  and isinstance(raw.get("quote"), str) and raw["quote"].strip()]
         for raw, result in accepted:
             refs = raw.get("supported_by")
             if raw.get("nature") != "belief":
                 continue
-            # Only infer support for one verified, enclosing person quote.
-            # Sharing a Turn alone says nothing about the relationship.
-            quote = raw.get("quote")
-            if (refs is None and allowed_refs is None and raw.get("evidence") == ["person"]
-                    and isinstance(quote, str) and quote.strip()):
-                matches = [e for e in events if e.get("evidence") == ["person"]
-                           and quote.strip() in e["quote"]]
-                if len(matches) == 1:
-                    refs = [matches[0].get("id")]
             if not isinstance(refs, list):
                 continue
             belief = memory_ref(result.memory_id, short=result.layer == "short_term")
@@ -536,6 +522,8 @@ class MemoryFormationService:
                 confidence=candidate.confidence,
                 event_time=candidate.event_time,
                 event_time_end=candidate.event_time_end,
+                evidence_time=candidate.evidence_time,
+                evidence_time_end=candidate.evidence_time_end,
                 valid_until=candidate.valid_until,
                 meaning=candidate.meaning,
                 evidence_refs=candidate.evidence_refs,
@@ -562,6 +550,9 @@ class MemoryFormationService:
             formation_source=source,
             event_time=candidate.event_time,
             event_time_end=candidate.event_time_end,
+            evidence_time=candidate.evidence_time,
+            evidence_time_end=candidate.evidence_time_end,
+            specified_scores=candidate.specified_scores,
             valid_until=candidate.valid_until,
         )
         short_id = self.short_term.apply_action(
@@ -680,6 +671,8 @@ class MemoryFormationService:
                         confidence=float(item.get("confidence", 0.7)),
                         event_time=item.get("event_time"),
                         event_time_end=item.get("event_time_end"),
+                        evidence_time=item.get("evidence_time"),
+                        evidence_time_end=item.get("evidence_time_end"),
                         meaning=meaning,
                         memory_uid=item["memory_uid"],
                         valid_from=item["valid_from"],
@@ -750,16 +743,16 @@ class MemoryFormationService:
         if meaning and (not raw.get("evidence") or not evidence_refs):
             return None
         if meaning and meaning.nature == "belief":
-            # A reply can document our own words, but cannot independently
-            # establish an external fact, calculation or observation.
-            selectors = raw["evidence"]
-            if all(ref == "agent" for ref in selectors):
+            selectors = [s.split("/", 1)[-1] for s in raw["evidence"]]
+            if not any(s == "person" or s.startswith(("m0:", "m1:"))
+                       or s.partition(":")[0] == "tool_result" for s in selectors):
                 return None
             if meaning.basis == "stated" and "person" not in selectors:
                 return None
             if meaning.basis == "inferred" and source != "turn_batch_review":
                 return None
-        event_time, event_time_end = self._evidence_time_range(evidence_refs, session_id)
+        evidence_time, evidence_end = self._evidence_time_range(evidence_refs, session_id)
+        event_time, event_time_end = _event_range(raw)
         return MemoryCandidate(
             content=content,
             operation=operation,
@@ -776,6 +769,9 @@ class MemoryFormationService:
             evidence_refs=evidence_refs,
             event_time=event_time,
             event_time_end=event_time_end,
+            evidence_time=evidence_time,
+            evidence_time_end=evidence_end,
+            specified_scores=frozenset(raw.keys() & {"confidence", "importance", "emotion_intensity"}),
         )
 
     @staticmethod
@@ -788,13 +784,7 @@ class MemoryFormationService:
         except (TypeError, ValueError):
             return None
 
-    def _target_is_related(
-        self,
-        candidate: MemoryCandidate,
-        target_memory_id: int,
-        *,
-        embedder: Any = None,
-    ) -> bool:
+    def _valid_target(self, candidate: MemoryCandidate, target_memory_id: int) -> bool:
         existing = self.short_term.get_active(target_memory_id)
         if not existing:
             return False
@@ -816,26 +806,7 @@ class MemoryFormationService:
                         self.short_term._get_conn(), MemoryScope(candidate.scope_type, candidate.scope_id),
                         existing["memory_uid"])):
                 return False
-            return self.short_term.normalize_content(candidate.content) == existing["normalized_content"]
-        if candidate.operation == "DELETE":
-            return True
-        old_content = str(existing.get("content") or "")
-        if candidate.operation == "REINFORCE" and not candidate.content.strip():
-            return True
-        try:
-            if callable(embedder):
-                vectors = embedder([old_content, candidate.content])
-                if len(vectors) == 2:
-                    score = self.short_term._cosine_similarity(vectors[0], vectors[1])
-                    threshold = 0.68 if candidate.operation == "REINFORCE" else 0.42
-                    return score >= threshold
-        except Exception:
-            pass
-        old_chars = set(self.short_term.normalize_content(old_content))
-        new_chars = set(self.short_term.normalize_content(candidate.content))
-        lexical = len(old_chars & new_chars) / max(1, len(old_chars | new_chars))
-        threshold = 0.35 if candidate.operation == "REINFORCE" else 0.18
-        return lexical >= threshold
+        return True
 
     @staticmethod
     def _clamp(value: Any, default: float) -> float:
@@ -849,12 +820,7 @@ class MemoryFormationService:
         evidence_refs: tuple[tuple[str, str], ...],
         session_id: str,
     ) -> tuple[float | None, float | None]:
-        """Derive event time only from trusted sources.
-
-        Model-written dates are deliberately ignored: a memory may summarize
-        several messages, so its factual time is the source range, while
-        ``created_at`` remains the later formation time.
-        """
+        """When the sources were received, not when the underlying event happened."""
         if self.conversation_db is None:
             return None, None
         timestamps: list[float] = []

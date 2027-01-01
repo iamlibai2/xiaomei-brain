@@ -12,7 +12,7 @@ import time as _time
 from xiaomei_brain.memory.recall_trace import observe
 from datetime import datetime
 
-from xiaomei_brain.memory.evidence import memory_ref
+from xiaomei_brain.memory.evidence import format_memory_time as _format_memory_time, memory_ref
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -673,25 +673,6 @@ def _render_observed(si) -> list[str]:
     return lines
 
 
-def _format_memory_time(item: dict, *, include_formation_fallback: bool = True) -> str:
-    """Render factual event time separately from memory formation time."""
-    event_start = item.get("event_time")
-    event_end = item.get("event_time_end")
-    try:
-        if event_start:
-            start = datetime.fromtimestamp(float(event_start)).strftime("%Y-%m-%d %H:%M:%S")
-            if event_end and abs(float(event_end) - float(event_start)) >= 1:
-                end = datetime.fromtimestamp(float(event_end)).strftime("%Y-%m-%d %H:%M:%S")
-                return f"发生于 {start} 至 {end}"
-            return f"发生于 {start}"
-        if include_formation_fallback and item.get("created_at"):
-            formed = datetime.fromtimestamp(float(item["created_at"])).strftime("%Y-%m-%d %H:%M:%S")
-            return f"形成于 {formed}（发生时间未知）"
-    except (TypeError, ValueError, OSError, OverflowError):
-        pass
-    return "发生时间未知"
-
-
 def _memory_ref(mid, *, short: bool = False) -> str:
     """只标注有实际记忆编号的条目，短期和长期记忆的编号可能相同。"""
     ref = memory_ref(mid, short=short)
@@ -700,11 +681,12 @@ def _memory_ref(mid, *, short: bool = False) -> str:
 
 def _memory_groups(items):
     """Keep the existing context sections, but distinguish meaning from legacy tags."""
+    from xiaomei_brain.memory.subjects import needs_verification
+
     groups = {"当前认知": [], "尚待核实": [], "相关说法（对照来源）": [], "联想到的经历": [], "其他记忆": []}
     for item in items:
         if item.get("nature") == "belief":
-            pending = (item.get("disputed") or item.get("state") == "pending"
-                       or item.get("basis") == "inferred")
+            pending = needs_verification(item)
             group = "相关说法（对照来源）" if item.get("compare") else "当前认知"
             groups["尚待核实" if pending else group].append(item)
         elif item.get("nature") == "event":
@@ -725,7 +707,7 @@ def _meaning_label(item):
     if item.get("nature") != "belief":
         return item.get("kind") or ""
     basis = {"stated": "对方告知", "observed": "观察", "calculated": "计算",
-             "inferred": "推测，未经证实"}.get(item.get("basis"), "")
+             "inferred": "推断，非直接确认"}.get(item.get("basis"), "")
     if item.get("disputed"):
         basis += "，说法冲突，不可单方定论"
     subject = item.get("subject")

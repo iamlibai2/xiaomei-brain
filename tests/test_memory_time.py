@@ -78,7 +78,7 @@ def test_internal_narratives_render_newest_first_with_real_time():
     assert "你上一次想了（思考于 2026-08-17 16:12:00）" in rendered
 
 
-def test_existing_memories_backfill_event_time_from_message_evidence(tmp_path):
+def test_existing_memories_backfill_evidence_time_from_message_evidence(tmp_path):
     db_path = tmp_path / "brain.db"
     conversation = ConversationDB(db_path)
     short_term = ShortTermMemoryStore(str(db_path))
@@ -106,11 +106,13 @@ def test_existing_memories_backfill_event_time_from_message_evidence(tmp_path):
         "SELECT event_time FROM memories0 WHERE id = ?", (memory_id,)
     ).fetchone()[0] is None
 
-    short_term._backfill_event_times(conn, table="memories0", layer="short_term")
+    conn.execute("UPDATE memories0 SET event_time=?,event_time_end=? WHERE id=?",
+                 (occurred_at, occurred_at, memory_id))
+    short_term._backfill_evidence_times(conn, table="memories0", layer="short_term")
     conn.commit()
 
     row = conn.execute(
-        "SELECT event_time, event_time_end FROM memories0 WHERE id = ?", (memory_id,)
+        "SELECT event_time, event_time_end, evidence_time, evidence_time_end FROM memories0 WHERE id = ?", (memory_id,)
     ).fetchone()
-    assert row["event_time"] == occurred_at
-    assert row["event_time_end"] == occurred_at
+    assert row["event_time"] is None and row["event_time_end"] is None
+    assert row["evidence_time"] == row["evidence_time_end"] == occurred_at

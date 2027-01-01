@@ -37,7 +37,7 @@ def _section(row, detached, now):
         return "experience"
     if row["nature"] != "belief":
         return "events"
-    if row.get("disputed") or row["state"] != "current" or row["basis"] == "inferred":
+    if row["state"] != "current" or subjects.needs_verification(row):
         return "pending"
     return "current"
 

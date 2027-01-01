@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 from pathlib import PureWindowsPath
+from datetime import datetime
 from typing import Any
 
 from .scope import MemoryScope
@@ -40,13 +41,12 @@ def resolve_evidence(
             not isinstance(t, str) or t not in evidence_by_turn for t in turns
         ):
             return ()
-        if len(turns) != 1 and any(s.startswith(("artifact:", "tool_result:")) for s in (requested or ())):
-            return ()
         sources = {}
-        for turn in turns:
+        for turn in dict.fromkeys(turns):
             for speaker, mid in evidence_by_turn[turn]:
                 kind = speaker.partition(":")[0] if speaker.startswith(("artifact:", "tool_result:")) else "message"
                 sources.setdefault(speaker, []).append((kind, mid))
+                sources.setdefault(f"{turn}/{speaker}", []).append((kind, mid))
     if not sources:
         return ()
     if requested is None:
@@ -57,7 +57,7 @@ def resolve_evidence(
         for selector in requested:
             matches = sources.get(selector, ())
             # A bare output kind is unambiguous only with one candidate.
-            if not matches or (selector not in {"person", "agent"} and len(matches) != 1):
+            if not matches or (selector.rsplit("/", 1)[-1] not in {"person", "agent"} and len(matches) != 1):
                 return ()
             refs.extend(matches)
     return tuple(dict.fromkeys(refs))
@@ -71,6 +71,31 @@ def quoted_source(refs, texts, quote):
     return next(iter(matches)) if len(matches) == 1 else None
 
 
+def link_evidence(raw, statements, observations, evidence_by_turn):
+    """Resolve alias/material links through the same batch handles as memories.
+
+    Legacy aliases have only a quote. New links can name several real sources.
+    Return the original message IDs, with the quoted row as the audit anchor.
+    """
+    texts = {**statements, **observations}
+    if "evidence_turn_ids" in raw or "evidence" in raw:
+        if not raw.get("evidence") or not evidence_by_turn:
+            return ()
+        refs = resolve_evidence(raw, evidence_by_turn=evidence_by_turn)
+        if not refs or any(r not in texts for r in refs):
+            return ()
+    elif "quote" in raw:
+        refs = ()
+    else:
+        return ()
+    if "quote" in raw:
+        match = quoted_source(refs or tuple(statements), texts, raw["quote"])
+        if not match:
+            return ()
+        refs = (match, *refs)
+    return tuple(dict.fromkeys(int(mid) for _, mid in refs))
+
+
 def artifact_snapshot_name(conn: sqlite3.Connection, session_id: str, ref: str) -> str:
     """Return only the filename of the exact artifact revision from this session."""
     row = conn.execute(
@@ -78,6 +103,27 @@ def artifact_snapshot_name(conn: sqlite3.Connection, session_id: str, ref: str) 
         (*json.loads(ref), session_id),
     ).fetchone()
     return PureWindowsPath(str(row[0] or "")).name[:120] if row else ""
+
+
+def format_memory_time(item: dict, *, include_formation_fallback=True) -> str:
+    """Use the same labels in the review, dialogue and explicit recall."""
+    def stamp(value):
+        try:
+            return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError, OSError, OverflowError):
+            return ""
+
+    labels = []
+    for key, label in (("event_time", "发生于"), ("evidence_time", "证据时间")):
+        start = stamp(item.get(key))
+        end = stamp(item.get(key + "_end"))
+        if start:
+            labels.append(f"{label} {start}" + (f" 至 {end}" if end and end != start else ""))
+    if include_formation_fallback and (formed := stamp(item.get("created_at"))):
+        labels.append("形成于 " + formed)
+    if not item.get("event_time") and labels:
+        labels[-1] += "（发生时间未知）"
+    return "；".join(labels) or "发生时间未知"
 
 
 def memory_ref(memory_id: int | str | None, *, short: bool = False) -> str:
@@ -199,15 +245,30 @@ def _sources_for(refs):
     return _SHORT_SOURCES if all(ref.startswith("m0:") for ref in refs) else _SOURCES
 
 
+_STATEMENT = """
+    l.evidence_type='message' AND m.role='user'
+    AND CASE WHEN json_valid(m.metadata)
+        THEN COALESCE(json_extract(m.metadata,'$.status'),'completed')='completed' END
+"""
+_DOCUMENT = """
+    l.evidence_type='tool_result'
+    AND m.tool_name IN ('read_document','history_read','read_workspace_asset')
+    AND CASE WHEN json_valid(m.content) THEN
+        coalesce(json_extract(m.content,'$.error'),'') IN ('',0)
+        AND coalesce(json_extract(m.content,'$.success'),1) <> 0
+        AND (m.tool_name <> 'history_read' OR
+             json_extract(m.content,'$.source') IN ('resource','artifact','attachment'))
+    END
+"""
+
+
 def statement_backed_refs(conn, owner: MemoryScope, refs, cutoff) -> set[str]:
     """Direct, completed statements only, including evidence retained on promotion."""
     if not refs or owner.kind != "person":
         return set()
     rows = conn.execute(f"""
         SELECT DISTINCT l.ref {_sources_for(refs)}
-        AND l.evidence_type='message' AND m.role='user' AND m.created_at<=:cutoff
-        AND CASE WHEN json_valid(m.metadata)
-            THEN COALESCE(json_extract(m.metadata,'$.status'),'completed')='completed' END
+        AND {_STATEMENT} AND m.created_at<=:cutoff
     """, dict(owner=owner.id, group=owner.id.startswith("conversation:"), now=time.time(),
               cutoff=cutoff, refs=json.dumps(list(refs))))
     return {r[0] for r in rows}
@@ -219,17 +280,48 @@ def document_backed_refs(conn, owner: MemoryScope, refs, now) -> set[str]:
         return set()
     rows = conn.execute(f"""
         SELECT DISTINCT l.ref {_sources_for(refs)}
-        AND l.evidence_type='tool_result' AND m.created_at<=:now
-        AND m.tool_name IN ('read_document','history_read','read_workspace_asset')
-        AND CASE WHEN json_valid(m.content) THEN
-            coalesce(json_extract(m.content,'$.error'),'') IN ('',0)
-            AND coalesce(json_extract(m.content,'$.success'),1) <> 0
-            AND (m.tool_name <> 'history_read' OR
-                 json_extract(m.content,'$.source') IN ('resource','artifact','attachment'))
-        END
+        AND {_DOCUMENT} AND m.created_at<=:now
     """, dict(owner=owner.id, group=owner.id.startswith("conversation:"), now=now,
               refs=json.dumps(list(refs))))
     return {r[0] for r in rows}
+
+
+def inference_backed_refs(conn, owner: MemoryScope, refs, now) -> set[str]:
+    """Require all cited premises, not just one surviving message or document."""
+    if not refs or owner.kind != "person":
+        return set()
+    links = _LINK_QUERY.format(records=_SHORT_RECORDS) if all(
+        ref.startswith("m0:") for ref in refs) else _LINKS
+    rows = conn.execute(f"""
+        WITH cited AS ({links}), visible AS (
+            SELECT l.ref,l.link_id,(({_STATEMENT}) OR ({_DOCUMENT})) AS direct
+            FROM cited l {_SOURCE_JOINS}
+            AND COALESCE(m.created_at,a.updated_at)<=:now
+            AND (({_STATEMENT}) OR ({_DOCUMENT}) OR l.evidence_type='context_message'
+                 OR m.role='assistant' OR a.id IS NOT NULL)
+        )
+        SELECT ref FROM visible GROUP BY ref
+        HAVING COUNT(*)=(SELECT COUNT(*) FROM cited WHERE cited.ref=visible.ref)
+           AND MAX(direct)
+    """, dict(owner=owner.id, group=owner.id.startswith("conversation:"), now=now,
+              refs=json.dumps(list(refs))))
+    return {r[0] for r in rows}
+
+
+def review_premises(conn, owner: MemoryScope, refs, candidates):
+    """Resolve shown memories to originals, not another copy of a summary."""
+    if not refs or any(candidates.get(r, {}).get("nature") not in ("event", "belief")
+                       for r in refs):
+        return ()
+    now = time.time()
+    if inference_backed_refs(conn, owner, refs, now) != set(refs):
+        return ()
+    return conn.execute(f"""
+        SELECT DISTINCT l.evidence_type,l.evidence_id,COALESCE(m.created_at,a.updated_at) AS stamp
+        {_sources_for(refs)}
+        ORDER BY stamp,l.evidence_type,l.evidence_id
+    """, dict(owner=owner.id, group=owner.id.startswith("conversation:"), now=now,
+              refs=json.dumps(refs))).fetchall()
 
 
 def shared_messages(conn, owner, refs, now):
@@ -307,23 +399,6 @@ def prior_statements(conn, owner: MemoryScope, refs: list[str], before: int) -> 
     """, dict(owner=owner.id, group=owner.id.startswith("conversation:"), now=time.time(),
               refs=json.dumps(refs), before=before))
     return {r["ref"]: dict(r) for r in rows}
-
-
-def person_evidence_time(conn: sqlite3.Connection, owner: str, ref: str,
-                         message_ids: set[str]) -> float | None:
-    """An update must be grounded in a live, scoped statement in this batch."""
-    return evidence_time(conn, owner, ref, message_ids, tool=False)
-
-
-def evidence_time(conn, owner, ref, message_ids, *, tool):
-    """Resolve the source again inside the version write transaction."""
-    kind, role = ("tool_result", "tool") if tool else ("message", "user")
-    return conn.execute(f"""
-        SELECT MAX(m.created_at) {_SOURCES}
-        AND l.evidence_type=:kind AND m.role=:role
-        AND l.evidence_id IN (SELECT value FROM json_each(:messages))
-    """, dict(owner=owner, group=owner.startswith("conversation:"), now=time.time(), kind=kind, role=role,
-              refs=json.dumps([ref]), messages=json.dumps(sorted(message_ids)))).fetchone()[0]
 
 
 _INTERNAL = re.compile(r"<(think|memory)\b[^>]*>.*?(?:</\1\s*>|\Z)", re.I | re.S)
@@ -603,6 +678,9 @@ def _collect_changes(conn: sqlite3.Connection, params: dict, results: dict) -> N
         if not item["sources"]:
             continue
         item["state"] = row["state"] or "active"
+        if row["basis"] == "inferred":
+            item["basis"] = "inferred"
+            item["note"] = "这是推断；所列原始资料是推断依据，不等于直接确认了结论。"
         if row["nature"] == "event" and row["state"] == "corrected":
             item["note"] = "历史经历，原概括有误，已按当时证据校正。"
         elif row["state"] in ("superseded", "corrected"):

@@ -68,6 +68,27 @@ def case(tmp_path):
             store.close()
 
 
+def test_reading_and_speech_can_identify_an_original_without_claims(case):
+    case.turn("a", "先留存。", b"old")
+    case.review()
+    meta = {"turn_id": "b"}
+    msg = case.db.log("later", "user", "封面就是这次活动。", "alice", metadata=meta)
+    tool = case.db.log("later", "tool", json.dumps({"content": "展期：五月至六月"}),
+                       "alice", "read_document", "doc", meta)
+    case.db.log("later", "assistant", "看到了。", "alice", metadata=meta)
+    link = dict(operation="bind", subject="初夏展览", sources=["source:1"],
+                evidence_turn_ids=["T1"], evidence=["tool_result:1", "person"])
+    result, prompt = case.review(link, dict(link, subject="其他", evidence=["tool_result:2"]),
+                                 session="later")
+    assert "展期：五月至六月" in prompt
+    assert result.source_link_changes == 1 and result.rejected == 1 and not result.memory_ids
+    bound, = case.call("history_read", ref="source:1")["subjects"]
+    assert bound["name"] == "初夏展览"
+    assert set(bound["evidence_refs"]) == {f"tool:{tool}", f"msg:{msg}"}
+    case.db._get_conn().execute("UPDATE conversation_sessions SET deleted_at=1 WHERE session_id='later'")
+    assert "subjects" not in case.call("history_read", ref="source:1")
+
+
 def test_late_identification_without_any_memory(case):
     from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
 
@@ -284,3 +305,43 @@ def test_material_path_requires_a_live_relation_and_its_own_evidence(case):
     c.people.delete_session("later", "person", "alice")
     assert not c.call(subject_ref=refs["开幕展"])["messages"]
     assert c.call(subject_ref=refs["东馆"])["messages"][0]["match"] == "direct"
+
+
+def test_inference_routes_are_labelled_and_pending_is_only_a_lead(case):
+    from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
+
+    c = case
+    c.turn("a", "这两张是东馆和西馆的资料。", b"east", b"west")
+    link = dict(operation="bind", **person_quote("东馆和西馆的资料"))
+    c.review(dict(link, subject="东馆", sources=["source:1"]),
+             dict(link, subject="西馆", sources=["source:2"]))
+    text = "开幕展在第一张图里，闭幕展可能在第二张图里。"
+    c.turn("b", text, session="later")
+    relation = dict(nature="belief", basis="inferred", aspect="场地", **person_quote(text))
+    result, _ = c.review(session="later", actions=[
+        dict(relation, subject="开幕展", related_subject="东馆", content="开幕展据此在东馆。", state="current"),
+        dict(relation, subject="闭幕展", related_subject="西馆", content="闭幕展可能在西馆。", state="pending"),
+        dict(relation, subject="另一展览", related_subject="西馆", content="展览场馆未定。"),
+    ])
+    assert result.added == 3 and result.rejected == 0
+    conn = c.db._get_conn()
+    refs = {name: f"s:{sid}" for sid, name in conn.execute("SELECT id,name FROM subjects")}
+    item, = c.call(subject_ref=refs["开幕展"])["messages"]
+    assert item["ref"] == "source:1" and item["subject_ref"] == refs["东馆"]
+    assert item["via"]["basis"] == "inferred" and item["via"]["memory_ref"] == "m0:1"
+    assert not c.call(person="bob", session="bob", subject_ref=refs["开幕展"])["messages"]
+    for name in ("闭幕展", "另一展览"):
+        assert not c.call(subject_ref=refs[name])["messages"]
+    clues = []
+    recent, _ = c.short.complete_window([], [], "开幕展", person_id="alice", session_id="new",
+                                        before_id=100, clues=clues)
+    assert any(r.get("via", {}).get("basis") == "inferred" for r in clues)
+    view = "\n".join(_render_memory_view(SimpleNamespace(memory=SimpleNamespace(
+        short_term_memories=recent, recall_clues=clues))))
+    assert "当前认知" in view and "推断，非直接确认" in view and "尚待核实" not in view
+    current = c.call("memory_search", query="开幕展", subject_ref=refs["开幕展"])
+    assert "当前认知 · 推断" in current and "关系为推断" in current and "source:1" in current
+    pending = c.call("memory_search", query="闭幕展", subject_ref=refs["闭幕展"])
+    assert "尚待核实 · 推断" in pending and "source:2" not in pending
+    c.people.delete_session("later", "person", "alice")
+    assert not c.call(subject_ref=refs["开幕展"])["messages"]

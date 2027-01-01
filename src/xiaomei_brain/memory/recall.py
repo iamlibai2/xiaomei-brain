@@ -279,7 +279,7 @@ def object_order(items: list[dict], ids: list[int], query: str, *, seeds=False) 
     return heads + [m for m in ranked if m["id"] not in head_ids]
 
 
-def _active_edges(conn, owner, ids, now, *, require_statement=False):
+def _active_edges(conn, owner, ids, now, *, require_statement=False, include_inferred=True):
     """Incident edges only: no neighbour contents, recursion or semantic search."""
     if not ids:
         return {}
@@ -304,16 +304,20 @@ def _active_edges(conn, owner, ids, now, *, require_statement=False):
             JOIN subjects s ON s.id=p.subject_id AND s.scope_type=m.scope_type AND s.scope_id=m.scope_id
             JOIN subjects t ON t.id=r.subject_id AND t.scope_type=m.scope_type AND t.scope_id=m.scope_id
             WHERE m.scope_type=:scope AND m.scope_id=:owner AND m.nature='belief'
-              AND m.basis IN ('stated','observed') AND m.state='current' AND m.status='active'
+              AND (m.basis IN ('stated','observed') OR (:infer AND m.basis='inferred'
+                   AND m.belief_level='atomic' AND (m.valid_from IS NULL OR m.valid_from<=:now)))
+              AND m.state='current' AND m.status='active'
               AND (m.valid_until IS NULL OR m.valid_until>:now) {verified}
               AND (NOT :verify OR m.valid_from IS NULL OR m.valid_from<=:now)
             ORDER BY m.created_at DESC,m.id DESC
         """, dict(ids=json.dumps(list(ids)), scope=owner.kind, owner=owner.id, now=now,
-                  verify=require_statement))
+                  verify=require_statement, infer=include_inferred))
         items = [dict(r, ref=evidence.memory_ref(r["id"], short=short)) for r in rows]
         excluded = reply_only(conn, items, short=short)
         observed = {m["ref"]: m["memory_uid"] for m in items if m["basis"] == "observed"}
         backed = {observed[ref] for ref in evidence.document_backed_refs(conn, owner, observed, now)}
+        inferred = {m["ref"]: m["memory_uid"] for m in items if m["basis"] == "inferred"}
+        backed.update(inferred[r] for r in evidence.inference_backed_refs(conn, owner, inferred, now))
         if require_statement:
             stated = {m["ref"]: m["memory_uid"] for m in items if m["basis"] == "stated"}
             backed.update(stated[r] for r in evidence.statement_backed_refs(conn, owner, stated, now))
@@ -326,7 +330,9 @@ def _active_edges(conn, owner, ids, now, *, require_statement=False):
 
 
 def active_relations(conn, owner, ids, now, *, require_statement=False):
-    edges = _active_edges(conn, owner, ids, now, require_statement=require_statement)
+    # Dream2 requests directly evidenced relations only.
+    edges = _active_edges(conn, owner, ids, now, require_statement=require_statement,
+                          include_inferred=not require_statement)
     return _incident(edges, ids)
 
 
@@ -339,8 +345,8 @@ def material_edges(conn, owner, ids, now, *, root_edges=None, linked=None):
                   and (e["valid_from"] is None or e["valid_from"] <= now)]
     stated = [e["ref"] for e in candidates if e["basis"] == "stated"]
     backed = evidence.statement_backed_refs(conn, owner, stated, now)
-    # Observations have already passed document_backed_refs in _active_edges.
-    return [e for e in candidates if e["basis"] == "observed" or e["ref"] in backed]
+    # Observation and inference evidence was checked in _active_edges.
+    return [e for e in candidates if e["basis"] != "stated" or e["ref"] in backed]
 
 
 def _incident(edges, ids):
@@ -826,7 +832,9 @@ def clue_lines(clues, *, budget, omitted=(), shown=None):
             note(m)
             continue
         ref = evidence.memory_ref(m["id"], short=m["memory_layer"] == "short_term")
-        state = "待核实" if m.get("disputed") or m["state"] == "pending" or m["basis"] == "inferred" else "相关认知"
+        state = "待核实" if subjects.needs_verification(m) else "相关认知"
+        if m.get("basis") == "inferred":
+            state += " · 推断"
         line = (f'- [{ref}] {subjects.label(m)} · {m["aspect"]}（{state}；'
                 f'{m["discovered_via"]} {m["origin_ref"]}）{m["content"]}')
         if not add((header + "\n" if header else "") + line):
@@ -841,6 +849,8 @@ def clue_lines(clues, *, budget, omitted=(), shown=None):
             via = row.get("via")
             route = (f'经 {via["from"]} —{via["aspect"]}→ {via["to"]} [{via["memory_ref"]}]'
                      if via else "直接关联")
+            if via and via.get("basis") == "inferred":
+                route += "，关系为推断"
             add(f'资料线索（{route}，非内容核实）{sid} {row["name"]}：'
                 f'{"、".join(row["sources"])}。history_read 重读，history_search(subject_ref="{sid}") 查更多。')
     heading = "【未展开，归属需核实】memory_search 传 subject_ref：\n"

@@ -29,7 +29,8 @@ def create_history_search_tool(agent: Any) -> Tool:
         name="history_search",
         description=(
             "回查过去的对话原文和附件，不需要记忆编号。也可按 kind 找文件、工具结果或投递记录。"
-            "只传 subject_ref 分页找资料，先列直接关联，再列经一条已确认关系找到的原件。"
+            "只传 subject_ref 分页找资料，先列直接关联，再列经一条当前关系找到的原件。"
+            "via.basis=inferred 表示关系是推断，不是直接确认，可用 memory_evidence 查 via.memory_ref。"
             "subject_ref 是原件实际关联对象，via 是查找路径，不表示原件归属转移或内容已核实。"
             "结果中的 files 列出随附原件，用 history_read 读取文件内容。"
             "私聊查同一人物各会话，群聊只查本群。默认只查人物原话。多词查询任一命中即可，"

@@ -947,14 +947,17 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         if current_version < 6:
             self._migrate_v6(conn)
 
-        if current_version < 9:
+        if current_version < 10:
             ensure_evolution_schema(conn, "memories")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='messages'").fetchone():
+                from .short_term import ShortTermMemoryStore
+                ShortTermMemoryStore._backfill_evidence_times(conn, table="memories", layer="long_term")
         if current_version < 8:
             subjects.ensure_subjects(conn, "memories")
         else:
             subjects.ensure_roles(conn)
-        if current_version < 9:
-            self._set_schema_version("longterm", 9)
+        if current_version < 10:
+            self._set_schema_version("longterm", 10)
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_status ON memories(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_strength ON memories(strength)")
@@ -1060,39 +1063,6 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         }
         if "event_time_end" not in columns:
             conn.execute("ALTER TABLE memories ADD COLUMN event_time_end REAL DEFAULT NULL")
-        evidence_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_evidence_links'"
-        ).fetchone()
-        messages_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
-        ).fetchone()
-        if evidence_table and messages_table:
-            conn.execute(
-                """UPDATE memories
-                   SET event_time = COALESCE(event_time, (
-                           SELECT MIN(msg.created_at)
-                           FROM memory_evidence_links link
-                           JOIN messages msg ON CAST(msg.id AS TEXT) = link.evidence_id
-                           WHERE link.memory_layer = 'long_term'
-                             AND link.memory_id = memories.id
-                             AND link.evidence_type = 'message'
-                       )),
-                       event_time_end = COALESCE(event_time_end, (
-                           SELECT MAX(msg.created_at)
-                           FROM memory_evidence_links link
-                           JOIN messages msg ON CAST(msg.id AS TEXT) = link.evidence_id
-                           WHERE link.memory_layer = 'long_term'
-                             AND link.memory_id = memories.id
-                             AND link.evidence_type = 'message'
-                       ))
-                   WHERE (event_time IS NULL OR event_time_end IS NULL)
-                     AND EXISTS (
-                         SELECT 1 FROM memory_evidence_links link
-                         WHERE link.memory_layer = 'long_term'
-                           AND link.memory_id = memories.id
-                           AND link.evidence_type = 'message'
-                     )"""
-            )
         self._set_schema_version("longterm", 5)
         logger.info("[LongTerm] Schema migrated to v5")
 
@@ -1134,6 +1104,8 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
         valid_from: float | None = None,
         evidence_refs: tuple[tuple[str, str], ...] = (),
         promote_from: dict | None = None,
+        evidence_time: float | None = None,
+        evidence_time_end: float | None = None,
     ) -> int:
         """Store a memory entry. Returns the ID.
 
@@ -1174,9 +1146,14 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
             if meaning and evidence_refs:
                 reject_replay(conn, owner, meaning, content, evidence_refs)
             cur = conn.execute(
-                """INSERT INTO memories (user_id, scope_type, scope_id, content, source, importance, created_at, strength, last_strengthen, scene_tags, event_time, event_time_end, valid_until, type, confidence, skill_domain)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (user_id, *owner, content, source, importance, now, 1.0, now, json.dumps(scene_tags or []), event_time, event_time_end, valid_until, mem_type, confidence, skill_domain),
+                """INSERT INTO memories (user_id, scope_type, scope_id, content, source, importance, created_at,
+                       strength, last_strengthen, scene_tags, event_time, event_time_end, valid_until,
+                       type, confidence, skill_domain, evidence_time, evidence_time_end)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (user_id, *owner, content, source, importance,
+                 promote_from["created_at"] if promote_from is not None else now, 1.0, now,
+                 json.dumps(scene_tags or []), event_time, event_time_end, valid_until,
+                 mem_type, confidence, skill_domain, evidence_time, evidence_time_end),
             )
             memory_id = cur.lastrowid
 
@@ -1184,7 +1161,7 @@ CREATE INDEX IF NOT EXISTS idx_consciousness_stream_trigger ON consciousness_str
                 columns = meaning.columns(memory_uid)
                 conn.execute(
                     """UPDATE memories SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?, belief_level=?,
-                           valid_from=CASE WHEN ?='belief' THEN COALESCE(?, event_time_end, event_time, created_at) END
+                           valid_from=CASE WHEN ?='belief' THEN COALESCE(?, created_at) END
                        WHERE id=?""",
                     (*columns, meaning.nature, valid_from, memory_id),
                 )

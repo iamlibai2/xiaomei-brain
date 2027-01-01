@@ -100,7 +100,8 @@ def test_long_turn_keeps_the_person_separate_from_the_reply_and_outputs(stores):
     service.consolidate_for_dream()
     promoted = long._get_conn().execute("SELECT * FROM memories WHERE scope_id='alice'").fetchone()
     assert _links(db, promoted["id"], "long_term") == {("short_term_memory", str(fact.memory_id))}
-    assert promoted["event_time"] == promoted["event_time_end"] == db.get_message_created_at(original)
+    assert promoted["event_time"] is None and promoted["event_time_end"] is None
+    assert promoted["evidence_time"] == promoted["evidence_time_end"] == db.get_message_created_at(original)
 
 
 def test_missing_ambiguous_or_forged_evidence_never_guesses(stores):

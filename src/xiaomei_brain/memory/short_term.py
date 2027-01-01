@@ -42,6 +42,9 @@ class ShortTermMemoryCandidate:
     meaning: Meaning | None = None
     revisions: tuple[Revision, ...] = ()
     valid_until: float | None = None
+    evidence_time: float | None = None
+    evidence_time_end: float | None = None
+    specified_scores: frozenset[str] | None = None
 
 
 class ShortTermMemoryStore(SQLiteStore):
@@ -156,47 +159,52 @@ class ShortTermMemoryStore(SQLiteStore):
         messages_table = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'"
         ).fetchone()
-        if messages_table:
-            self._backfill_event_times(conn, table="memories0", layer="short_term")
-        longterm_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
-        ).fetchone()
-        if longterm_table:
-            longterm_columns = {
-                str(row["name"])
-                for row in conn.execute("PRAGMA table_info(memories)").fetchall()
-            }
-            if messages_table and {"event_time", "event_time_end"}.issubset(longterm_columns):
-                self._backfill_event_times(conn, table="memories", layer="long_term")
+        if messages_table and self._get_schema_version("short_evidence_time") < 1:
+            self._backfill_evidence_times(conn, table="memories0", layer="short_term")
+            self._set_schema_version("short_evidence_time", 1)
         conn.commit()
 
     @staticmethod
-    def _backfill_event_times(conn: Any, *, table: str, layer: str) -> None:
-        """Backfill old memories from their exact message evidence links."""
-        conn.execute(
-            f"""UPDATE {table}
-                SET event_time = COALESCE(event_time, (
-                        SELECT MIN(msg.created_at)
-                        FROM memory_evidence_links link
-                        JOIN messages msg ON CAST(msg.id AS TEXT) = link.evidence_id
-                        WHERE link.memory_layer = ? AND link.memory_id = {table}.id
-                          AND link.evidence_type = 'message'
-                    )),
-                    event_time_end = COALESCE(event_time_end, (
-                        SELECT MAX(msg.created_at)
-                        FROM memory_evidence_links link
-                        JOIN messages msg ON CAST(msg.id AS TEXT) = link.evidence_id
-                        WHERE link.memory_layer = ? AND link.memory_id = {table}.id
-                          AND link.evidence_type = 'message'
-                    ))
-                WHERE (event_time IS NULL OR event_time_end IS NULL)
-                  AND EXISTS (
-                      SELECT 1 FROM memory_evidence_links link
-                      WHERE link.memory_layer = ? AND link.memory_id = {table}.id
-                        AND link.evidence_type = 'message'
-                  )""",
-            (layer, layer, layer),
-        )
+    def _backfill_evidence_times(conn: Any, *, table: str, layer: str) -> None:
+        """Only timestamps from the cited rows are known. Never parse legacy prose."""
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='memory_evidence_links'").fetchone():
+            return
+        promoted = ""
+        if layer == "long_term" and conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='memories0'"
+        ).fetchone():
+            promoted = """
+                UNION ALL
+                SELECT p.memory_id,e.evidence_type,e.evidence_id
+                FROM memory_evidence_links p
+                JOIN memories0 s ON s.id=p.evidence_id AND s.consolidated_memory_id=p.memory_id
+                JOIN memories m ON m.id=p.memory_id AND m.scope_type=s.scope_type AND m.scope_id=s.scope_id
+                JOIN memory_evidence_links e ON e.memory_layer='short_term' AND e.memory_id=s.id
+                WHERE p.memory_layer='long_term' AND p.evidence_type='short_term_memory'
+                  AND s.status='consolidated'
+            """
+        # Earlier formation copied the exact source interval into event_time.
+        # Move only that machine-generated interval; preserve independently set dates.
+        automatic = ("t.formation_source IN ('immediate','turn_batch_review','dream_review')"
+                     if layer == "short_term" else "t.source IN ('immediate','dream') AND t.memory_uid IS NOT NULL")
+        copied = f"({automatic}) AND t.event_time=stamps.first AND t.event_time_end=stamps.last"
+        conn.execute(f"""
+            WITH links AS (
+                SELECT memory_id,evidence_type,evidence_id
+                FROM memory_evidence_links WHERE memory_layer=?
+                {promoted}
+            ), stamps AS (
+                SELECT e.memory_id, MIN(m.created_at) AS first, MAX(m.created_at) AS last
+                FROM links e JOIN messages m ON m.id=e.evidence_id
+                WHERE e.evidence_type IN ('message','tool_result')
+                GROUP BY e.memory_id
+            )
+            UPDATE {table} AS t
+            SET evidence_time=stamps.first, evidence_time_end=stamps.last,
+                event_time=CASE WHEN {copied} THEN NULL ELSE t.event_time END,
+                event_time_end=CASE WHEN {copied} THEN NULL ELSE t.event_time_end END
+            FROM stamps WHERE t.id=stamps.memory_id AND t.evidence_time IS NULL
+        """, (layer,))
 
     @staticmethod
     def normalize_content(content: str) -> str:
@@ -215,11 +223,10 @@ class ShortTermMemoryStore(SQLiteStore):
                         raise subjects.InvalidBinding("episode correction requires one new reviewed version")
                     correct_episode(conn, owner, memory_id, candidate.revisions[0])
                 else:
+                    dream_source = (candidate.evidence_refs[0] if candidate.formation_source == "dream_review"
+                                    and len(candidate.evidence_refs) == 1 else None)
                     revise_belief(conn, owner, f"m0:{memory_id}", candidate.revisions,
-                                  {mid for kind, mid in candidate.evidence_refs if kind == "message"},
-                                  dream_source=(candidate.evidence_refs[0] if created
-                                                and candidate.formation_source == "dream_review"
-                                                and len(candidate.evidence_refs) == 1 else None))
+                                  dream_source=dream_source)
         if created:
             meaning = candidate.meaning
             content = candidate.content.strip()
@@ -237,7 +244,11 @@ class ShortTermMemoryStore(SQLiteStore):
 
         now = time.time()
         meaning = candidate.meaning
-        if meaning:
+        # An explicit replacement goes through the scoped version check in
+        # this transaction, even if an earlier version had the same wording.
+        replacing = (meaning and meaning.nature == "belief"
+                     and any(r.relation in ("corrects", "supersedes") for r in candidate.revisions))
+        if meaning and not replacing:
             reject_replay(conn, MemoryScope(candidate.scope_type, candidate.scope_id),
                           meaning, content, candidate.evidence_refs)
         matches = conn.execute(
@@ -264,6 +275,10 @@ class ShortTermMemoryStore(SQLiteStore):
                 existing = matches.fetchone()
         if existing and meaning and meaning.nature == "belief":
             while existing:
+                if any(r.old == f"m0:{existing['id']}" for r in candidate.revisions):
+                    # A revision is a new version even if its wording is identical.
+                    existing = matches.fetchone()
+                    continue
                 if meaning.matches_binding(conn, owner, existing["memory_uid"]):
                     if existing["valid_until"] == candidate.valid_until:
                         break
@@ -285,40 +300,7 @@ class ShortTermMemoryStore(SQLiteStore):
 
         if existing:
             memory_id = int(existing["id"])
-            conn.execute(
-                """UPDATE memories0
-                   SET reinforcement_count = reinforcement_count + 1,
-                       formation_source = ?,
-                       confidence = MAX(confidence, ?),
-                       importance = MAX(importance, ?),
-                       emotion_intensity = MAX(emotion_intensity, ?),
-                       event_time = CASE
-                           WHEN event_time IS NULL THEN ?
-                           WHEN ? IS NULL THEN event_time
-                           ELSE MIN(event_time, ?)
-                       END,
-                       event_time_end = CASE
-                           WHEN event_time_end IS NULL THEN ?
-                           WHEN ? IS NULL THEN event_time_end
-                           ELSE MAX(event_time_end, ?)
-                       END,
-                       last_seen_at = ?
-                   WHERE id = ?""",
-                (
-                    candidate.formation_source,
-                    candidate.confidence,
-                    candidate.importance,
-                    candidate.emotion_intensity,
-                    candidate.event_time,
-                    candidate.event_time,
-                    candidate.event_time,
-                    candidate.event_time_end,
-                    candidate.event_time_end,
-                    candidate.event_time_end,
-                    now,
-                    memory_id,
-                ),
-            )
+            self._reinforce(conn, memory_id, candidate, now)
         else:
             # Older schemas require expires_at. Zero means no TTL; neither old
             # nor new deadlines override status or an explicit valid_until.
@@ -328,8 +310,9 @@ class ShortTermMemoryStore(SQLiteStore):
                        scope_type, scope_id, scope_verified, person_id, session_id,
                        confidence, importance, emotion_intensity,
                        reinforcement_count, status, created_at, last_seen_at,
-                       expires_at, formation_source, event_time, event_time_end, valid_until
-                   ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?, ?, ?, ?, ?)""",
+                       expires_at, formation_source, event_time, event_time_end, valid_until,
+                       evidence_time, evidence_time_end
+                   ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 1, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     candidate.kind,
                     content,
@@ -349,6 +332,8 @@ class ShortTermMemoryStore(SQLiteStore):
                     candidate.event_time,
                     candidate.event_time_end,
                     candidate.valid_until,
+                    candidate.evidence_time,
+                    candidate.evidence_time_end,
                 ),
             )
             memory_id = int(cur.lastrowid)
@@ -356,7 +341,7 @@ class ShortTermMemoryStore(SQLiteStore):
                 columns = meaning.columns()
                 conn.execute(
                     """UPDATE memories0 SET memory_uid=?, nature=?, basis=?, subject=?, aspect=?, state=?, belief_level=?,
-                           valid_from=CASE WHEN ?='belief' THEN COALESCE(event_time_end, event_time, created_at) END
+                           valid_from=CASE WHEN ?='belief' THEN created_at END
                        WHERE id=?""",
                     (*columns, meaning.nature, memory_id),
                 )
@@ -383,6 +368,26 @@ class ShortTermMemoryStore(SQLiteStore):
             (int(memory_id), time.time()),
         ).fetchone()
         return dict(row) if row else None
+
+    @staticmethod
+    def _reinforce(conn, memory_id, candidate, now):
+        # An omitted score is not a new assessment. A reviewer can lower a score too.
+        def score(name):
+            if candidate.specified_scores is None or name in candidate.specified_scores:
+                return getattr(candidate, name)
+            return None
+
+        conn.execute("""
+            UPDATE memories0 SET reinforcement_count=reinforcement_count+1,
+                formation_source=?, last_seen_at=?,
+                confidence=COALESCE(?,confidence), importance=COALESCE(?,importance),
+                emotion_intensity=COALESCE(?,emotion_intensity),
+                evidence_time=COALESCE(MIN(evidence_time,?),evidence_time,?),
+                evidence_time_end=COALESCE(MAX(evidence_time_end,?),evidence_time_end,?)
+            WHERE id=? AND status='active'
+        """, (candidate.formation_source, now, score("confidence"), score("importance"),
+              score("emotion_intensity"), candidate.evidence_time, candidate.evidence_time,
+              candidate.evidence_time_end, candidate.evidence_time_end, memory_id))
 
     def apply_action(
         self,
@@ -439,46 +444,14 @@ class ShortTermMemoryStore(SQLiteStore):
                     candidate.structured_value or {},
                     ensure_ascii=False,
                 )
-            conn.execute(
-                """UPDATE memories0
-                   SET kind = ?, content = ?, normalized_content = ?,
-                       structured_value = ?,
-                       formation_source = ?,
-                       confidence = MAX(confidence, ?),
-                       importance = MAX(importance, ?),
-                       emotion_intensity = MAX(emotion_intensity, ?),
-                       event_time = CASE
-                           WHEN event_time IS NULL THEN ?
-                           WHEN ? IS NULL THEN event_time
-                           ELSE MIN(event_time, ?)
-                       END,
-                       event_time_end = CASE
-                           WHEN event_time_end IS NULL THEN ?
-                           WHEN ? IS NULL THEN event_time_end
-                           ELSE MAX(event_time_end, ?)
-                       END,
-                       reinforcement_count = reinforcement_count + 1,
-                       last_seen_at = ?
-                   WHERE id = ? AND status = 'active'""",
-                (
-                    kind,
-                    content,
-                    normalized,
-                    structured_value,
-                    candidate.formation_source,
-                    candidate.confidence,
-                    candidate.importance,
-                    candidate.emotion_intensity,
-                    candidate.event_time,
-                    candidate.event_time,
-                    candidate.event_time,
-                    candidate.event_time_end,
-                    candidate.event_time_end,
-                    candidate.event_time_end,
-                    now,
-                    int(target_memory_id),
-                ),
-            )
+            if action in {"UPDATE", "MERGE"}:
+                conn.execute("""
+                    UPDATE memories0 SET kind=?,content=?,normalized_content=?,structured_value=?,
+                        event_time=?,event_time_end=?
+                    WHERE id=? AND status='active'
+                """, (kind, content, normalized, structured_value, candidate.event_time,
+                      candidate.event_time_end, target_memory_id))
+            self._reinforce(conn, target_memory_id, candidate, now)
         self._link_evidence(conn, int(target_memory_id), candidate.evidence_refs)
         conn.commit()
         if action in {"UPDATE", "MERGE"}:

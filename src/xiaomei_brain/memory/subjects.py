@@ -10,6 +10,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from typing import NamedTuple
 
+from .evidence import link_evidence
 from .scope import MemoryScope
 
 ROOT_LIMIT = 4
@@ -65,6 +66,15 @@ def ensure_identities(conn: sqlite3.Connection) -> None:
     )""")
     conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_alias
                     ON subject_aliases(subject_id,name_key) WHERE retired_at IS NULL""")
+    ensure_link_evidence(conn, "subject_aliases")
+
+
+def ensure_link_evidence(conn, table):
+    names = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if names:
+        for name in ("evidence_ids", "retired_evidence_ids"):
+            if name not in names:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
 
 
 def ensure_subjects(conn: sqlite3.Connection, table: str) -> None:
@@ -96,6 +106,8 @@ def ensure_roles(conn: sqlite3.Connection) -> None:
 
     Keep those rows intact, including withdrawn, ambiguous and historical ones.
     """
+    ensure_link_evidence(conn, "subject_aliases")
+    ensure_link_evidence(conn, "memory_subjects")
     if not any(row[1] == "role" for row in conn.execute("PRAGMA table_info(memory_subjects)")):
         conn.execute("""ALTER TABLE memory_subjects ADD COLUMN role TEXT
                         CHECK(role IN ('primary','related','mention'))""")
@@ -155,26 +167,6 @@ def endpoints(conn, uid: str) -> tuple[int | None, int | None]:
         if role in ("primary", "related"):
             by_role[role] = None if role in by_role else sid
     return by_role.get("primary"), by_role.get("related")
-
-
-def missing_relation(conn, owner, raw, stamp) -> bool:
-    """Old evidence may add a missing edge, not resurrect or displace one."""
-    src = resolve(conn, owner, raw.get("subject_id"))
-    dst = resolve(conn, owner, raw.get("related_subject_id"))
-    if not src or not dst or src == dst or not isinstance(raw.get("aspect"), str):
-        return False
-    for table in ("memories0", "memories"):
-        rows = conn.execute(f"""
-            SELECT m.aspect, r.subject_id, COALESCE(m.event_time_end,m.event_time,m.created_at)
-            FROM memory_subjects p JOIN {table} m ON m.memory_uid=p.memory_uid
-            JOIN memory_subjects r ON r.memory_uid=p.memory_uid AND r.role='related'
-            WHERE p.subject_id=? AND COALESCE(p.role,'primary')='primary'
-              AND m.scope_type=? AND m.scope_id=? AND m.nature='belief'
-        """, (src, *owner))
-        for aspect, other, when in rows:
-            if name_key(aspect) == name_key(raw["aspect"]) and (other == dst or when > stamp):
-                return False
-    return True
 
 
 def bind(conn, owner: MemoryScope, uid: str, name: str, ref: str = "", *,
@@ -265,6 +257,17 @@ def touched(conn, owner: MemoryScope, memory_ids, messages) -> set[int]:
     return {r[0] for r in rows}
 
 
+def needs_verification(item: dict) -> bool:
+    """Only a relationship can opt into current inference here. Older
+    non-relational inferences defaulted to current even when unverified."""
+    if item.get("disputed") or item.get("state") == "pending":
+        return True
+    if item.get("basis") != "inferred":
+        return False
+    return item.get("state") != "current" or not any(
+        obj.get("role") == "related" for obj in item.get("subjects", ()))
+
+
 def label(item: dict) -> str:
     parts = []
     for obj in item.get("subjects", ())[:4]:
@@ -277,6 +280,18 @@ def label(item: dict) -> str:
     return "；".join(parts)
 
 
+def visible_link_evidence(conn, owner, ids):
+    from .sources import VISIBLE_TOOL
+    count = conn.execute(f"""
+        SELECT count(*) FROM messages m JOIN conversation_sessions s ON s.session_id=m.session_id
+        WHERE m.id IN (SELECT value FROM json_each(?)) AND s.deleted_at IS NULL
+          AND (m.role='user' OR (m.role='tool' AND {VISIBLE_TOOL}))
+          AND ((s.scope_type='person' AND s.scope_id=? AND m.user_id=s.scope_id)
+            OR (s.scope_type='conversation' AND 'conversation:'||s.scope_id=?))
+    """, (json.dumps(ids), owner.id, owner.id)).fetchone()[0]
+    return count == len(ids)
+
+
 def primary_ref(item: dict) -> str | None:
     if item.get("nature") != "belief":
         return None
@@ -284,16 +299,17 @@ def primary_ref(item: dict) -> str | None:
     return refs[0] if len(refs) == 1 else None
 
 
-def review_link(conn, owner, change, candidates, messages, *, review_subject_ids=None) -> bool:
-    """A new identity can be stated directly; existing IDs must be in scope and exposed."""
+def review_link(conn, owner, change, candidates, messages, *, review_subject_ids=None,
+                evidence_by_turn=None, observations=None) -> bool:
+    """Ground the link, without guessing whether a name is a synonym."""
     if (not isinstance(change, dict) or owner.kind != "person"
             or change.get("lifetime", "ongoing") != "ongoing"):
         return False
-    ref, quote = change.get("subject_id"), change.get("quote")
-    if not isinstance(quote, str) or not quote.strip():
+    ref = change.get("subject_id")
+    statements = {("message", str(m["id"])): m["content"] or "" for m in messages if m["role"] == "user"}
+    sources = link_evidence(change, statements, observations or {}, evidence_by_turn)
+    if not sources:
         return False
-    sources = [m["id"] for m in messages if m["role"] == "user" and quote in (m["content"] or "")]
-    if len(sources) != 1:
         return False
     if isinstance(ref, str) and ref in candidates:
         ref = primary_ref(candidates[ref])
@@ -304,12 +320,8 @@ def review_link(conn, owner, change, candidates, messages, *, review_subject_ids
                                         and sid not in ids_for(list(candidates.values()), owner))):
         return False
     evidence = sources[0]
-    if not conn.execute("""
-            SELECT 1 FROM messages m JOIN conversation_sessions s ON s.session_id=m.session_id
-            WHERE m.id=? AND m.role='user' AND instr(m.content,?)>0 AND s.deleted_at IS NULL
-              AND ((s.scope_type='person' AND s.scope_id=? AND m.user_id=s.scope_id)
-                OR (s.scope_type='conversation' AND 'conversation:'||s.scope_id=?))
-        """, (evidence, quote, owner.id, owner.id)).fetchone():
+    ids = json.dumps(sources)
+    if not visible_link_evidence(conn, owner, sources):
         return False
     op = change.get("operation")
     now = time.time()
@@ -318,7 +330,7 @@ def review_link(conn, owner, change, candidates, messages, *, review_subject_ids
         if not isinstance(alias, str) or not alias.strip():
             return False
         key = name_key(alias)
-        if not key or key not in name_key(quote):
+        if not key:
             return False
         with writing(conn):
             if not sid:
@@ -327,7 +339,7 @@ def review_link(conn, owner, change, candidates, messages, *, review_subject_ids
                 if not isinstance(name, str) or not name.strip():
                     return False
                 name = name.strip()
-                if name_key(name) == key or name_key(name) not in name_key(quote):
+                if name_key(name) == key:
                     return False
                 sid = identify(conn, owner, name, create=op == "alias")
                 if not sid:
@@ -339,16 +351,16 @@ def review_link(conn, owner, change, candidates, messages, *, review_subject_ids
                 return False
             if op == "remove_alias":
                 return conn.execute("""
-                    UPDATE subject_aliases SET retired_at=?, retired_by=?
+                    UPDATE subject_aliases SET retired_at=?, retired_by=?, retired_evidence_ids=?
                     WHERE subject_id=? AND name_key=? AND retired_at IS NULL
-                """, (now, evidence, sid, key)).rowcount == 1
+                """, (now, evidence, ids, sid, key)).rowcount == 1
             if conn.execute("""SELECT 1 FROM subject_aliases WHERE subject_id=? AND name_key=?
                                AND evidence_id=?""", (sid, key, evidence)).fetchone():
                 return False  # Replaying an old statement cannot revive a withdrawn alias.
             return conn.execute("""
-                INSERT OR IGNORE INTO subject_aliases(subject_id,alias,name_key,evidence_id,created_at)
-                VALUES (?,?,?,?,?)
-            """, (sid, alias.strip(), key, evidence, now)).rowcount == 1
+                INSERT OR IGNORE INTO subject_aliases(subject_id,alias,name_key,evidence_id,evidence_ids,created_at)
+                VALUES (?,?,?,?,?,?)
+            """, (sid, alias.strip(), key, evidence, ids, now)).rowcount == 1
     memory = change.get("memory")
     item = candidates.get(memory) if isinstance(memory, str) else None
     if (not sid or op not in ("bind", "unbind") or not item or not item.get("memory_uid")
@@ -368,18 +380,18 @@ def review_link(conn, owner, change, candidates, messages, *, review_subject_ids
                 return False
         if op == "unbind":
             return conn.execute("""
-                UPDATE memory_subjects SET retired_at=?, retired_by=?
+                UPDATE memory_subjects SET retired_at=?, retired_by=?,retired_evidence_ids=?
                 WHERE memory_uid=? AND subject_id=? AND retired_at IS NULL AND (role=? OR role IS NULL)
-            """, (now, evidence, uid, sid, role)).rowcount == 1
+            """, (now, evidence, ids, uid, sid, role)).rowcount == 1
         if role == "primary" and primary:
-            conn.execute("""UPDATE memory_subjects SET retired_at=?,retired_by=?
+            conn.execute("""UPDATE memory_subjects SET retired_at=?,retired_by=?,retired_evidence_ids=?
                             WHERE memory_uid=? AND subject_id<>? AND retired_at IS NULL
                               AND COALESCE(role,'primary')='primary'""",
-                         (now, evidence, uid, sid))
+                         (now, evidence, ids, uid, sid))
         return conn.execute("""
-            INSERT OR IGNORE INTO memory_subjects(memory_uid,subject_id,evidence_id,created_at,role)
-            VALUES (?,?,?,?,?)
-        """, (uid, sid, evidence, now, role)).rowcount == 1
+            INSERT OR IGNORE INTO memory_subjects(memory_uid,subject_id,evidence_id,evidence_ids,created_at,role)
+            VALUES (?,?,?,?,?,?)
+        """, (uid, sid, evidence, ids, now, role)).rowcount == 1
 
 
 class Candidates(NamedTuple):

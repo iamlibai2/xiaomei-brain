@@ -26,6 +26,9 @@ class MemoryCandidate:
     event_time_end: float | None = None
     meaning: Meaning | None = None
     valid_until: float | None = None
+    evidence_time: float | None = None
+    evidence_time_end: float | None = None
+    specified_scores: frozenset[str] | None = None
 
 
 @dataclass(frozen=True)
