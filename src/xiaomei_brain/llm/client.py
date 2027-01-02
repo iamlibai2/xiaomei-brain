@@ -31,6 +31,12 @@ _log_agent_id: str | None = None
 _model_trace_callback: Any = None
 
 
+class ReasoningChunk(str):
+    """Display-only stream text. Preserve the transport's type for downstream filters."""
+
+    __slots__ = ()
+
+
 def set_log_agent(agent_id: str) -> None:
     global _log_agent_id
     _log_agent_id = agent_id
@@ -383,14 +389,16 @@ class LLMClient:
                     if cancel_check is not None and cancel_check():
                         raise LLMCancelled()
                     if text:
-                        if not (extra and extra.get("is_reasoning")):
+                        if extra and extra.get("is_reasoning"):
+                            yield ReasoningChunk(text)
+                        else:
                             # Transport can emit a terminal style reset between reasoning and text.
                             if text.strip() and text.strip() != "\033[0m":
                                 now = time.time()
                                 timing.setdefault("first_text_at", now)
                                 timing["last_text_at"] = now
                             content_parts.append(text)
-                        yield text
+                            yield text
                     if extra:
                         if extra.get("finish_reason"):
                             finish_reason = extra["finish_reason"]

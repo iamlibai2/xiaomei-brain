@@ -437,6 +437,56 @@ def test_two_real_chat_turns_inherit_without_message_history(runtime):
     agent.llm.chat.assert_not_called()
 
 
+def test_realtime_answer_matches_history_even_when_stream_mentions_memory(runtime):
+    from xiaomei_brain.consciousness.event_hub import EventHub
+    from xiaomei_brain.llm.client import LLMClient
+
+    agent, parent, driver = runtime
+    answer = "登记表做好了，空白行也有公式。"
+    client = agent.llm
+    client._cancel_response_on_signal = LLMClient._cancel_response_on_signal
+    client._transport.get_headers.return_value = {}
+    client._transport.convert_messages.return_value = []
+    client._transport.stream_iter.return_value = [
+        ("\n\x1b[2m", {"is_reasoning": True}),
+        ("草稿 <MEM", {"is_reasoning": True}),
+        ("ORY> 和 <COGNITION>", {"is_reasoning": True}),
+        ("\x1b[0m\n\n", None),
+        (answer, None),
+        ("", {"content_raw": answer + '<MEMORY>{"actions":[]}</MEMORY>', "finish_reason": "stop"}),
+    ]
+    client.chat_stream.side_effect = lambda *a, **kw: LLMClient.chat_stream(client, *a, **kw)
+    events = []
+    parent._event_hub = EventHub()
+    parent._event_hub.subscribe(events.append)
+    parent._event_hub.subscribe(driver.cognition.observe_realtime)
+    driver._deliver_response = ConversationDriver._deliver_response
+    driver._scheduler.tick = Mock()
+    msg = LivingMessage("做登记表", user_id="alice", session_id="main", turn_id="report")
+    driver.cognition.start_realtime("alice", msg)
+    driver._run_react(msg)
+
+    assert "".join(c.args[0] for c in parent.on_chat_chunk.call_args_list).endswith("\x1b[0m\n\n" + answer)
+    saved = agent.conversation_db.get_recent(1, session_id="main")[0]["content"]
+    assert events[-1].name == "message.complete"
+    assert events[-1].payload["text"] == saved == answer
+    assert driver._scheduler.tick.call_args.kwargs["display_content"] == answer
+    scene, ids = driver.cognition.realtime_view("alice", "alice", "main")
+    assert ids == {"report"} and answer in scene and "草稿" not in scene
+    client.chat.assert_not_called()
+    agent.memory_extractor.execute_block.assert_called_once()
+
+
+def test_empty_final_does_not_reuse_a_previous_answer_or_display_text(runtime):
+    agent, parent, driver = runtime
+    driver._deliver_response = Mock()
+    for turn, text, display in (("one", "上轮答复", "上轮答复"), ("two", "", "中途输出")):
+        agent.llm.chat_stream.return_value = iter([display])
+        agent.llm._last_stream_response = NormalizedResponse(content=text, finish_reason="stop")
+        run(driver, turn, "继续")
+        assert driver._deliver_response.call_args.args[3] == text
+
+
 def test_chat_only_inherits_successful_tool_handles(runtime):
     agent, parent, driver = runtime
 
@@ -449,17 +499,19 @@ def test_chat_only_inherits_successful_tool_handles(runtime):
     def stream(*args, **kwargs):
         if agent.llm.chat_stream.call_count == 1:
             agent.llm._last_stream_response = NormalizedResponse(
-                content="", finish_reason="tool_calls", tool_calls=[
+                content="我先看一下。", finish_reason="tool_calls", tool_calls=[
                     ToolCall(id=str(i), name="history_read", arguments=json.dumps({"ref": f"source:{i}"}))
                     for i in (1, 2)
                 ],
             )
-            return iter(())
+            return iter(["我先看一下。"])
         agent.llm._last_stream_response = NormalizedResponse(content="好了", finish_reason="stop")
         return iter(["好了"])
 
     agent.llm.chat_stream.side_effect = stream
+    driver._deliver_response = Mock()
     run(driver, "tools", "查看原件")
+    assert driver._deliver_response.call_args.args[3] == "好了"
     assert {item.ref for item in driver.cognition.snapshot(agent).active} == {"turn:tools", "source:1"}
     prompt = driver.cognition.begin_chat(agent).prompt([])
     assert "source:1" in prompt

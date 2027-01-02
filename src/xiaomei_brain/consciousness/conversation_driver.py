@@ -852,7 +852,6 @@ class ConversationDriver:
                         getattr(agent, "current_memory_references", []) or [],
                     )
 
-                    chunks = []
                     on_chunk = getattr(parent, "on_chat_chunk", None)
                     turn_cancelled = getattr(parent, "is_turn_cancelled", None)
                     is_cancelled = lambda: (
@@ -865,16 +864,22 @@ class ConversationDriver:
                             )
                         )
                     )
-                    for chunk in agent.stream(
+                    stream = agent.stream(
                         messages=assembled, cancel_check=is_cancelled, cognition=cognition,
-                    ):
-                        chunks.append(chunk)
+                    )
+                    # The display stream can span many tool steps. Only the generator's
+                    # return value is the reply for this turn, including an empty one.
+                    while True:
+                        try:
+                            chunk = next(stream)
+                        except StopIteration as done:
+                            content = done.value or ""
+                            break
                         if on_chunk:
                             on_chunk(chunk)
                         # 流式推送到 WS 通道
                         if current_msg.session_id not in ("main", ""):
                             self._deliver_chunk(parent, current_msg.session_id, current_msg.turn_id, chunk)
-                    content = "".join(chunks)
                     # flush 段落缓冲（CLI markdown 渲染）
                     on_chat_flush = getattr(parent, "on_chat_flush", None)
                     if on_chat_flush:

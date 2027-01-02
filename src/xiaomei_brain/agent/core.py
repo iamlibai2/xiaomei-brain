@@ -531,11 +531,11 @@ class Agent:
         cancel_check: Callable[[], bool] | None = None,
         *,
         cognition: CognitiveTurn | None = None,
-    ) -> Generator[str, None, None]:
+    ) -> Generator[str, None, str]:
         """Run the agent with streaming output.
 
-        Yields text chunks as the LLM generates them.
-        Tool calls are handled transparently; only final text is yielded.
+        Yield display chunks, including intermediate steps. Return the final
+        reply separately so the caller never has to reconstruct it from display text.
 
         Args:
             messages: 预组装好的消息列表，直接进 ReAct。
@@ -986,7 +986,7 @@ class Agent:
                                     exc,
                                 )
                         yield handoff_message
-                        return
+                        return handoff_message
 
                 else:
                     content = response.content or ""
@@ -1132,8 +1132,8 @@ class Agent:
                             except Exception as e:
                                 logger.debug("[ExpStream] co-write assistant_msg failed: %s", e)
 
-                        # 流式 chunk 已在上层实时 yield，直接返回
-                        return
+                        # 复用本轮写入会话的正文。未启用认知和记忆提取时，原文仍可能带私有尾块。
+                        return display_content if cognition is not None else public_reply(display_content)
                     else:
                         logger.warning("LLM returned empty content with no tool calls")
                         self._auto_present_artifact_outputs(
@@ -1141,7 +1141,7 @@ class Agent:
                             _presented_outputs,
                         )
                         yield ""
-                        return
+                        return ""
 
         finally:
             # Ownership of unconsumed messages returns to Living when the
@@ -1151,7 +1151,7 @@ class Agent:
         # boundary. Do not turn it into a synthetic max-steps reply.
         if cancel_check and cancel_check():
             logger.info("[Agent] ReAct ended by cancellation")
-            return
+            return ""
         self._auto_present_artifact_outputs(
             _pending_artifact_outputs,
             _presented_outputs,
@@ -1178,7 +1178,7 @@ class Agent:
                 failure_message["turn_id"] = self.turn_id
             self.messages.append(failure_message)
             yield REPEATED_TOOL_FAILURE_MESSAGE
-            return
+            return REPEATED_TOOL_FAILURE_MESSAGE
         if _repeated_result_stop:
             assistant_msg_id = None
             if self.conversation_db:
@@ -1201,8 +1201,10 @@ class Agent:
                 loop_message["turn_id"] = self.turn_id
             self.messages.append(loop_message)
             yield REPEATED_TOOL_LOOP_MESSAGE
-            return
-        yield "Agent reached maximum steps without producing a final answer."
+            return REPEATED_TOOL_LOOP_MESSAGE
+        limit_message = "Agent reached maximum steps without producing a final answer."
+        yield limit_message
+        return limit_message
 
     @staticmethod
     def _normalized_delivery_path(path: str) -> str:

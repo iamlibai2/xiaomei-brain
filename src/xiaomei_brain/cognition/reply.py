@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Iterator
 
+from ..llm.client import ReasoningChunk
+
 
 _MARKERS = ("<COGNITION>", "<MEMORY>")
 _START = re.compile("|".join(map(re.escape, _MARKERS)))
@@ -23,6 +25,10 @@ def visible_reply(chunks: Iterable[str]) -> Iterator[str]:
     for chunk in chunks:
         if hidden:
             # The client only finalizes its raw response after the stream is drained.
+            continue
+        if isinstance(chunk, ReasoningChunk):
+            # A tag mentioned in the display stream is not a tag in the answer.
+            yield chunk
             continue
         text = pending + chunk
         visible = public_reply(text)
