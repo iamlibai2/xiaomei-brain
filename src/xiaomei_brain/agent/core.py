@@ -1374,6 +1374,7 @@ class Agent:
         *,
         cancel_check: Callable[[], bool] | None = None,
         observation: dict | None = None,
+        origin_session_id: str | None = None,
     ) -> str:
         """Apply the Agent approval boundary, then execute the sealed tool call."""
         if cancel_check is not None and cancel_check():
@@ -1415,6 +1416,7 @@ class Agent:
                     artifact_callback=self.on_artifact,
                     speech_callback=self.on_speech,
                     session_id=self.session_id,
+                    origin_session_id=origin_session_id,
                     turn_id=self.turn_id,
                     person_id=self.user_id,
                     attachments=tuple(self.current_attachments),
@@ -1452,6 +1454,19 @@ class Agent:
             except Exception:
                 logger.exception("Failed to publish action completion")
         return str(result)
+
+    def work(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        origin_session_id: str = "",
+        cancel_check: Callable[[], bool] | None = None,
+        work_cognition: CognitiveWork | None = None,
+    ) -> str:
+        """Execute one autonomous WORK on an isolated runtime, never on chat history."""
+        from .work import WorkRun
+
+        return WorkRun(self, origin_session_id, cancel_check, work_cognition).run(messages)
 
     def react_nodb(
         self,

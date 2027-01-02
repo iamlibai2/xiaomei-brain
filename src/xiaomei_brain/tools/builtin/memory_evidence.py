@@ -8,7 +8,7 @@ from typing import Any
 
 from ...memory.evidence import MAX_REFS, read_evidence
 from ..base import Tool, tool
-from ..execution_context import current_tool_execution
+from ..execution_context import current_history_execution
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,7 @@ def create_memory_evidence_tool(agent: Any) -> Tool:
         ),
     )
     def memory_evidence(refs: list[str]) -> dict:
-        execution = current_tool_execution()
+        execution = current_history_execution()
         store = getattr(agent, "longterm_memory", None)
         if not execution or not execution.person_id or not execution.session_id or not store:
             return {"error": "缺少当前人物、会话或记忆库，无法回查。"}

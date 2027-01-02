@@ -334,12 +334,13 @@ class ActionExecutor:
 
         agent_core = self._agent_core()
         consciousness = cl.consciousness
-        es = getattr(agent_core, "exp_stream", None)
-
         # Execute the selected durable intent.  Never rediscover a different
         # person's task from long-term memory at execution time.
         intent_params = dict(item.metadata.get("intent_params") or {})
-        task_text = (intent_params.pop("action", "") or item.content or item.reason or "").strip()
+        # The dispatcher already selected the task. Keep L2's draft ACTION
+        # available for inspection, not as a second instruction to WORK.
+        intent_params.pop("action", None)
+        task_text = (item.content or item.reason or "").strip()
         if not task_text:
             return False
         # Routing a Person's result to their latest session does not transfer
@@ -347,13 +348,24 @@ class ActionExecutor:
         scope = item.metadata.get("scope_type", "agent")
         origin = item.metadata.get("session_id") if scope == "session" else None
         person = item.metadata.get("user_id") if scope != "agent" else None
+        if (scope in ("session", "person") and not person) or (scope == "session" and not origin):
+            logger.warning("[ActionExecutor] WORK 缺少来源人物或会话")
+            return False
+        if person and person != agent_core.user_id:
+            logger.warning("[ActionExecutor] WORK 目标人物与运行身份不匹配")
+            return False
+        owner = action_owner(getattr(consciousness, "agent", None), person or "", origin or "")
+        if not owner:
+            logger.warning("[ActionExecutor] WORK 来源会话不存在或归属已变")
+            return False
+        if origin and owner != agent_core.memory_scope_id:
+            if getattr(self._runtime_local, "runtime", None) is None or not owner.startswith("conversation:"):
+                return False
+            agent_core.memory_scope_id = owner
         space = getattr(cl, "cognition", None)
         work_cognition = None
-        if space is not None and (scope == "agent" or (person and origin)):
-            owner = action_owner(getattr(consciousness, "agent", None), person or "", origin or "")
-            # A personal tool runtime must never write its readings into a shared room.
-            if owner and owner == getattr(agent_core, "memory_scope_id", None):
-                work_cognition = space.begin_work(owner, origin or "")
+        if space is not None and (scope == "agent" or origin) and owner == agent_core.memory_scope_id:
+            work_cognition = space.begin_work(owner, origin or "")
 
         # 构建 system_prompt + 本轮执行输入。
         # 不伪造 assistant 历史，否则 DeepSeek 思考模式会要求该消息同时携带
@@ -384,21 +396,20 @@ class ActionExecutor:
         )
 
         try:
-            # 纯内部 ReAct（不污染对话历史，和 _do_alarm / L2 一致）
-            # WORK 场景需要足够步数：写代码、调试等每次工具调用算一步
             _work_start = time.time()
             cancel_check = self._cancel_check()
-            result = agent_core.react_nodb(
-                messages=messages, cancel_check=cancel_check, max_steps=50, label="work",
-                exp_stream=es, summarize=True, work_cognition=work_cognition,
+            result = agent_core.work(
+                messages=messages, cancel_check=cancel_check, origin_session_id=origin or "",
+                work_cognition=work_cognition,
             )
-            # react_nodb 取消和正常空回复都可能返回 ""，只依据取消信号判断。
+            # 取消和正常空回复都可能返回 ""，只依据取消信号判断。
             if cancel_check and cancel_check():
                 logger.info("[ActionExecutor] WORK 已中断，保留原意图")
                 return False
 
             # 手动内存提取：提取 MEMORY 块，拿到干净文本用于输出
-            clean_result = self._extract_work_memories(agent_core, result)
+            from ..cognition.reply import public_reply
+            clean_result = public_reply(self._extract_work_memories(agent_core, result)).strip()
 
             if clean_result:
                 self._report_activity(
@@ -468,15 +479,12 @@ class ActionExecutor:
             _work_elapsed = time.time() - _work_start
             cl = self.dispatcher._conscious_living
             if cl and hasattr(cl, "_inner_voice") and cl._inner_voice:
-                # 收集工具使用信息（从 agent_core 的 recent tool calls 中取）
-                _tools_used = []
-                if hasattr(agent_core, "_last_tool_calls"):
-                    _tools_used = list(agent_core._last_tool_calls)[:10]
                 try:
+                    _tools_used = [record.name for record in agent_core.tool_call_buffer.recent(10)]
                     cl._inner_voice.on_task_done(
                         goal_description=item.content or item.reason or "自主工作",
                         elapsed=_work_elapsed,
-                        steps=0,  # react_nodb 不暴露步数
+                        steps=agent_core.tool_call_buffer.last_index,
                         tools_used=_tools_used,
                         result_preview=clean_result[:500] if clean_result else "",
                     )
@@ -484,7 +492,7 @@ class ActionExecutor:
                     logger.debug("[InnerVoice] task_done 失败: %s", e)
 
         except Exception as e:
-            logger.warning("[ActionExecutor] WORK react_nodb 失败: %s", e)
+            logger.warning("[ActionExecutor] WORK 执行失败: %s", e)
             return False
 
         return True
@@ -1475,8 +1483,11 @@ class ActionDispatcher:
                             "intent_params": params,
                         })
                         if item.action_type.value == "work":
-                            item.content = params.get("action") or selected.get("content", "") or item.content
-                            item.reason = selected.get("content", "") or item.reason
+                            # Intent.content is REASON. Only fall back to ACTION
+                            # when the selected intent has no reason at all.
+                            reason = (selected.get("content") or "").strip()
+                            item.content = reason or params.get("action") or item.content
+                            item.reason = reason or item.reason
                         else:
                             msg = params.get("message", "")
                             if msg and not item.content:
@@ -1689,11 +1700,15 @@ class ActionDispatcher:
         living = self._conscious_living
         if living is None:
             return
+        if item.action_type.value == "work":
+            from ..agent.runtime import bind_work_tools
+            bind_work_tools(runtime, getattr(living, "agent", None))
         metadata = getattr(item, "metadata", None) or {}
         target_user_id = str(metadata.get("user_id") or "").strip()
         target_session_id = str(metadata.get("session_id") or "").strip()
         router = getattr(living, "_router", None)
-        if not target_session_id and target_user_id and router is not None:
+        if (not target_session_id and target_user_id and router is not None
+                and not (item.action_type.value == "work" and metadata.get("scope_type") == "session")):
             session_for_user = getattr(router, "session_for_user", None)
             if callable(session_for_user):
                 target_session_id = str(

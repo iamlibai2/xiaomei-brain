@@ -260,12 +260,12 @@ def test_autonomous_runtime_artifacts_are_bound_to_owner_session():
 def test_autonomous_work_uses_user_role_for_fresh_execution(monkeypatch):
     captured = {}
 
-    def react_nodb(**kwargs):
+    def work(**kwargs):
         captured.update(kwargs)
         return ""
 
     runtime = SimpleNamespace(
-        react_nodb=react_nodb,
+        work=work,
         exp_stream=None,
         memory_extractor=None,
     )

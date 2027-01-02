@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -238,6 +239,17 @@ class DynamicToolLoader:
         # LanceDB 实例
         self._lance_db: Any = None
         self._lance_table: Any = None
+
+    def for_isolated_run(self, registry: ToolRegistry) -> DynamicToolLoader:
+        """Share the existing index, not a conversation's pinned or discovered tools."""
+        loader = copy.copy(self)
+        loader._registry = registry
+        loader._required_tools_by_scope = {}
+        loader._discovered_tools_by_scope = {}
+        loader._active_required_tools = set()
+        loader._active_discovered_tools = set()
+        loader._disabled_names = self._disabled_names.copy()
+        return loader
 
     def _get_embedder(self):
         """返回全局共享的 embedding 单例。"""

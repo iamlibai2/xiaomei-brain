@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -46,6 +46,8 @@ class ToolExecutionContext:
     workspace_service: Any = None
     workspace_asset_resolver: WorkspaceAssetResolver | None = None
     cancel_check: Callable[[], bool] | None = None
+    # None: normal caller. Empty: WORK with no authorized conversation.
+    origin_session_id: str | None = None
 
     def publish_artifacts(self, result: str) -> Any:
         """Run the original turn's artifact projection, if one was installed."""
@@ -74,6 +76,14 @@ _current_context: ContextVar[ToolExecutionContext | None] = ContextVar(
 def current_tool_execution() -> ToolExecutionContext | None:
     """Return the active tool call context in the current execution context."""
     return _current_context.get()
+
+
+def current_history_execution() -> ToolExecutionContext | None:
+    """Project only history readers onto the original session, never a delivery route."""
+    context = current_tool_execution()
+    if context is None or context.origin_session_id is None:
+        return context
+    return replace(context, session_id=context.origin_session_id)
 
 
 def resolve_current_attachment(
@@ -170,6 +180,7 @@ def bind_tool_execution(
     workspace_service: Any = None,
     workspace_asset_resolver: WorkspaceAssetResolver | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    origin_session_id: str | None = None,
 ) -> Iterator[ToolExecutionContext]:
     """Expose one tool call's immutable context while its function starts."""
     context = ToolExecutionContext(
@@ -179,6 +190,7 @@ def bind_tool_execution(
         artifact_callback=artifact_callback,
         speech_callback=speech_callback,
         session_id=session_id,
+        origin_session_id=origin_session_id,
         turn_id=turn_id,
         person_id=person_id,
         attachments=tuple(dict(item) for item in attachments),

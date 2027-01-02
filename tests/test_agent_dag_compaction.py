@@ -1,12 +1,13 @@
 """Regression tests for token- and Turn-aware DAG compaction."""
 
+import json
 import threading
 import time
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from xiaomei_brain.agent.context_compactor import ContextCompactor
+from xiaomei_brain.agent.context_compactor import ContextCompactor, estimate_message_tokens
 from xiaomei_brain.agent.core import Agent
 from xiaomei_brain.memory.dag import DAGSummaryGraph
 from xiaomei_brain.tools.registry import ToolRegistry
@@ -76,7 +77,8 @@ def test_tool_heavy_turn_is_compacted_as_one_unit():
                 tool_name="read",
             ),
         ])
-    messages.append(_message(22, "assistant", "report delivered", "turn-1"))
+    # The report itself (not the raw tool outputs) must create real pressure.
+    messages.append(_message(22, "assistant", "report delivered" * 500, "turn-1"))
     messages.append(_message(23, "user", "new request", "turn-2"))
 
     plan = ContextCompactor().plan_compaction(
@@ -145,6 +147,101 @@ def test_trim_to_budget_keeps_complete_newest_turns():
     )
 
     assert [item["id"] for item in trimmed] == [3, 4, 5]
+
+
+def test_live_window_charges_projected_history_and_preserves_raw_dag_evidence():
+    compactor = ContextCompactor()
+    text = "head" + "x" * 100000 + "tail"
+    calls = [{"id": "call-1", "function": {"name": "read", "arguments": "{}"}}]
+    messages = [
+        _message(1, "user", "read", "past"),
+        _message(2, "assistant", "", "past", tool_calls=calls, reasoning_content="keep"),
+        _message(3, "tool", text, "past", tool_call_id="call-1"),
+        _message(4, "assistant", "answer", "past"),
+        _message(5, "user", "new question", "current"),
+    ]
+    window = compactor.trim_to_budget(messages, token_budget=300, active_turn_id="current")
+    assert window[:2] == messages[:2] and window[3:] == messages[3:]
+    assert window[2]["tool_call_id"] == "call-1"
+    assert 'history_read(ref="tool:3")' in window[2]["content"]
+    assert len(window[2]["content"]) < 512
+    assert window == compactor.trim_to_budget(window, token_budget=300, active_turn_id="current")
+    assert messages[2]["content"] == text
+    assert compactor.trim_to_budget(messages[:3], token_budget=300, active_turn_id="past") == messages[:3]
+    assert compactor.plan_compaction(
+        messages, max_tokens=500, trigger_ratio=.8, target_ratio=.35, active_turn_id="current",
+    ) is None
+    messages.append(_message(6, "user", "more" * 400, "current"))
+    plan = compactor.plan_compaction(
+        messages, max_tokens=500, trigger_ratio=.8, target_ratio=.35, active_turn_id="current",
+    )
+    assert plan is not None
+    assert plan.messages[2]["content"] == text
+    assert plan.compact_tokens == sum(estimate_message_tokens(item) for item in window[:4])
+    assert plan.remaining_tokens == sum(estimate_message_tokens(item) for item in messages[4:])
+
+
+def test_persisted_large_tool_result_does_not_trigger_dag_or_displace_earlier_turns():
+    calls = [{"id": "c", "function": {"name": "read", "arguments": "{}"}}]
+    messages = [
+        _message(1, "user", "original question", "earlier"),
+        _message(2, "assistant", "answer", "earlier"),
+        _message(3, "user", "read file", "read"),
+        _message(4, "assistant", "", "read", tool_calls=calls),
+        _message(5, "tool", "x" * 274276, "read", tool_call_id="c"),
+        _message(6, "assistant", "done", "read"),
+    ]
+    persisted = list(messages)
+    persisted[3] = {"id": 4, "role": "assistant", "content": "",
+                    "metadata": json.dumps({"turn_id": "read", "tool_calls": calls})}
+    agent, dag = _agent_with_messages(persisted)
+    agent.session_id = "session"
+    agent.turn_id = "read"
+    # The background check can still carry the id of the latest completed turn.
+    assert not agent.get_context_compaction_status("session")["reached"]
+    assert agent._auto_compact("session", max_tokens=4000) is None
+    assert not dag.compacted
+
+    agent.turn_id = "next"
+    question = _message(7, "user", "new question", "next")
+    persisted.append(question)
+    window = agent.context_compactor.trim_to_budget(
+        messages + [question], token_budget=4000, active_turn_id="next",
+    )
+    status = agent.get_context_compaction_status("session")
+    assert 'history_read(ref="tool:5")' in window[4]["content"]
+    assert status["message_tokens"] == sum(estimate_message_tokens(item) for item in window)
+    assert not status["reached"]
+    assert agent._auto_compact("session", max_tokens=4000) is None
+    assert not dag.compacted
+
+    # Genuine conversation growth should still trigger a normal DAG summary.
+    persisted.append(_message(8, "assistant", "z" * 10000, "next"))
+    agent.turn_id = ""
+    status = agent.get_context_compaction_status("session")
+    assert status["reached"]
+    result = agent._auto_compact("session", max_tokens=4000)
+    assert result["before_tokens"] == status["message_tokens"]
+    assert result["remaining_tokens"] == 0
+    assert dag.compacted[4]["content"] == "x" * 274276
+
+
+def test_history_does_not_invent_tool_refs_for_search_or_unpersisted_results():
+    calls = [{"id": str(i), "function": {"name": name}}
+             for i, name in enumerate(("memory_search", "read", "read"))]
+    messages = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "tool_calls": calls},
+        {"role": "tool", "id": 23, "tool_call_id": "0", "content": "x" * 800},
+        {"role": "tool", "tool_call_id": "1", "content": "x" * 800},
+        {"role": "tool", "id": 24, "tool_call_id": "2", "content": "short"},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": "next"},
+    ]
+    window = ContextCompactor().trim_to_budget(messages, token_budget=3000)
+    for item in window[2:4]:
+        assert "省略" in item["content"] and "tool:" not in item["content"]
+    assert window[4] == messages[4]
 
 
 def test_legacy_messages_use_user_boundaries_without_splitting_tools():

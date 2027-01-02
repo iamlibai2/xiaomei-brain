@@ -15,12 +15,19 @@ from typing import Any, Iterable
 from xiaomei_brain.agent.message_utils import estimate_content_tokens
 
 
+_HISTORY_TOOL_CHARS = 512
+# Search results are views, not new evidence. A history_read call already
+# carries the original ref in its arguments.
+_HISTORY_VIEWS = {"history_search", "history_read", "memory_search", "memory_evidence"}
+
+
 @dataclass(frozen=True)
 class ContextTurn:
-    """A contiguous user/assistant/tool execution unit."""
+    """Keep originals for DAG summarization; count their next-turn footprint."""
 
     key: str
     messages: tuple[dict[str, Any], ...]
+    history_messages: tuple[dict[str, Any], ...]
     token_count: int
     complete: bool
     explicit_turn_id: str = ""
@@ -67,7 +74,9 @@ def message_turn_id(message: dict[str, Any]) -> str:
 
 
 def _is_terminal_assistant(message: dict[str, Any]) -> bool:
-    if message.get("role") != "assistant" or message.get("tool_calls"):
+    if message.get("role") != "assistant":
+        return False
+    if message.get("tool_calls") or _metadata(message).get("tool_calls"):
         return False
     content = message.get("content")
     if isinstance(content, str):
@@ -90,6 +99,30 @@ def estimate_message_tokens(message: dict[str, Any]) -> int:
         reasoning = metadata.get("reasoning_content")
     tokens += estimate_content_tokens(reasoning)
     return tokens
+
+
+def _history_view(group: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    """One projection for both DAG pressure and the history sent to the model."""
+    names = {}
+    messages = []
+    for message in group:
+        if message.get("role") == "assistant":
+            calls = message.get("tool_calls") or _metadata(message).get("tool_calls") or ()
+            for call in calls:
+                if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                    names[call.get("id")] = call["function"].get("name")
+        text = message.get("content")
+        if (message.get("role") == "tool" and isinstance(text, str)
+                and len(text) > _HISTORY_TOOL_CHARS):
+            name = message.get("tool_name") or names.get(message.get("tool_call_id"))
+            row_id = message.get("id")
+            hint = ""
+            if name and name not in _HISTORY_VIEWS and isinstance(row_id, int) and row_id > 0:
+                hint = f'，按需回查 history_read(ref="tool:{row_id}")'
+            note = f"【历史工具结果共 {len(text)} 字符，中间已省略{hint}】"
+            message = {**message, "content": f"{text[:96]}\n{note}\n{text[-64:]}"}
+        messages.append(message)
+    return tuple(messages)
 
 
 class ContextCompactor:
@@ -153,11 +186,15 @@ class ContextCompactor:
             followed_by_another_turn = index < len(groups) - 1
             terminal = any(_is_terminal_assistant(item) for item in group)
             is_active = bool(active_turn_id and explicit == active_turn_id)
+            # A background check can still see the just-finished turn as active.
+            # Its original results must not force earlier turns into the DAG.
+            history = _history_view(group)
             turns.append(
                 ContextTurn(
                     key=key,
                     messages=tuple(group),
-                    token_count=sum(estimate_message_tokens(item) for item in group),
+                    history_messages=history,
+                    token_count=sum(estimate_message_tokens(item) for item in history),
                     complete=(followed_by_another_turn or terminal) and not is_active,
                     explicit_turn_id=explicit,
                 )
@@ -232,13 +269,21 @@ class ContextCompactor:
         if not turns:
             return []
 
-        selected: list[ContextTurn] = []
+        selected: list[tuple[dict[str, Any], ...]] = []
         used = 0
         for turn in reversed(turns):
-            if selected and used + turn.token_count > token_budget:
+            if selected and turn.complete:
+                items = turn.history_messages
+                size = turn.token_count
+            else:
+                # The current exchange is not history. ContextGuard bounds its
+                # tool results at request time without changing these messages.
+                items = turn.messages
+                size = sum(estimate_message_tokens(item) for item in items)
+            if selected and used + size > token_budget:
                 break
-            selected.append(turn)
-            used += turn.token_count
+            selected.append(items)
+            used += size
 
         selected.reverse()
-        return [message for turn in selected for message in turn.messages]
+        return [message for items in selected for message in items]

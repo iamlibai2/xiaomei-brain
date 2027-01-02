@@ -11,7 +11,7 @@ from typing import Any
 from ...memory.history import KINDS, MAX_PAGE, MAX_TERMS, search_history
 from ...memory.history_read import read_source
 from ..base import Tool, tool
-from ..execution_context import current_tool_execution
+from ..execution_context import current_history_execution
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ def create_history_search_tool(agent: Any) -> Tool:
     def history_search(query: str | list[str] = "", start: str = "", end: str = "", around: str = "",
                        offset: int = 0, limit: int = 8, text_offset: int = 0, source: str = "person",
                        kind: str | list[str] = "message", subject_ref: str = "") -> dict:
-        execution = current_tool_execution()
+        execution = current_history_execution()
         db = getattr(agent, "conversation_db", None)
         if not execution or not execution.session_id or not execution.person_id or db is None:
             return {"error": "缺少当前人物、会话或对话库，无法回查。"}
@@ -124,7 +124,7 @@ def create_history_read_tool(agent: Any) -> Tool:
     )
     def history_read(ref: str, offset: int = 0, limit: int = 4000, section: str = "",
                      question: str = "", details_only: bool = False) -> dict:
-        execution = current_tool_execution()
+        execution = current_history_execution()
         if not execution or not getattr(agent, "conversation_db", None):
             return {"error": "缺少受权会话或对话库。"}
         try:

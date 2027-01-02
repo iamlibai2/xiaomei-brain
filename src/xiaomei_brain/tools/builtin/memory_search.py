@@ -19,12 +19,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from ...memory.evidence import format_memory_time as time_label, memory_ref
+from ...memory.evidence import format_memory_time as time_label, history_owner, memory_ref
 from ...memory.recall import clue_lines, ordered_memories
 from ...memory.scope import conversation_owner
 from ...memory.subjects import label, needs_verification
 from ..base import Tool, tool
-from ..execution_context import current_tool_execution
+from ..execution_context import current_history_execution
 from .history_search import create_history_read_tool, create_history_search_tool
 from .memory_evidence import create_memory_evidence_tool
 
@@ -91,11 +91,12 @@ def create_memory_search_tools(agent: Any = None) -> list[Tool]:
         if subject_ref and not short:
             return "对象查询未初始化。"
 
-        execution = current_tool_execution()
+        execution = current_history_execution()
         if execution is not None:
             user_id = execution.person_id
             if user_id and execution.session_id:
-                user_id = conversation_owner(
+                resolve = history_owner if execution.origin_session_id is not None else conversation_owner
+                user_id = resolve(
                     (longterm or short)._get_conn(), user_id, execution.session_id,
                 )
         else:

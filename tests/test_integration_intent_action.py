@@ -3,7 +3,7 @@
 import time
 import pytest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from xiaomei_brain.drive.engine import DriveEngine
 from xiaomei_brain.drive.config import DriveConfig
@@ -90,20 +90,43 @@ def test_work_dispatch_selects_one_concrete_scoped_intent():
     assert work.metadata["intent_id"]
 
 
-def test_work_hands_action_to_executor_without_reselecting_from_reason():
+def test_work_uses_reason_for_recall_and_execution_but_retains_action():
+    from xiaomei_brain.consciousness.action_dispatcher import ActionExecutor
     from xiaomei_brain.consciousness.l2_engine import L2Engine
     _, si, dispatcher = _setup()
     engine = L2Engine(SimpleNamespace())
     decision = engine._parse_intent_response(
-        "---INTENT---\nINTENT: work\nREASON: 约好的时间到了\n"
+        "---INTENT---\nINTENT: work\nREASON: 现在可以核对约好的排期了\n"
         "ACTION: 复核排期并制作日历\nTARGET_USER: alice\nTARGET_SESSION: a\n"
         "MESSAGE: -\nTARGET_USER: bob\nACTION: 改做另一件事")
     si.contribute_intent(decision.to_dict())
     work = next(item for item in dispatcher.tick(si) if item.action_type.value == "work")
-    assert work.content == "复核排期并制作日历"
-    assert work.reason == "约好的时间到了"
+    assert work.content == work.reason == "现在可以核对约好的排期了"
     assert work.metadata["user_id"] == "alice" and work.metadata["session_id"] == "a"
-    assert work.metadata["intent_params"]["action"] == work.content
+    dispatcher._conscious_living = SimpleNamespace(
+        consciousness=SimpleNamespace(self_image=si, get_self_image=lambda: si), agent=None, drive=None,
+    )
+    runtime = SimpleNamespace(
+        user_id="alice", memory_scope_id="alice", memory_extractor=None,
+        work=Mock(return_value=""),
+    )
+    with patch("xiaomei_brain.consciousness.action_dispatcher.build_simple_context",
+               return_value="context") as build:
+        assert ActionExecutor(dispatcher).execute(work, runtime=runtime)
+    assert build.call_args.kwargs["user_input"] == work.reason
+    captured = runtime.work.call_args.kwargs
+    assert captured["origin_session_id"] == "a"
+    prompt = captured["messages"][1]["content"]
+    assert prompt.count(work.reason) == 1
+    assert work.metadata["intent_params"]["action"] == "复核排期并制作日历"
+    assert "制作日历" not in prompt
+
+
+def test_work_without_reason_falls_back_to_selected_action():
+    _, si, dispatcher = _setup()
+    si.contribute_intent({"type": "WORK", "content": "", "params": {"action": "核对排期"}})
+    work = next(item for item in dispatcher.tick(si) if item.action_type.value == "work")
+    assert work.content == "核对排期"
 
 
 def test_express_intent_produces_proactive():

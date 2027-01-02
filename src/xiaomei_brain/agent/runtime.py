@@ -143,6 +143,33 @@ class AgentRuntimeFactory:
         return runtime
 
 
+def bind_work_tools(runtime: Agent, instance: Any) -> None:
+    """Rebind stateful discovery callbacks on the WORK copy, never on the live registry."""
+    loader = getattr(instance, "_dynamic_loader", None)
+    if loader is None:
+        return
+    from ..discovery import DiscoveryService, create_discover_tool
+    from ..skills import create_skill_tools
+
+    registry = ToolRegistry()
+    runtime._dynamic_loader = loader.for_isolated_run(registry)
+    runtime._discovery_service = DiscoveryService(
+        capability_registry=runtime._capability_registry,
+        skill_loader=runtime._skill_loader,
+        dynamic_tool_loader=runtime._dynamic_loader,
+        tool_registry=registry,
+    )
+    # Both tools close over their loader. Reusing the foreground closures
+    # would activate dependencies in the wrong run, including Skill resources.
+    for tool in runtime.tools.list_tools():
+        if tool.name == "discover":
+            tool = create_discover_tool(runtime._discovery_service)
+        elif tool.name == "skill_view":
+            tool = next(t for t in create_skill_tools(runtime) if t.name == "skill_view")
+        registry.register(tool)
+    runtime.tools = registry
+
+
 class IsolatedAgentProvider:
     """Present one isolated Core through the regular AgentInstance interface."""
 
