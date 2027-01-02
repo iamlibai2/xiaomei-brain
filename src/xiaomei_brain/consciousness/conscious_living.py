@@ -573,6 +573,7 @@ class ConsciousLiving(Living):
 
         # LearningQueue → L2Engine（供 LEARN 意图 TOPIC 入队）
         l2_engine = self.consciousness._get_l2_engine()
+        l2_engine.cognition = self.cognition
         l2_engine._learn_queue = self._learn_queue
 
         # ── 经验流（统一时间线）──────────────────────────────

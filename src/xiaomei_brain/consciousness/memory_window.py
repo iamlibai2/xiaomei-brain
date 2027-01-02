@@ -47,6 +47,7 @@ def _semantic_memory_channels(
     user_input: str,
     attention_query: str,
     focus_query: str = "",
+    passive: bool = False,
 ) -> dict[str, Any]:
     """Batch distinct queries, not their results. Narrative uses only the message."""
     started = time.perf_counter()
@@ -88,7 +89,7 @@ def _semantic_memory_channels(
             supports_preembedded = False
 
     def narrative() -> list[dict]:
-        if not user_input:
+        if not user_input or passive:
             return []
         kwargs = {
             "query": user_input,
@@ -115,10 +116,10 @@ def _semantic_memory_channels(
 
     jobs = {
         "narratives": narrative,
-        "user": lambda: common(user_input),
+        "user": lambda: common(user_input, record_access=not passive),
     }
     if vector_attention_query and vector_attention_query != "平静，等待中":
-        jobs["attention"] = lambda: common(vector_attention_query)
+        jobs["attention"] = lambda: common(vector_attention_query, record_access=not passive)
     if focus_query and focus_query != user_input:
         jobs["focus"] = lambda: common(focus_query, record_access=False)
     if supports_preembedded:
@@ -221,7 +222,10 @@ def refresh_memory_window(
     )
 
     focus_query, focus_refs = ("", ())
-    if user_input and session_id and cognition and cognition.query == user_input and short_term:
+    if cognition and cognition.key != (user_id, session_id or ""):
+        cognition = None
+    passive = getattr(si, "_intent_decision", False) or getattr(si, "_scoped_work", False)
+    if (user_input or passive) and cognition and short_term and cognition.query == (user_input or ""):
         focus_query, focus_refs = cognition.recall_cue(user_id, session_id)
     semantic_future: Future[dict[str, Any]] | None = None
     if longterm:
@@ -233,6 +237,7 @@ def refresh_memory_window(
             user_input=user_input or "",
             attention_query=attention_query,
             focus_query=focus_query,
+            passive=passive,
         )
 
     # ── 2. DAG 摘要 ────────────────────────────────────
@@ -371,7 +376,7 @@ def refresh_memory_window(
             try:
                 foreground = short_term.recall_focus(
                     focus_refs, seeds, semantic.get("focus", []), person_id=user_id, query=focus_query,
-                    session_id=session_id, turn_id=turn_id, before_id=message_id,
+                    session_id=session_id or "", turn_id=turn_id, before_id=message_id,
                 )
                 observe(foreground, "focus")
             except Exception:
@@ -383,7 +388,7 @@ def refresh_memory_window(
                     person_id=user_id, query_vector=semantic.get("query_vector"),
                     session_id=session_id or "", turn_id=turn_id, before_id=message_id,
                     clues=recall_clues if user_input else None,
-                    chat=bool(cognition and user_input and session_id),
+                    chat=bool(user_input and (passive or (cognition and session_id))),
                     attention=cognition,
                 )
                 if (any("window_rank" in m for m in short_term_memories + recalled_memories)
@@ -396,7 +401,7 @@ def refresh_memory_window(
                 logger.warning("[MemoryWindow] 认知关联回查失败", exc_info=True)
 
     # ── 5. 关系记忆链 ────────────────────────────────────
-    if longterm and recalled_memories:
+    if longterm and recalled_memories and not passive:
         try:
             chain_map: dict[int, dict] = {}
             for seed in recalled_memories[:5]:
@@ -482,7 +487,7 @@ def refresh_memory_window(
             logger.warning("[MemoryWindow] 跨用户对话获取失败: %s", e)
 
     # ── 8. 内部叙事（L2 历史独白）────────────────────────
-    if longterm:
+    if longterm and not passive:
         try:
             internal_narratives = longterm.get_narratives(limit=5, user_id=user_id) or []
         except Exception as e:
@@ -490,7 +495,7 @@ def refresh_memory_window(
 
     # ── 9. 项目心智模型 ──────────────────────────────
     pmm = getattr(si, "_project_mental_model", None)
-    if pmm:
+    if pmm and not passive:
         try:
             project_map = pmm.get_context() or ""
         except Exception as e:
@@ -498,7 +503,7 @@ def refresh_memory_window(
 
     # ── 10. 经验记忆 ──────────────────────────────────
     exp_mem = getattr(si, "_experience_memory", None)
-    if exp_mem:
+    if exp_mem and not getattr(si, "_compact_scene", False):
         try:
             if user_input and user_input.strip():
                 experience = exp_mem.recall(
@@ -533,7 +538,7 @@ def refresh_memory_window(
             logger.warning("[MemoryWindow] 今日关键节点提取失败: %s", e)
 
     # ── 12. 模式记忆（top-5 高置信度）────────────────────
-    if longterm:
+    if longterm and not passive:
         try:
             raw_patterns = longterm.search_by_tags(["pattern"], user_id=user_id)
             raw_patterns.sort(key=lambda p: p.get("confidence", 0) or 0, reverse=True)
@@ -546,7 +551,7 @@ def refresh_memory_window(
     now = time.time()
     last_stats = getattr(getattr(si.history, 'today_stats', None), 'get', lambda _: 0)
     last_updated = last_stats("updated_at") if isinstance(si.history.today_stats, dict) else 0
-    if now - last_updated > 300:  # 5分钟内不重复统计
+    if not passive and now - last_updated > 300:  # 5分钟内不重复统计
         try:
             today_start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
             msg_count = 0
@@ -578,9 +583,9 @@ def refresh_memory_window(
     observe(recalled_memories, "window")
     observe(recall_clues, "clue")
     observe(experience, "experience")
-    if user_input and session_id and cognition and short_term:
+    if (user_input or passive) and cognition and short_term:
         try:
-            thread_refs = cognition.thread_refs if cognition.key == (user_id, session_id) else {}
+            thread_refs = cognition.thread_refs
             primary = short_term_memories + recalled_memories + [
                 m for m in recall_clues if m.get("memory_uid") and not m.get("directory_only")
                 and m.get("belief_level") != "synthesis"]
@@ -602,7 +607,7 @@ def refresh_memory_window(
                     for m in group:
                         m["memory_layer"] = layer
                 extra = short_term.rank_chat_memories(
-                    primary, candidates, query=user_input, focus=focus_query, channels=semantic, seeds=seeds)
+                    primary, candidates, query=user_input or "", focus=focus_query, channels=semantic, seeds=seeds)
                 observe(extra, "thread")
                 opened = {m["memory_uid"] for m in extra}
                 recall_clues = [m for m in recall_clues

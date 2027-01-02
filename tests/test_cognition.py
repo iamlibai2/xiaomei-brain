@@ -74,6 +74,31 @@ def test_readings_live_without_review_and_fade_without_another_chat():
     assert [a.ref for a in space.snapshot(scene).active] == ["source:1"]
 
 
+def test_passive_decision_does_not_revive_or_extend_a_focus():
+    now = 0
+    space = CognitiveSpace(clock=lambda: now)
+    scene = chat()
+    turn = space.begin_chat(scene)
+    update(turn, activity="new", focus="先了解船期")
+    now = 301
+    assert not space.snapshot(scene).current
+    assert space.decision_keys() == [turn.key]
+    read = space.for_action(*turn.key)
+    assert "背景：先了解船期" in read.prompt(integrated=True)
+    assert read.recall_cue(*turn.key) == ("先了解船期", ())
+    assert not space.for_action("bob", "one") and not space.for_action("global", "")
+    read.finish()
+    assert not read.commit() and not space.snapshot(scene).current
+    now = 3600
+    assert not space.decision_keys() and space.for_action(*turn.key) is None
+    update(turn, activity="new", focus="明确搁置")
+    update(turn, activity="pause")
+    assert not space.decision_keys() and space.for_action(*turn.key) is None
+    update(turn, activity=2)
+    update(turn, activity=2, done=True)
+    assert not space.decision_keys() and space.for_action(*turn.key) is None
+
+
 def test_same_photo_two_uses_and_independent_time_of_reading():
     now = 0
     space = CognitiveSpace(clock=lambda: now)

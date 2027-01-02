@@ -7,11 +7,73 @@ from tests.test_integration_context_assembly import _make_mock_agent
 from tests.test_memory_evolution import ALICE, BELIEF, EVENT, case, reviewed_turn, review_changes, turn
 from xiaomei_brain.base.message_utils import estimate_tokens
 from xiaomei_brain.cognition import CognitiveSpace
-from xiaomei_brain.consciousness.context_pipeline import build_context
+from xiaomei_brain.consciousness.context_pipeline import build_context, build_simple_context
+from xiaomei_brain.consciousness.l2_engine import L2Engine
 from xiaomei_brain.consciousness.memory_window import _semantic_memory_channels
 from xiaomei_brain.consciousness.self_image_proxy import SelfImage
 from xiaomei_brain.consciousness.workspace.render_consciousness_v3 import _render_memory_view
 from xiaomei_brain.memory import subjects
+
+
+def test_decision_reads_live_scene_and_real_receipts_after_wait(case):
+    db, service, _ = case
+    reviewed_turn(case, "1", "返程改到清晨。", [
+        dict(BELIEF, subject="返程", aspect="时间", content="返程改到清晨。")])
+    person = SimpleNamespace(person_id="alice", display_name="小林")
+    people = SimpleNamespace(list_people=lambda **kw: [person], get_person=lambda _: person)
+    run = SimpleNamespace(
+        runtime_session_id="autonomous:1", scope_type="session", person_id="alice",
+        origin_session_id="a", source_type="intent", title="行程", status=SimpleNamespace(value="completed"),
+        result_summary="已生成行程单", delivery_status="not_delivered", updated_at=123,
+    )
+    agent = SimpleNamespace(
+        conversation_db=db, short_term_memory=service.short_term,
+        people_service=SimpleNamespace(store=people),
+        activity_service=SimpleNamespace(store=SimpleNamespace(list=lambda **kw: [run])),
+    )
+    pending = [{"user_id": "alice", "session_id": "a", "last_user_message": "返程"}]
+    si = SelfImage()
+    si.intent.intent_buffer = [
+        dict(type="work", user_id="alice", session_id="a", params={"action": "联系客运站"}),
+        dict(type="work", user_id="bob", session_id="b", content="其他人的工作"),
+    ]
+    c = SimpleNamespace(agent=agent, self_image=si, purpose=None, _cancel_check=None,
+                        pending_intent_scopes=lambda: pending, consume_intent_scopes=Mock())
+    engine = L2Engine(c)
+    engine.cognition = CognitiveSpace()
+    engine.cognition.begin_chat(SimpleNamespace(user_id="alice", session_id="a", memory_scope_id="alice"))
+    engine.cognition.begin_review("alice", "a", ["m0:1"]).commit([
+        {"activity": "new", "focus": "留意出发安排", "refs": ["m0:1"]}])
+    model = Mock(return_value="---INTENT---\nINTENT: wait\nREASON: 暂无新进展")
+    engine._get_l2_agent = lambda: SimpleNamespace(react_nodb=model)
+    scopes = engine._decision_scopes()
+    result = engine._call_intent_react("pending_conversations", decision_scopes=scopes)
+    engine._finalize_decision_scopes(engine._parse_intent_response(result), scopes)
+    c.consume_intent_scopes.assert_called_once_with(pending)
+    pending.clear()
+    scopes = engine._decision_scopes()
+    assert scopes == [dict(user_id="alice", session_id="a", focus_only=True)]
+    result = engine._call_intent_react("periodic", decision_scopes=scopes)
+    engine._finalize_decision_scopes(engine._parse_intent_response(result), scopes)
+    c.consume_intent_scopes.assert_called_once()
+    assert model.call_count == 2
+    system, question = [m["content"] for m in model.call_args.kwargs["messages"]]
+    assert "留意出发安排" in system and "返程改到清晨。" in system
+    assert "归属欲0%" in system and "控制感" not in system and "建议 reflect" not in question
+    assert "已生成行程单" in system and "delivery=not_delivered" in system
+    assert "联系客运站" in question and "其他人的工作" not in question
+    assert "我记录了这次确认" not in system + question
+    assert not getattr(si, "_cognitive_turn", None)
+    shared = SimpleNamespace(user_id="alice", session_id="g", shared_conversation=True,
+                             memory_scope_id="conversation:room")
+    engine.cognition.begin_chat(shared)
+    engine.cognition.begin_review("conversation:room", "g", []).commit([
+        {"activity": "new", "focus": "群聊里的会面"}])
+    run.scope_type = "person"
+    text = build_simple_context(c, mode="intent", user_id="alice", session_id="g",
+                                cognitive_space=engine.cognition)
+    assert "群聊里的会面" in text and "留意出发安排" not in text and "返程改到清晨。" not in text
+    assert "已生成行程单" not in text
 
 
 def _consult(space, agent, ref):

@@ -326,7 +326,7 @@ class ActionExecutor:
         return True
 
     def _do_work(self, item: ActionItem) -> bool:
-        """自由工作：按目标 tag 选择任务，完整 ReAct 对话。"""
+        """Execute the chosen action in its original scope, not a second selection."""
         cl = self.dispatcher._conscious_living
         if not cl:
             logger.warning("[ActionExecutor] _do_work: 未连接 ConsciousLiving")
@@ -338,21 +338,26 @@ class ActionExecutor:
 
         # Execute the selected durable intent.  Never rediscover a different
         # person's task from long-term memory at execution time.
-        task_text = (item.content or item.reason or "").strip()
         intent_params = dict(item.metadata.get("intent_params") or {})
-        task_list_text = task_text or "（该自主工作意图没有可执行内容）"
+        task_text = (intent_params.pop("action", "") or item.content or item.reason or "").strip()
+        if not task_text:
+            return False
+        # Routing a Person's result to their latest session does not transfer
+        # that session's private attention to the work.
+        scope = item.metadata.get("scope_type", "agent")
+        origin = item.metadata.get("session_id") if scope == "session" else None
 
         # 构建 system_prompt + 本轮执行输入。
         # 不伪造 assistant 历史，否则 DeepSeek 思考模式会要求该消息同时携带
         # reasoning_content；自主任务本身应作为新的 user 输入交给隔离 Core。
-        work_instructions = WORK_INSTRUCTIONS_PROMPT.format(task_list_text=task_list_text)
         system_prompt = build_simple_context(
             consciousness,
-            mode="task",
+            mode="work",
             user_input=task_text,
-            user_id=item.metadata.get("user_id") or None,
-            session_id=item.metadata.get("session_id") or None,
-        ) + work_instructions
+            user_id=item.metadata.get("user_id") if scope != "agent" else None,
+            session_id=origin,
+            cognitive_space=getattr(cl, "cognition", None),
+        ) + WORK_INSTRUCTIONS_PROMPT.format()
         trigger_msg = (
             "（现在执行这一条已经确认归属的自主工作，不要改做其他人的任务。）\n"
             f"任务：{task_text}\n"
@@ -366,7 +371,7 @@ class ActionExecutor:
 
         logger.info("[ActionExecutor] WORK intent=%s scope=%s", item.metadata.get("intent_id"), item.metadata.get("scope_type"))
         self._report_activity(
-            "正在选择并推进可以独立完成的工作",
+            "正在执行：" + task_text[:160],
             current_step="autonomous_work",
         )
 
@@ -1445,7 +1450,7 @@ class ActionDispatcher:
                             "intent_params": params,
                         })
                         if item.action_type.value == "work":
-                            item.content = selected.get("content", "") or item.content
+                            item.content = params.get("action") or selected.get("content", "") or item.content
                             item.reason = selected.get("content", "") or item.reason
                         else:
                             msg = params.get("message", "")

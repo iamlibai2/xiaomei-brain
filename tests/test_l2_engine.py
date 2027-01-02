@@ -437,7 +437,7 @@ def test_intent_react_receives_person_and_session_context(monkeypatch):
 
 
 def test_intent_react_reviews_multiple_conversations_without_preselecting_user(monkeypatch):
-    captured = {}
+    captured = {"scenes": []}
     people = [
         SimpleNamespace(person_id="person_1", display_name="博士"),
         SimpleNamespace(person_id="person_2", display_name="小帅"),
@@ -478,6 +478,9 @@ def test_intent_react_reviews_multiple_conversations_without_preselecting_user(m
     engine._get_l2_agent = lambda: SimpleNamespace(react_nodb=react_nodb)
 
     def fake_context(*_args, **kwargs):
+        if kwargs["mode"] == "intent_scene":
+            captured["scenes"].append((kwargs["user_id"], kwargs["session_id"]))
+            return "memories of " + kwargs["user_id"]
         captured["context_kwargs"] = kwargs
         return "agent-system"
 
@@ -494,7 +497,12 @@ def test_intent_react_reviews_multiple_conversations_without_preselecting_user(m
 
     assert captured["context_kwargs"]["user_id"] is None
     assert captured["context_kwargs"]["session_id"] is None
+    assert captured["messages"][0]["content"] == "agent-system"
+    assert captured["scenes"] == [("person_2", "session-2"), ("person_1", "session-1")]
     prompt = captured["messages"][1]["content"]
+    first, second = prompt.split("### 候选 2")
+    assert "memories of person_2" in first and "memories of person_1" not in first
+    assert "memories of person_1" in second and "memories of person_2" not in second
     assert "session-1" in prompt
     assert "session-2" in prompt
     assert "work from person_1" in prompt
@@ -533,6 +541,27 @@ def test_intent_uses_the_session_selected_from_multiple_candidates():
     assert prepared.params["user_id"] == "person_1"
     assert prepared.params["session_id"] == "session-1"
     assert consumed == [("person_1", "session-1")]
+    parsed.params["session_id"] = "session-2"
+    assert engine._prepare_intent_for_buffer(parsed, decision_scopes=scopes) is None
+
+
+def test_no_decision_is_not_wait_or_a_desire_based_action():
+    from unittest.mock import Mock
+    from xiaomei_brain.consciousness.self_image_proxy import SelfImage
+
+    si = SelfImage()
+    c = SimpleNamespace(
+        self_image=si, intent_slot=si.intent, agent=SimpleNamespace(llm=object()),
+        drive=None, _storage=None, consume_intent_scopes=Mock(),
+        pending_intent_scopes=lambda: [{"user_id": "p", "session_id": "s"}],
+    )
+    engine = L2Engine(c)
+    engine._call_intent_react = Mock(return_value="")
+    assert engine._parse_intent_response("INTENT: work\nREASON: 想帮忙", require_action=True) is None
+    engine._drop_to_desk = engine._log_to_experience_stream = engine._observe = Mock()
+    assert engine.tick_intent("desire_starvation_achievement") is None
+    assert not si.intent.intent_buffer and not si.intent.urgent_intents
+    c.consume_intent_scopes.assert_not_called()
 
 
 def test_person_directed_intent_without_valid_target_is_not_buffered():

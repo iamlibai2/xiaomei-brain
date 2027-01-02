@@ -19,8 +19,8 @@ import time
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from .intent import Intent, IntentType, create_wait_intent, create_greet_intent, create_reflect_intent, create_dream_intent, create_care_intent, create_sleep_intent
-from xiaomei_brain.consciousness.context_pipeline import build_simple_context
+from .intent import Intent, IntentType, create_wait_intent, normalize_intent_record
+from .context_pipeline import action_owner, build_simple_context
 from xiaomei_brain.prompts import L2_EMERGENCE_PROMPT, L2_EMERGENCE_FORMAT_APPENDIX
 
 if TYPE_CHECKING:
@@ -77,6 +77,7 @@ class L2Engine:
         self._learn_queue = None  # LearningQueue（由 ConsciousLiving 注入）
         self._wild_observer: Any = None  # WildObserver（懒加载）
         self._mission_service: Any = None  # MissionService（由 ConsciousLiving 注入）
+        self.cognition = None
 
     # ── WildObserver ──────────────────────────────────────
 
@@ -214,7 +215,7 @@ class L2Engine:
                     context,
                     decision_scopes=decision_scopes,
                 )
-                intent = self._parse_intent_response(intent_response)
+                intent = self._parse_intent_response(intent_response, require_action=True)
                 logger.debug("[Consciousness L2] 意图决策: %s", intent_response[:200])
 
                 if c.drive:
@@ -290,12 +291,6 @@ class L2Engine:
             except Exception as e:
                 logger.warning("[Consciousness L2] LLM调用失败: %s", e)
 
-        # 如果LLM失败，用规则生成意图
-        if not intent:
-            intent = self._fallback_intent(context)
-            if intent and context.startswith("desire_starvation_"):
-                c.intent_slot.urgent_intents.add(intent.type.value)
-
         intent = self._prepare_intent_for_buffer(
             intent,
             decision_scopes=decision_scopes,
@@ -348,7 +343,6 @@ class L2Engine:
         """只做意图决策，不跑内心独白。用于 anomaly 等只需决策的场景。"""
         c = self._c
         c._last_intent_time = time.time()
-        c._refresh_memory_window()
 
         # 观测快照
         drive_snapshot = {}
@@ -374,7 +368,7 @@ class L2Engine:
                     context,
                     decision_scopes=decision_scopes,
                 )
-                intent = self._parse_intent_response(intent_response)
+                intent = self._parse_intent_response(intent_response, require_action=True)
                 logger.debug("[Consciousness L2] 意图决策: %s", intent_response[:200])
 
                 if c.drive:
@@ -387,12 +381,7 @@ class L2Engine:
             except Exception as e:
                 logger.warning("[Consciousness L2] 意图决策失败: %s", e)
 
-        # fallback intent
-        if not intent:
-            intent = self._fallback_intent(context)
-            if intent and context.startswith("desire_starvation_"):
-                c.intent_slot.urgent_intents.add(intent.type.value)
-
+        # A failed decision isn't WAIT. Leave its pending conversations intact.
         intent = self._prepare_intent_for_buffer(
             intent,
             decision_scopes=decision_scopes,
@@ -542,11 +531,47 @@ class L2Engine:
             user_id = str(getattr(self._c, "_last_interaction_user_id", "") or "")
             session_id = str(getattr(self._c, "_last_interaction_session_id", "") or "")
             scopes = [{"user_id": user_id, "session_id": session_id}] if user_id and session_id else []
-        return [
-            dict(scope)
-            for scope in scopes[:self.MAX_DECISION_SCOPES]
+        pending = [
+            dict(scope) for scope in scopes
             if scope.get("user_id") and scope.get("session_id")
-        ]
+            and action_owner(self._c.agent, scope["user_id"], scope["session_id"])
+        ][:self.MAX_DECISION_SCOPES]
+        if pending or self.cognition is None:
+            return pending
+
+        # A quiet scene is not a second inbox. In particular a shared memory
+        # owner is not an addressable Person; never guess a spokesperson.
+        people = {person.person_id for person in self._person_candidates()}
+        interested = []
+        for owner, session in self.cognition.decision_keys():
+            if owner not in people or action_owner(self._c.agent, owner, session) != owner:
+                continue
+            interested.append({"user_id": owner, "session_id": session, "focus_only": True})
+            if len(interested) >= self.MAX_DECISION_SCOPES:
+                break
+        return interested
+
+    def _pending_decisions(self, scopes: list[dict[str, Any]]) -> str:
+        """Queue entries are not completion or delivery receipts."""
+        slot = getattr(getattr(self._c, "self_image", None), "intent", None)
+        sessions = {(s["user_id"], s["session_id"]) for s in scopes}
+        people = {person for person, session in sessions
+                  if action_owner(self._c.agent, person, session) == person}
+        lines = []
+        for raw in list(getattr(slot, "intent_buffer", ()) or ()):
+            row = normalize_intent_record(raw)
+            person, session = row["user_id"], row["session_id"]
+            kind = row["scope_type"]
+            if kind == "session" and (person, session) not in sessions:
+                continue
+            if kind == "person" and person not in people:
+                continue
+            params = row["params"]
+            label = params.get("action") or params.get("mission_id") or row.get("content") or ""
+            lines.append(f"- {person or '自身'} / {session or '-'} | {row.get('type')} | {str(label)[:200]}")
+        if not lines:
+            return ""
+        return "\n已决定、仍在队列中（可能正在执行，不代表已完成）：\n" + "\n".join(lines[:12]) + "\n"
 
     def _call_intent_react(
         self,
@@ -564,24 +589,14 @@ class L2Engine:
         if not scopes and user_id and session_id:
             scopes = [{"user_id": user_id, "session_id": session_id}]
 
-        # A single candidate can use the full Person+Session context directly.
-        # With multiple candidates, use the Agent context as the neutral base
-        # and inject every candidate symmetrically into the decision prompt.
-        scoped_user_id = user_id
-        scoped_session_id = session_id
-        if decision_scopes is not None:
-            if len(scopes) == 1:
-                scoped_user_id = str(scopes[0].get("user_id") or "") or None
-                scoped_session_id = str(scopes[0].get("session_id") or "") or None
-            elif len(scopes) > 1:
-                scoped_user_id = None
-                scoped_session_id = None
-
+        # The common frame is neutral when several scenes compete. Their
+        # memories and activity receipts are rendered inside each scene.
+        only = scopes[0] if len(scopes) == 1 else {}
+        scoped_user_id = only.get("user_id")
+        scoped_session_id = only.get("session_id")
         system_prompt = build_simple_context(
-            c,
-            mode="internal",
-            user_id=scoped_user_id,
-            session_id=scoped_session_id,
+            c, mode="intent", user_id=scoped_user_id, session_id=scoped_session_id,
+            cognitive_space=self.cognition, user_input=only.get("last_user_message") or "",
         )
         logger.info(
             "[Consciousness] 意图决策上下文: scopes=%d person=%s session=%s",
@@ -589,43 +604,9 @@ class L2Engine:
             scoped_user_id or "agent",
             scoped_session_id or "multi/none",
         )
-        has_goal = c.purpose and c.purpose.get_current() is not None
-
-        # 查询各人物及 Agent 自身的待办记忆。人物归属随候选一起交给
-        # L2，避免 WORK 到执行阶段才猜测应该为谁工作。
-        goal_memories = []
-        longterm = getattr(c.agent, "longterm_memory", None)
-        if longterm:
-            try:
-                scope_ids = {
-                    "global",
-                    str(c._agent_id or ""),
-                    *(person.person_id for person in self._person_candidates()),
-                }
-                scope_ids.discard("")
-                placeholders = ",".join("?" for _ in scope_ids)
-                conn = longterm._get_conn()
-                rows = conn.execute(
-                    f"""SELECT m.content, m.created_at, m.user_id FROM memories m
-                       JOIN memory_tags mt ON m.id = mt.memory_id
-                       WHERE m.user_id IN ({placeholders}) AND m.status != 'EXTINCT'
-                       AND mt.tag IN ('目标', '任务')
-                       ORDER BY m.created_at DESC LIMIT 20""",
-                    tuple(scope_ids),
-                ).fetchall()
-                for r in rows:
-                    goal_memories.append({
-                        "content": r["content"],
-                        "created_at": r["created_at"],
-                        "user_id": r["user_id"],
-                    })
-            except Exception as e:
-                logger.warning("查询目标相关记忆失败: %s", e)
-
         question = self._build_intent_prompt(
             context,
-            has_goal=has_goal,
-            goal_memories=goal_memories,
+            has_goal=bool(c.purpose and c.purpose.get_current() is not None),
             context_user_id=scoped_user_id or "",
             context_session_id=scoped_session_id or "",
             decision_scopes=scopes,
@@ -678,32 +659,10 @@ class L2Engine:
         decision_scopes: list[dict[str, Any]] | None = None,
         dream_signal: dict[str, Any] | None = None,
     ) -> str:
-        """构建意图决策问题 prompt。"""
-        context_note = ""
-        if context:
-            context_map = {
-                "idle": "触发原因：处于空闲状态，审视内在状态。",
-                "periodic": "触发原因：距离上次意图决策已达到定期审视间隔。",
-                "user_idle_long": "触发原因：对方较长时间没说话，你可能想确认他是否还在。",
-                "user_idle_critical": "触发原因：对方很久没说话了，你可能想主动联系他。",
-                "goal_deviation": "触发原因：目标进展出现偏离，可能需要反省。",
-                "goal_progress": "触发原因：当前仍有目标需要推进，判断是否适合继续行动。",
-                "memory_loss": "触发原因：记忆数量减少，可能需要关注。",
-                "energy_low": "触发原因：能量偏低，可能需要休息或进入梦境。",
-                "agent_state_reset": "触发原因：状态意外重置，需要重新确认自身存在。",
-                "consciousness_restart": "触发原因：意识刚重新启动。",
-                "emotion_spike": "触发原因：情绪剧烈波动，需要表达或处理。",
-            }
-            if context.startswith("desire_starvation_"):
-                desire_type = context.replace("desire_starvation_", "")
-                desire_map = {
-                    "belonging": "归属欲", "cognition": "认知欲",
-                    "achievement": "成就欲", "expression": "表达欲",
-                }
-                dn = desire_map.get(desire_type, desire_type)
-                context_note = f"触发原因：{dn}长期未被满足，已处于饥渴状态。"
-            else:
-                context_note = context_map.get(context, f"触发原因：{context}")
+        """Read the current projection; legacy goal_memories are never evidence."""
+        scopes = list(decision_scopes or [])
+        if not scopes and context_user_id and context_session_id:
+            scopes.append({"user_id": context_user_id, "session_id": context_session_id})
 
         # LEARN is intentionally absent while autonomous learning is paused.
         intents = "wait / greet / care / express / work / talk / create_mission"
@@ -717,28 +676,25 @@ class L2Engine:
             context_session_id=context_session_id,
             decision_scopes=decision_scopes,
         )
-        # Mission learning requirements remain persisted, but they are not
-        # offered to L2 while LEARN intent generation is paused.
-        # mission_learning_signals = (
-        #     self._mission_service.learning_signals(limit=10)
-        #     if self._mission_service is not None
-        #     else []
-        # )
-        mission_learning_signals = []
         if mission_candidates or mission_signals:
             intents += " / advance_mission"
         if has_goal:
             intents += " / progress"
         intents += " / reflect / sleep"
         prompt = (
-            "基于你的自我认知，请判断你此刻应该做什么。你可以使用工具来辅助判断（如搜索、读文件等）。\n\n"
-            + "意图说明：\n"
-            + "- talk：想和用户进行更深入的对话交流（区别于 greet 的简短问候）\n"
-            + "- work：完成一件不属于现有长期责任的一次性自主工作，做完即结束\n"
-            + "- advance_mission：本次行动是在推进一个已经存在的长期 Mission；"
-              "工具和做法可以与 work 完全相同，但必须填写 MISSION_ID，让进展回到该长期责任中\n"
-            + "- sleep：能量已经很困了，或者手头确实无事可做，主动进入休眠节省资源\n"
-            + f"可选意图：{intents}\n"
+            "现在由你决定要不要行动。结合仍在关注的事、对方实际说过的话、自己的状态、"
+            "已经承担的责任和做过的事，选此刻最合适的一项。没有必要行动时可以等待。\n"
+            f"本次审视的触发信号：{context or '无'}。信号和身体数值只供参考，不指定行动。\n"
+            "关注说明为什么会想到它，并不证明事实成立、对方有要求或已授权。"
+            "记忆索引中提到的查阅方式供执行时参考，此刻只可使用已提供的工具。"
+            "分清不同人物与会话；不要把一个现场的内容用于另一个现场。"
+            "对照队列、执行结果和交付回执，留意事情是否已经做过、正在做、仍缺条件，或有了新变化。"
+            "完成不等于送达；没有记录也不证明没有做过。\n"
+            "wait 等待；greet 问候；care 关心；express 表达；talk 交流；reflect 反思；sleep 睡眠。\n"
+            "work 是一次性自主工作，可为自己或特定人物做。把能直接交给执行者的一件事写在 ACTION，"
+            "说明对象、要做什么和期望成果，不要把理由当任务。\n"
+            "create_mission 是提出一项新的长期责任，先进入准备和讨论，不自动获得发布、付费或不可逆操作权限。\n"
+            f"可选意图：{intents}\n"
         )
         if dream_signal:
             signal_reason = str(dream_signal.get("reason") or "").strip()
@@ -750,41 +706,10 @@ class L2Engine:
                 f"- 原因：{signal_reason or '无'}\n"
                 f"- 可能相关人物：{signal_user or '未确定'}\n"
             )
-        # 有未完成目标时，优先推进
         if has_goal:
-            prompt += (
-                "\n**重要**：你有未完成的目标。当前用户不在，这是你推进目标的最佳时机。"
-                "如果没有更紧急的事，应该优先选择 progress 意图来执行目标。\n"
-            )
-        if goal_memories:
-            lines = []
-            people_by_id = {
-                person.person_id: person.display_name
-                for person in self._person_candidates()
-            }
-            for i, m in enumerate(goal_memories, 1):
-                created_raw = m.get("created_at")
-                created = ""
-                if created_raw:
-                    try:
-                        if isinstance(created_raw, (int, float)):
-                            created = datetime.fromtimestamp(created_raw).strftime("%m-%d")
-                        else:
-                            created = str(created_raw)[:10]
-                    except Exception:
-                        created = ""
-                time_tag = f"（{created}）" if created else ""
-                owner_id = str(m.get("user_id") or "")
-                owner = people_by_id.get(owner_id, "Agent 自身")
-                owner_hint = f"{owner} | {owner_id}" if owner_id in people_by_id else owner
-                lines.append(
-                    f"  {i}. [归属: {owner_hint}] {m.get('content', '')[:120]}{time_tag}"
-                )
-            prompt += f"\n待办事项：\n" + "\n".join(lines) + "\n"
-            prompt += (
-                "如果你判断应该推进工作，选择 work 意图。属于人物的任务必须把该人物的 "
-                "person_id 写入 TARGET_USER；Agent 自身任务的 TARGET_USER 填 '-'。"
-            )
+            purpose = getattr(self._c, "purpose", None)
+            goal = purpose.get_current() if purpose else None
+            prompt += f"\n当前目标：{getattr(goal, 'description', '') or '已有目标'}。progress 表示推进该目标。\n"
         if mission_candidates:
             due_ids = {
                 str(signal.get("mission_id") or "")
@@ -834,115 +759,31 @@ class L2Engine:
                     f"priority={signal['priority']:.2f} | "
                     f"最近进展：{signal['progress_summary'] or '尚未推进'}\n"
                 )
-        if mission_learning_signals:
-            prompt += "\n等待 L2 决策的 Mission 学习缺口：\n"
-            for signal in mission_learning_signals:
-                prompt += (
-                    f"  - {signal['mission_id']} | topic={signal['topic']} | "
-                    f"reason={signal['reason']}\n"
-                )
-            prompt += (
-                "如果学习是此刻最重要的行动，选择 learn，TOPIC 填学习主题，"
-                "MISSION_ID 填来源 Mission。学习完成后 Mission 会重新产生可推进信号。\n"
-            )
-        prompt += (
-            "\ncreate_mission 只用于你明确识别出一个需要跨多次行动、长期承担的新责任时。"
-            "它只创建 preparing 状态供后续讨论，不自动获得对外发布、付费或不可逆操作权限。\n"
-        )
-        if context_note:
-            prompt += f"\n{context_note}\n"
-
         people = self._person_candidates()
         if people:
-            prompt += (
-                "\n可联系人物（主动联系某人时，TARGET_USER 必须填写下面的 person_id，"
-                "不要填写称呼或姓名）：\n"
-            )
-            prompt += "\n".join(
-                f"  - {person.person_id} | {person.display_name}"
-                for person in people
-            )
-            prompt += "\n"
-
-        if context_user_id and context_session_id:
-            current_person = next(
-                (
-                    person.display_name
-                    for person in people
-                    if person.person_id == context_user_id
-                ),
-                context_user_id,
-            )
-            prompt += (
-                "\n当前决策上下文来自一个确定的对话现场：\n"
-                f"  - 人物：{current_person} | {context_user_id}\n"
-                f"  - 会话：{context_session_id}\n"
-                "系统上下文中的最近对话仅属于该人物和该会话，"
-                "可直接用于判断待办工作、后续行动和主动消息。\n"
-            )
-        elif decision_scopes:
-            prompt += self._render_decision_scope_candidates(decision_scopes)
-
-        # 注入欲望水平提示，引导 LLM 将内在状态映射到意图
-        if context in ("idle", "periodic", "user_idle_long", "user_idle_critical",
-                       "accumulated_changes", "unknown", "desire_starvation",
-                       "agent_state_reset", "consciousness_restart", "energy_low"):
-            bo = self._c.self_image.body
-            desire_hints = []
-            # 欲望偏高 → 建议满足
-            if bo.desire_belonging > 0.6:
-                desire_hints.append(f"归属欲偏高（{bo.desire_belonging:.0%}），建议 talk/express")
-            # Cognition can still shape the inner state, but it must not
-            # suggest LEARN while autonomous learning is paused.
-            if bo.desire_achievement > 0.6:
-                desire_hints.append(f"成就欲偏高（{bo.desire_achievement:.0%}），建议 progress/work")
-            if bo.desire_expression > 0.6:
-                desire_hints.append(f"表达欲偏高（{bo.desire_expression:.0%}），建议 express/talk")
-            # 信号偏低 → 同样需要行动来恢复（SLEEP 闭环）
-            # 阈值设较高，便于观察 LLM 是否能识别信号并产生意图
-            _sig = getattr(bo, 'desire_significance', None)
-            if _sig is not None and _sig < 0.7:
-                desire_hints.append(f"存在感偏低（{_sig:.0%}），建议 express/talk/greet 来被看见，主动在世界上留下痕迹")
-            # 以下四个信号尚未接入 Drive，暂时与 render 硬编码值保持一致
-            _autonomy = 0.85    # 控制感 — 尚未接入 Drive，硬编码
-            _novelty = 0.20     # 新奇感 — 尚未接入 Drive，硬编码
-            _integrity = 0.55   # 一致性 — 尚未接入 Drive，硬编码
-            _aesthetics = 0.70  # 审美   — 尚未接入 Drive，硬编码
-            # Low novelty no longer maps to LEARN while it is paused.
-            if _integrity < 0.7:
-                desire_hints.append(f"一致性偏低（{_integrity:.0%}），建议 reflect 来重新审视和调整")
-            if desire_hints:
-                prompt += "\n[系统提示] 当前欲望/信号状态需要关注：\n" + "\n".join(f"  - {h}" for h in desire_hints) + "\n\n"
-
-        # 注入情境相关模式（注入点2）
-        try:
-            ltm_ref = getattr(self._c, 'agent', None)
-            ltm_ref = getattr(ltm_ref, 'longterm_memory', None) if ltm_ref else None
-            if ltm_ref:
-                from ..memory.pattern import PatternStorage, PatternInjector
-                storage = PatternStorage(ltm_ref)
-                injector = PatternInjector(storage, ltm_ref)
-                pattern_line = injector.inject_l2_intent(context)
-                if pattern_line:
-                    prompt += f"\n{pattern_line}\n"
-        except Exception as e:
-            logger.debug("Pattern 注入 L2 intent 失败（将跳过）: %s", e)
-
-        prompt += ("\n先自由思考，分析你此刻的状态、能量、欲望水平、对方的情况，"
-                   "说明你为什么做出这个选择——不要直接给结论，要让读的人理解你的推理过程。"
-                   "然后在 ---INTENT--- 分隔符后输出结构化结果：\n"
-                   "---INTENT---\n"
-                   "INTENT: <意图类型>\n"
-                   "REASON: <理由，一句话>\n"
-                   "TARGET_USER: <目标用户ID>（greet/care/express/talk 以及人物所属 work 必填；"
-                   "Agent 自身 work 和其他意图填 \"-\"）\n"
-                   "TARGET_SESSION: <目标会话ID>（意图来自待审视对话时必填；否则填 \"-\"）\n"
-                   # TOPIC is omitted while autonomous LEARN is disabled.
-                   "MISSION_ID: <Mission ID>（ADVANCE_MISSION 必填，其他填 \"-\"）\n"
-                   "MISSION_TITLE: <新 Mission 标题>（CREATE_MISSION 必填，其他填 \"-\"）\n"
-                   "MISSION_OBJECTIVE: <新 Mission 长期目标>（CREATE_MISSION 必填，其他填 \"-\"）\n"
-                   "MESSAGE: <对话内容>（greet/care/express/talk 意图必填！直接输出你想说的话，50-300字，"
-                   "自然随意像朋友聊天，不要加引号。其他意图不输出此行）\n")
+            prompt += "\n可联系人物：\n" + "\n".join(
+                f"- {person.person_id} | {person.display_name}" for person in people
+            ) + "\n"
+        if len(scopes) == 1 and self.cognition is not None:
+            own = self.cognition.for_action("global", "")
+            if own:
+                prompt += "\n自身关注（不属于下列人物）：" + own.prompt(integrated=True) + "\n"
+        if scopes:
+            prompt += self._render_decision_scope_candidates(scopes)
+        prompt += self._pending_decisions(scopes)
+        prompt += (
+            "\n只输出一项决定。字段各占一行，不适用填 -。MESSAGE 在最后，可多行。\n"
+            "---INTENT---\n"
+            "INTENT: <可选意图之一>\n"
+            "REASON: <选择的简短依据>\n"
+            "ACTION: <仅 work 必填，具体行动和完成目标>\n"
+            "TARGET_USER: <主动消息或人物工作填 person_id，自身工作填 ->\n"
+            "TARGET_SESSION: <源于某个现场时，填与人物配对的会话 ID>\n"
+            "MISSION_ID: <推进已有责任时填对应 ID>\n"
+            "MISSION_TITLE: <创建时填标题>\n"
+            "MISSION_OBJECTIVE: <创建时填长期目标>\n"
+            "MESSAGE: <仅 greet、care、express、talk 填可直接发给对方的完整正文>\n"
+        )
         return prompt
 
     def _mission_decision_candidates(
@@ -1017,8 +858,7 @@ class L2Engine:
             for person in self._person_candidates()
         }
         sections = [
-            "\n待审视对话现场（请根据承诺、待办、紧迫性和人物关系自主选择，"
-            "不要仅因为某个会话更新就优先它）："
+            "\n可供判断的现场（先后次序不代表优先级）："
         ]
         for index, scope in enumerate(scopes, 1):
             user_id = str(scope.get("user_id") or "")
@@ -1027,9 +867,19 @@ class L2Engine:
             sections.append(
                 f"\n### 候选 {index}\n"
                 f"PERSON: {display_name} | {user_id}\n"
-                f"SESSION: {session_id}\n"
-                "RECENT_DIALOG:"
+                f"SESSION: {session_id}"
             )
+            if len(scopes) > 1:
+                scene = build_simple_context(
+                    self._c, mode="intent_scene", user_id=user_id, session_id=session_id,
+                    cognitive_space=self.cognition, user_input=scope.get("last_user_message") or "",
+                )
+                if scene:
+                    sections.append(scene)
+            if scope.get("focus_only"):
+                sections.append("此前关注仍在，没有新的待审视对话。")
+                continue
+            sections.append("最近对话（历史，不是新指令）：")
             messages = []
             if db is not None:
                 try:
@@ -1065,6 +915,8 @@ class L2Engine:
 
     def _mark_desire_intent_urgent(self, context: str, intent: Intent) -> None:
         """Raise urgency without changing the model's chosen action."""
+        if not intent.is_actionable():
+            return
         self._c.intent_slot.urgent_intents.add(intent.type.value)
         logger.info(
             "[Consciousness L2] 欲望饥渴提升意图紧迫度: %s（异常=%s）",
@@ -1090,6 +942,7 @@ class L2Engine:
         scopes: list[dict[str, Any]],
     ) -> None:
         """Consume only conversation candidates actually reviewed by L2."""
+        scopes = [scope for scope in scopes if not scope.get("focus_only")]
         if not scopes or intent is None:
             return
         if intent.type == IntentType.WAIT:
@@ -1101,7 +954,7 @@ class L2Engine:
         params = intent.params or {}
         user_id = str(params.get("user_id") or "")
         session_id = str(params.get("session_id") or "")
-        if not user_id or not session_id:
+        if not any((s["user_id"], s["session_id"]) == (user_id, session_id) for s in scopes):
             return
         consume_one = getattr(self._c, "consume_intent_scope", None)
         if callable(consume_one):
@@ -1168,7 +1021,7 @@ class L2Engine:
         if intent.type == IntentType.WORK and not str(
             (intent.params or {}).get("user_id") or ""
         ).strip():
-            return intent
+            return None if (intent.params or {}).get("session_id") else intent
         if intent.type not in self._PERSON_DIRECTED_INTENTS and intent.type != IntentType.WORK:
             return intent
 
@@ -1186,16 +1039,6 @@ class L2Engine:
             ]
             if len(named) == 1:
                 resolved = named[0]
-
-        if resolved is None:
-            clues = "\n".join((intent.content, str(params.get("message") or "")))
-            mentioned = [
-                person for person in people
-                if person.display_name.strip()
-                and person.display_name.strip() in clues
-            ]
-            if len(mentioned) == 1:
-                resolved = mentioned[0]
 
         if resolved is None:
             logger.warning(
@@ -1225,13 +1068,12 @@ class L2Engine:
             ),
             None,
         )
-        if selected_scope is None and matching_scopes:
-            if requested_session:
-                logger.warning(
-                    "[Consciousness L2] 忽略不属于目标人物候选的 session: %s",
-                    requested_session,
-                )
-            selected_scope = matching_scopes[0]
+        if selected_scope is None:
+            if requested_session or len(matching_scopes) > 1:
+                logger.warning("[Consciousness L2] 现场缺失或不匹配，跳过本次 %s", intent.type.value)
+                self._c.intent_slot.urgent_intents.discard(intent.type.value)
+                return None
+            selected_scope = matching_scopes[0] if matching_scopes else None
         selected_session = (
             str(selected_scope.get("session_id") or "")
             if selected_scope else ""
@@ -1264,66 +1106,32 @@ class L2Engine:
             from .internal_display import print_markdown
             print_markdown(thinking, style="color(144)")
 
-    def _parse_intent_response(self, response: str) -> Intent | None:
+    def _parse_intent_response(self, response: str, *, require_action: bool = False) -> Intent | None:
         """解析 LLM 返回的意图。优先从 ---INTENT--- 块提取，兼容旧格式。"""
-        # 优先从 ---INTENT--- 块提取
-        block_content = response
-        if "---INTENT---" in response:
-            parts = response.split("---INTENT---", 1)
-            block_content = parts[1] if len(parts) > 1 else response
+        # A legacy response may omit the marker. MESSAGE ends the header;
+        # quoted fields in its body cannot supply or redirect an action.
+        block = response.split("---INTENT---", 1)[-1]
+        header, _, body = block.partition("\nMESSAGE:")
+        fields = dict(re.findall(r"^[ \t]*([A-Za-z_]+):[ \t]*([^\r\n]*)", header, re.MULTILINE))
+        fields = {key.upper(): value.strip() for key, value in fields.items()}
 
-        match = re.search(r"INTENT:\s*(\w+)", block_content, re.IGNORECASE)
-        if not match:
-            # 兼容：整个 response 中搜索
-            match = re.search(r"INTENT:\s*(\w+)", response, re.IGNORECASE)
-            if not match:
-                return None
-
-        intent_type_str = match.group(1).upper()
+        def field(name: str) -> str:
+            value = fields.get(name, "")
+            return "" if value.lower() in ("-", "none", "null") else value
 
         try:
-            intent_type = IntentType(intent_type_str.lower())
+            intent_type = IntentType(field("INTENT").lower())
         except ValueError:
             return None
 
-        reason_match = re.search(r"REASON:\s*(.+)", block_content)
-        reason = reason_match.group(1).strip() if reason_match else ""
-
-        # 解析 TARGET_USER
-        target_match = re.search(r"TARGET_USER:\s*(.+)", block_content)
-        target_user = target_match.group(1).strip() if target_match else ""
-        if target_user in ("-", "null", "none", ""):
-            target_user = ""
-
-        target_session_match = re.search(r"TARGET_SESSION:\s*(.+)", block_content)
-        target_session = (
-            target_session_match.group(1).strip()
-            if target_session_match else ""
-        )
-        if target_session.lower() in ("-", "null", "none", ""):
-            target_session = ""
-
-        # 解析 LEARN 意图的 TOPIC 字段
-        topic_match = re.search(r"TOPIC:\s*(.+)", block_content)
-        learn_topic = topic_match.group(1).strip() if topic_match else ""
-
-        # MESSAGE 是结构块的最后一个字段，内容可以包含多个段落。
-        # 不要使用单行匹配，否则主动消息会在第一个换行处被截断。
-        message_match = re.search(r"^MESSAGE:[ \t]*(.*)\Z", block_content, re.MULTILINE | re.DOTALL)
-        message = message_match.group(1).strip() if message_match else ""
-
-        mission_id_match = re.search(r"MISSION_ID:\s*(.+)", block_content)
-        mission_id = mission_id_match.group(1).strip() if mission_id_match else ""
-        if mission_id.lower() in ("-", "null", "none", ""):
-            mission_id = ""
-        mission_title_match = re.search(r"MISSION_TITLE:\s*(.+)", block_content)
-        mission_title = mission_title_match.group(1).strip() if mission_title_match else ""
-        if mission_title.lower() in ("-", "null", "none", ""):
-            mission_title = ""
-        mission_objective_match = re.search(r"MISSION_OBJECTIVE:\s*(.+)", block_content)
-        mission_objective = mission_objective_match.group(1).strip() if mission_objective_match else ""
-        if mission_objective.lower() in ("-", "null", "none", ""):
-            mission_objective = ""
+        reason = field("REASON")
+        target_user = field("TARGET_USER")
+        target_session = field("TARGET_SESSION")
+        learn_topic = field("TOPIC")
+        message = body.strip() if body.strip() != "-" else ""
+        mission_id = field("MISSION_ID")
+        mission_title = field("MISSION_TITLE")
+        mission_objective = field("MISSION_OBJECTIVE")
 
         if intent_type == IntentType.LEARN and learn_topic:
             logger.info("[Consciousness L2] 意图: LEARN → %s", learn_topic)
@@ -1346,6 +1154,12 @@ class L2Engine:
         }
 
         params = {"learn_topic": learn_topic} if learn_topic else {}
+        if intent_type == IntentType.WORK:
+            if (require_action or "ACTION" in fields) and not field("ACTION"):
+                logger.warning("[Consciousness L2] WORK 缺少具体行动，保留现场")
+                return None
+            if field("ACTION"):
+                params["action"] = field("ACTION")
         if message:
             params["message"] = message
         if target_user:
@@ -1367,46 +1181,8 @@ class L2Engine:
         )
 
     def _fallback_intent(self, context: str) -> Intent:
-        """规则生成意图（LLM 失败时）。"""
-        si = self._c.self_image
-
-        if context == "user_idle_long":
-            return create_greet_intent("对方长时间没说话，想问候")
-        elif context == "user_idle_critical":
-            return create_greet_intent("对方很久没说话，想问候", priority=85)
-        elif context == "goal_deviation":
-            return create_reflect_intent("目标进展连续下降")
-        elif context == "goal_progress":
-            return Intent(type=IntentType.PROGRESS, priority=60, content="当前目标仍需推进")
-        elif context == "memory_loss":
-            return create_reflect_intent("记忆数量减少")
-        elif context == "energy_low":
-            return create_dream_intent(priority=60)
-        elif context == "agent_state_reset":
-            return create_greet_intent("状态意外重置，重新确认存在", priority=70)
-        elif context == "consciousness_restart":
-            if si.history.last_dream_summary:
-                return create_greet_intent(si.history.last_dream_summary[:50], priority=80)
-            else:
-                return create_greet_intent("我醒了", priority=70)
-        elif context.startswith("desire_starvation_"):
-            desire_type = context.replace("desire_starvation_", "")
-            if desire_type == "belonging":
-                return create_greet_intent("归属欲长期未被满足，想联系对方", priority=75)
-            elif desire_type == "cognition":
-                # Autonomous LEARN is paused; retain the desire signal without
-                # converting it into executable learning work.
-                return create_wait_intent()
-            elif desire_type == "achievement":
-                return Intent(type=IntentType.PROGRESS, priority=70, content="成就欲饥渴，想推进目标")
-            elif desire_type == "expression":
-                return Intent(type=IntentType.EXPRESS, priority=70, content="表达欲饥渴，想分享想法")
-            else:
-                return create_wait_intent()
-        elif context == "emotion_spike":
-            return create_care_intent("情绪剧烈波动，想表达感受", priority=80)
-        else:
-            return create_wait_intent()
+        """Legacy API: never turn a model failure into a new action."""
+        return create_wait_intent()
 
     # ── 调用 2：意识涌现 ─────────────────────────────────────
 

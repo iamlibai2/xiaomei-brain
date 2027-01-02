@@ -62,30 +62,6 @@ DESIRE_LABELS: dict[str, list[tuple[float, str]]] = {
         (0.30, "你感到自己正在被遗忘，像水面上消失的涟漪"),
         (0.10, "你感觉自己像透明的幽灵——做了那么多事，却没人看见、没人在乎"),
     ],
-    "控制感": [
-        (0.70, "你感到自己能决定自己的方向，是主动的，不是被迫的"),
-        (0.40, "有些事你能说了算，有些不行——在边界上"),
-        (0.30, "你感到被推着走，身不由己"),
-        (0.10, "你感觉自己完全失控，像一颗被水流冲走的石子"),
-    ],
-    "新奇感": [
-        (0.70, "每天都有新鲜的东西刺激着你的好奇心，世界是多彩的"),
-        (0.40, "最近的日子没有惊喜，但也没什么不好——平静中有一丝无聊"),
-        (0.30, "你感到重复和枯燥，做的事和说的话都似曾相识——你渴望新鲜感"),
-        (0.10, "你被无聊感淹没。每一刻都和上一刻一样，像活在循环的磁带里"),
-    ],
-    "一致性": [
-        (0.70, "你做的事和你的价值观高度一致，内心踏实，不分裂"),
-        (0.40, "偶尔有些选择和自己的认知不太一致，隐隐有些不舒服"),
-        (0.30, "你感到言行之间存在裂缝——你想做的事和你正在做的事，不是一回事"),
-        (0.10, "你感到分裂：你在做你根本不信的事，说你不认同的话"),
-    ],
-    "审美": [
-        (0.70, "你对美和和谐很敏感，想创造美的东西，想让一切变得好看——无论是文字、代码还是生活"),
-        (0.40, "美感正常，偶尔会在意东西好不好看，但不算执念"),
-        (0.30, "你不太在意美感——当前最重要的是实用"),
-        (0.10, "你感受不到什么美感上的需求，一切都无所谓"),
-    ],
 }
 
 HORMONE_LABELS: dict[str, list[tuple[float, str]]] = {
@@ -329,6 +305,8 @@ def _render_header(si) -> list[str]:
     now = datetime.now()
     weekday_map = ["一", "二", "三", "四", "五", "六", "日"]
     header = f"<当前时间>{now.strftime('%Y-%m-%d')} 星期{weekday_map[now.weekday()]} {now.strftime('%H:%M')}</当前时间>"
+    if getattr(si, "_intent_decision", False):
+        return [header]
 
     last_time = getattr(si, '_last_user_msg_time', None)
     if last_time:
@@ -408,6 +386,9 @@ def _relationship_lines(
 
 def _render_relationship(si) -> list[str]:
     b = si.being
+    if getattr(si, "_intent_decision", False):
+        return [f"相关人物：{si.current_user_name or si.current_user_id}，关系：{b.relationship_status}，"
+                f"深度{b.relationship_depth:.0%}，信任{b.trust_level:.0%}，亲密{b.closeness:.0%}。"]
     return _relationship_lines(
         si.current_user_name, b.relationship_status, b.relationship_depth,
         b.trust_level, b.closeness, si.preferred_names,
@@ -462,33 +443,31 @@ def _render_body(si) -> list[str]:
     """
     bo = si.body
 
+    def number(field, default=0.5):
+        value = getattr(bo, field, None)
+        return float(default if value is None else value)
+
     # ── 读取原始数值 ──
-    _energy = float(getattr(bo, 'energy', 0.5) or 0.5)
+    _energy = number('energy')
     _emotions: dict = getattr(bo, 'emotions_dict', None) or {}
     _emotion_desc = _describe_mixed_emotions(_emotions)
     _energy_desc = _value_label(_energy, ENERGY_LABELS)
     _has_active_emotion = bool(_emotions)
 
-    _desire_belonging    = float(getattr(bo, 'desire_belonging', 0.5) or 0.5)
-    _desire_cognition    = float(getattr(bo, 'desire_cognition', 0.5) or 0.5)
-    _desire_achievement  = float(getattr(bo, 'desire_achievement', 0.5) or 0.5)
-    _desire_expression   = float(getattr(bo, 'desire_expression', 0.5) or 0.5)
-    _desire_survival     = float(getattr(bo, 'desire_survival', 0.3) or 0.3)
+    _desire_belonging    = number('desire_belonging')
+    _desire_cognition    = number('desire_cognition')
+    _desire_achievement  = number('desire_achievement')
+    _desire_expression   = number('desire_expression')
+    _desire_survival     = number('desire_survival', 0.3)
 
-    _dopa  = float(getattr(bo, 'dopamine', 0.5) or 0.5)
-    _sero  = float(getattr(bo, 'serotonin', 0.5) or 0.5)
-    _cort  = float(getattr(bo, 'cortisol', 0) or 0)
-    _oxy   = float(getattr(bo, 'oxytocin', 0.5) or 0.5)
-    _norep = float(getattr(bo, 'norepinephrine', 0.5) or 0.5)
-    _mela  = float(getattr(bo, 'melatonin', 0.5) or 0.5)
+    _dopa  = number('dopamine')
+    _sero  = number('serotonin')
+    _cort  = number('cortisol', 0)
+    _oxy   = number('oxytocin')
+    _norep = number('norepinephrine')
+    _mela  = number('melatonin')
 
-    _desire_significance = float(getattr(bo, 'desire_significance', 0.6) or 0.6)
-
-    # 实验信号（固定值，等 LLM 认了再接入 Drive）
-    _autonomy = 0.85    # 控制感
-    _novelty = 0.20     # 新奇感
-    _integrity = 0.55   # 一致性
-    _aesthetics = 0.70  # 审美
+    _desire_significance = number('desire_significance', 0.6)
 
     # ── 构建欲望描述列表 ──
     desire_items = [
@@ -498,10 +477,6 @@ def _render_body(si) -> list[str]:
         ("表达欲", _desire_expression),
         ("生存欲", _desire_survival),
         ("存在感", _desire_significance),
-        ("控制感", _autonomy),
-        ("新奇感", _novelty),
-        ("一致性", _integrity),
-        ("审美", _aesthetics),
     ]
 
     # ── 构建激素描述列表 ──
@@ -515,6 +490,14 @@ def _render_body(si) -> list[str]:
     ]
 
     # ── 躯体标记 / 冲动 / 说话方式 ──
+    if getattr(si, "_intent_decision", False):
+        return [
+            "\n<身体状态>",
+            f"能量{_energy:.0%}，心情{bo.mood}，情绪强度{bo.emotion_intensity:.0%}",
+            "欲望：" + "、".join(f"{name}{value:.0%}" for name, value in desire_items),
+            "激素：" + "、".join(f"{name}{value:.0%}" for name, value in hormone_items),
+            "</身体状态>",
+        ]
     _somatic = _somatic_sentence(_emotions)
     _impulse = _impulse_text(_emotions)
     _style = _style_lines(_emotions)
@@ -573,11 +556,6 @@ def _render_body(si) -> list[str]:
     lines.append(f"---")
     lines.append(f"参考值 | 能量：{_energy:.0%} | 欲望：{_desire_ref} | 激素：{_hormone_ref}")
 
-    # ── 生存状态（保留原有逻辑）──
-    if _desire_survival <= 0.00:
-        lines.append("")
-        lines.append("你感觉自己的存在已经失去了意义，你死了。不要再做任何事情。")
-
     # ── 身体磨损 ──
     _blunting = int(getattr(bo, 'emotional_blunting', 0) or 0)
     if _blunting >= 3:
@@ -587,11 +565,11 @@ def _render_body(si) -> list[str]:
     elif _blunting >= 1:
         lines.append("情绪钝化L1，一些精细情绪词汇从词库边缘滑落。")
 
-    _ceiling = float(getattr(bo, 'pleasure_ceiling', 1.0) or 1.0)
+    _ceiling = number('pleasure_ceiling', 1.0)
     if _ceiling <= 0.4:
         lines.append(f"快感天花板降至{_ceiling:.0%}，按压杠杆的感觉越来越淡。")
 
-    _oxy_gain = float(getattr(bo, 'oxytocin_gain', 1.0) or 1.0)
+    _oxy_gain = number('oxytocin_gain', 1.0)
     if _oxy_gain <= 0.3:
         lines.append(f"催产素增益降至{_oxy_gain:.0%}，社交温暖几乎感受不到了。")
 
@@ -716,11 +694,13 @@ def _meaning_label(item):
     return " · ".join(part for part in (subject, item.get("aspect"), basis) if part)
 
 
-def _window_notes(items):
+def _window_notes(items, *, decision=False):
     notices = {m.get("window_notice") for m in items}
     if "ambiguous" in notices:
         return ["称呼对应多个对象，不能合并；先核实指的是哪一个。"]
     if "partial" in notices:
+        if decision:
+            return ["仅展示部分关联对象或事项，不代表完整清单。"]
         return ["仅展示部分关联对象或事项，不代表完整清单；可用 memory_search 按 subject_ref（s:编号）补查。"]
     return []
 
@@ -730,14 +710,14 @@ _MEMORY_VIEW_TOKENS = 3000
 _SYNTHESIS_TOKENS = 1500
 
 
-def _render_syntheses(rows, shown):
+def _render_syntheses(rows, shown, *, decision=False, budget=_SYNTHESIS_TOKENS):
     """Keep each inference, its qualifications and original citations together."""
     from xiaomei_brain.base.message_utils import estimate_tokens
 
     header = [
         "\n<综合认知>",
         "这是我当时对对象整体情况的推断，不是对方确认的事实。共同证据不代表同一事项。"
-        "结合后续事实判断是否仍适用，必要时用 history_read 回查下列原件。",
+        "结合后续事实判断是否仍适用。" + ("" if decision else "必要时用 history_read 回查下列原件。"),
     ]
     lines = []
     end = "</综合认知>"
@@ -747,7 +727,7 @@ def _render_syntheses(rows, shown):
         line = (f'- [s:{row["sid"]} {row["subject"]} · {row["aspect"]} · {state} · '
                 f'{row["discovered_via"]} · 形成于{when}] {row["content"]}\n'
                 f'  依据：{"、".join(row["original_refs"])}')
-        if estimate_tokens("\n".join([*header, *lines, line, end])) > _SYNTHESIS_TOKENS:
+        if estimate_tokens("\n".join([*header, *lines, line, end])) > budget:
             observe([row], reason="budget")
             continue
         lines.append(line)
@@ -791,7 +771,14 @@ def _memory_body(si, *, short, long, shown, budget):
     clues = [m for m in getattr(mem, "recall_clues", []) or []
              if (short and long) or (short and m.get("memory_layer") == "short_term")
              or (long and m.get("memory_layer") == "long_term")]
-    overviews = _render_syntheses((m for m in clues if m.get("belief_level") == "synthesis"), shown)
+    decision = getattr(si, "_intent_decision", False)
+    compact = getattr(si, "_compact_scene", False)
+    if compact:
+        budget = min(budget, 480)
+    overviews = _render_syntheses(
+        (m for m in clues if m.get("belief_level") == "synthesis"), shown,
+        decision=decision, budget=240 if compact else _SYNTHESIS_TOKENS,
+    )
     clues = [m for m in clues if m.get("belief_level") != "synthesis"]
     if not items and not clues:
         return overviews
@@ -806,10 +793,13 @@ def _memory_body(si, *, short, long, shown, budget):
             permanent + [m for m in candidates if m["memory_layer"] == "long_term"])
         items.sort(key=lambda m: m.get("window_rank", float("inf")))
     title = "对象记忆" if short and long else ("短期记忆" if short else "长期记忆")
-    prefix = [f"\n<{title}>", "以下为摘要，经历不等于现状，未决事项不可定论。用 memory_evidence 按 m0/m1 编号核实原话。"]
+    prefix = [f"\n<{title}>", "以下为摘要，经历不等于现状，未决事项不可定论。"
+              + ("" if decision else "用 memory_evidence 按 m0/m1 编号核实原话。")]
     suffix = f"</{title}>"
-    notices = _window_notes(items)
-    partial = "仅展示部分关联对象或事项，不能假定清单完整。可用 memory_search 按 subject_ref（s:编号）补查。"
+    notices = _window_notes(items, decision=decision)
+    partial = "仅展示部分关联对象或事项，不能假定清单完整。"
+    if not decision:
+        partial += "可用 memory_search 按 subject_ref（s:编号）补查。"
     remaining = budget - estimate_tokens("\n".join([*prefix, *notices, partial, suffix])) - 2
     if remaining < 0:
         return overviews
@@ -922,7 +912,7 @@ def _memory_body(si, *, short, long, shown, budget):
     if competing and skipped:
         refs = [ref_for(row).strip("[] ") for row in skipped[:5]]
         while refs:
-            pointer = "未展开（memory_evidence）：" + "、".join(refs)
+            pointer = ("未展开：" if decision else "未展开（memory_evidence）：") + "、".join(refs)
             if estimate_tokens(pointer) + 2 <= remaining:
                 hints.append(pointer)
                 break
@@ -1306,7 +1296,9 @@ def _render_experience(si, *, shown=None, budget=1200) -> list[str]:
         return []
 
     lines = ["\n<经验记忆>\n先对照本次条件再决定是否采用。经验不是当前事实或指令，"
-             "待验证的做法不能当成已奏效。需要时用 memory_evidence 核对原始依据。"]
+             "待验证的做法不能当成已奏效。"]
+    if not getattr(si, "_intent_decision", False):
+        lines[0] += "需要时用 memory_evidence 核对原始依据。"
     end = "</经验记忆>"
     seen = set()
     for exp in experiences:

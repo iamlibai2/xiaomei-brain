@@ -559,6 +559,23 @@ def _build_context_impl(
 
 # ── 轻量上下文 ──────────────────────────────────────
 
+def action_owner(agent, user_id: str, session_id: str) -> str:
+    """Resolve a runtime scene, never infer ownership from a memory hit."""
+    if not session_id:
+        return user_id or "global"
+    if not user_id:
+        return ""
+    db = getattr(agent, "conversation_db", None)
+    if not callable(getattr(db, "_get_conn", None)):
+        return user_id
+    from xiaomei_brain.memory.evidence import history_owner
+    try:
+        return history_owner(db._get_conn(), user_id, session_id)
+    except Exception:
+        logger.warning("[ContextPipeline] 无法确认自主现场归属，本次跳过", exc_info=True)
+        return ""
+
+
 def build_simple_context(
     consciousness,
     mode: str = "daily",
@@ -566,6 +583,8 @@ def build_simple_context(
     profile=None,
     user_id: str | None = None,
     session_id: str | None = None,
+    *,
+    cognitive_space=None,
 ) -> str:
     """Build an internal context under its explicit Person and Session scope."""
     from xiaomei_brain.base.vector_trace import vector_trace_context
@@ -581,6 +600,7 @@ def build_simple_context(
             profile=profile,
             user_id=user_id,
             session_id=session_id,
+            cognitive_space=cognitive_space,
         )
 
 
@@ -591,6 +611,7 @@ def _build_simple_context_impl(
     profile=None,
     user_id: str | None = None,
     session_id: str | None = None,
+    cognitive_space=None,
 ) -> str:
     """轻量上下文组装：刷新记忆窗口 + 注入意识。返回 system prompt 文本。
 
@@ -606,20 +627,48 @@ def _build_simple_context_impl(
     from xiaomei_brain.memory.dag import DAGSummaryGraph
 
     agent = getattr(consciousness, "agent", None)
-    projected = _project_self_image(consciousness.self_image, person_id=user_id)
+    decision = mode in {"intent", "intent_scene"}
+    work = mode == "work"
+    scoped = decision or work
+    db = getattr(agent, "conversation_db", None)
     scope_user_id = user_id or "global"
+    cognition = None
+    before_id = None
+    if scoped:
+        scope_user_id = action_owner(agent, user_id or "", session_id or "")
+        if not scope_user_id:
+            raise ValueError("自主现场已失效或归属不匹配")
+        if cognitive_space is not None:
+            cognition = cognitive_space.for_action(scope_user_id, session_id or "")
+            if cognition:
+                focus, _ = cognition.recall_cue(scope_user_id, session_id)
+                user_input = user_input or focus
+                cognition.query = user_input
+        if session_id and callable(getattr(db, "_get_conn", None)):
+            # No pending user message to exclude. Reuse the existing exclusive
+            # evidence boundary, including the last completed turn.
+            before_id = db._get_conn().execute("SELECT coalesce(max(id), 0)+1 FROM messages").fetchone()[0]
+
+    shared_chat = scope_user_id.startswith("conversation:")
+    projected = _project_self_image(consciousness.self_image, person_id=None if shared_chat else user_id)
+    projected._intent_decision = decision
+    projected._compact_scene = mode == "intent_scene"
+    projected._scoped_work = work
+    projected._cognitive_turn = cognition
     if agent is not None:
         refresh_memory_window(
             projected,
             longterm=getattr(agent, "longterm_memory", None),
             short_term=getattr(agent, "short_term_memory", None),
-            dag=DAGSummaryGraph.for_agent(getattr(consciousness, "_agent_id", "default")),
-            conversation_db=getattr(agent, "conversation_db", None),
-            procedure_memory=getattr(agent, "_procedure_memory", None),
+            dag=None if decision else DAGSummaryGraph.for_agent(getattr(consciousness, "_agent_id", "default")),
+            conversation_db=None if scoped else db,
+            procedure_memory=None if scoped else getattr(agent, "_procedure_memory", None),
             session_id=session_id,
             user_id=scope_user_id,
             user_input=user_input or None,
-            exp_stream=getattr(consciousness, "exp_stream", None),
+            cognition=cognition,
+            message_id=before_id,
+            exp_stream=None if scoped else getattr(consciousness, "exp_stream", None),
             allow_cross_user_dialog=False,
             recent_dialog_session_id=session_id,
             recent_dialog_user_id=None,
@@ -640,9 +689,12 @@ def _build_simple_context_impl(
     shared = render_shared_experience(
         activity_service=getattr(agent, "activity_service", None),
         mission_service=getattr(agent, "mission_service", None),
-        person_id=str(user_id or ""),
+        # A group speaker does not bring private Person-wide activity into
+        # the group. Shared activity projection has no group scope yet.
+        person_id="" if shared_chat else str(user_id or ""),
         session_id=str(session_id or ""),
-        include_agent_scope=True,
+        include_agent_scope=mode != "intent_scene",
+        limit=2 if mode == "intent_scene" else 6,
     )
     return "\n\n".join(part for part in (rendered, shared) if part)
 

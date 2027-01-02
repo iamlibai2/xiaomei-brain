@@ -44,6 +44,23 @@ def inject_consciousness(si, mode: str = "daily", user_input: str = "",
             type(si.perception),
         )
 
+    if mode == "intent_scene":
+        return _join_sections(si, ("memory_view", _render_memory_view), memory_rows=memory_rows)
+    if mode == "intent":
+        # Recent messages, pending intentions and results have their own scoped
+        # sources. Do not echo the global Desk or the experience stream here.
+        return _join_sections(
+            si,
+            ("header", _render_header),
+            ("being", _render_being),
+            ("cornerstone", _render_cornerstone),
+            ("essence", _render_essence),
+            ("body", _render_body),
+            ("memory_view", _render_memory_view),
+            ("experience", _render_experience),
+            memory_rows=memory_rows,
+        )
+
     _assemble_map = {
         "flow":     _assemble_flow,
         "daily":    _assemble_daily,
@@ -54,7 +71,7 @@ def inject_consciousness(si, mode: str = "daily", user_input: str = "",
         "proactive": _assemble_proactive,
         "internal": _assemble_internal,
     }
-    assemble = _assemble_map.get(mode, _assemble_daily)
+    assemble = _assemble_task if mode == "work" else _assemble_map.get(mode, _assemble_daily)
     return assemble(si, memory_rows=memory_rows)
 
 
@@ -71,6 +88,8 @@ def _join_sections(si, *sections, memory_rows=None) -> str:
             rendered.extend(render(si, short=policy.get("short_term_memories", True) is not False,
                                    long=policy.get("long_term_memories", True) is not False,
                                    shown=memory_rows, cognition=getattr(si, "_cognitive_turn", None)))
+            continue
+        if getattr(si, "_scoped_work", False) and name in {"desk", "learn_queue", "observed"}:
             continue
         if policy.get(name, True) is False:
             continue

@@ -53,16 +53,17 @@ class AttentionState:
     items: tuple[Focus, ...] = ()
     paused: bool = False
     next_id: int = 1
+    background: bool = False
 
     def at(self, now: float) -> AttentionState:
         items = tuple(item for item in self.items if now - item.touched_at < FADE_AFTER)
         # A fading foreground never promotes the next item implicitly.
-        paused = self.paused or bool(self.items and now - self.items[0].touched_at >= BACKGROUND_AFTER)
-        return replace(self, items=items, paused=paused)
+        background = bool(items and now - items[0].touched_at >= BACKGROUND_AFTER)
+        return replace(self, items=items, background=background)
 
     @property
     def current(self) -> Focus | None:
-        return self.items[0] if self.items and not self.paused else None
+        return self.items[0] if self.items and not self.paused and not self.background else None
 
     def matching(self, consulted: frozenset[str]) -> tuple[Focus, ...]:
         return tuple(a for a in self.items if consulted.intersection(a.refs))
@@ -117,7 +118,7 @@ class AttentionState:
         if change.get("done") is True:
             if key == "new":
                 return self
-            return replace(self, items=remaining, paused=self.paused or item == self.current)
+            return replace(self, items=remaining, paused=self.paused or item == self.items[0])
         if "done" in change and change["done"] is not False:
             return self
         focus = change.get("focus", item.focus)

@@ -119,6 +119,23 @@ class CognitiveSpace:
             self._own.attention = replace(after, items=after.items[:_CAPACITY])
             return after.current
 
+    def decision_keys(self) -> list[tuple[str, str]]:
+        """Live scenes, not new messages. The caller must still verify their owners."""
+        with self._lock:
+            now = self._clock()
+            return [key for key, scene in reversed(self._states.items())
+                    if not scene.attention.paused and scene.attention.at(now).items]
+
+    def for_action(self, owner: str, session_id: str) -> CognitiveTurn | None:
+        """Read one existing scene without opening, renewing or switching it."""
+        key = (owner, session_id)
+        with self._lock:
+            scene = self._own if key == ("global", "") else self._states.get(key)
+            if self._closed or scene is None or scene.attention.paused:
+                return None
+            view = CognitiveTurn(self, key, scene, {}, self._clock(), "", readonly=True)
+            return view if view.previous.items or view.recall_cue(*key)[1] else None
+
     def activate_activity(self, run: ActivityRun, agent=None) -> bool:
         """Accept a scoped runtime record, not an ID supplied in a model response."""
         with self._lock:
@@ -248,8 +265,10 @@ class CognitiveTurn:
     """A frozen projection for one turn. Only committed lookups can cue a later turn."""
 
     def __init__(self, space: CognitiveSpace, key: tuple[str, str], previous: _State,
-                 continuation: dict[int, tuple[str, ...]], now: float, turn_id: str):
+                 continuation: dict[int, tuple[str, ...]], now: float, turn_id: str, *,
+                 readonly: bool = False):
         self._space = space
+        self.readonly = readonly
         self.key = key
         self._version = previous.attention
         self.previous = previous.attention.at(now)
@@ -274,9 +293,13 @@ class CognitiveTurn:
 
     def recall_cue(self, owner: str, session_id: str | None) -> tuple[str, tuple[str, ...]]:
         """A retrieval key from the frozen scene, before seeing any message hits."""
-        if self.key != (owner, session_id) or self.previous.paused:
+        if self.key != (owner, session_id or "") or self.previous.paused:
             return "", ()
         current = self._snapshot.current
+        if self.previous.background:
+            if not self.readonly:
+                return "", ()
+            current = self.previous.items[0]
         # Before the first review a deliberate reading is already a useful key.
         # Never renew a lookup with automatic results or a background association.
         readings = (a.ref for a in self._snapshot.active
@@ -359,6 +382,13 @@ class CognitiveTurn:
             # review is only a question to consider, not a second list of facts.
             return focus.focus.replace("<", "＜").replace(">", "＞")
 
+        if self.readonly:
+            if not self.previous.items:
+                return ""
+            lines = ["【此前关注】只提供线索，不是事实、任务或授权。"]
+            for item in self.previous.items[:2]:
+                lines.append(("前景：" if item == self.previous.current else "背景：") + direction(item))
+            return "\n".join(lines)
         lines = [_GUIDE]
         current = self.previous.current
         if self._selected:
@@ -383,7 +413,7 @@ class CognitiveTurn:
         self._finished = True
 
     def commit(self) -> bool:
-        if not self._finished:
+        if self.readonly or not self._finished:
             return False
         contacts = (self.observations.summary(automatic=True), self.observations.summary())
         with self._space._lock:
