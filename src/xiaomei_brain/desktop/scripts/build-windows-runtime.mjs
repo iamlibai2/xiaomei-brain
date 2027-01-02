@@ -24,6 +24,9 @@ const runtimePython = path.join(runtimePythonDir, "python.exe");
 const runtimeNodeDir = path.join(runtimeDir, "node");
 const runtimeArchive = path.join(runtimePackageDir, "agent-runtime.zip");
 const runtimeRequirements = path.join(desktopDir, "runtime-requirements.txt");
+const ripgrepVersion = "15.1.0";
+const ripgrepDistribution = `ripgrep-${ripgrepVersion}-x86_64-pc-windows-msvc`;
+const ripgrepArchiveSha256 = "124510b94b6baa3380d051fdf4650eaa80a302c876d611e9dba0b2e18d87493a";
 const nodeVersion = "24.15.0";
 const nodeDistribution = `node-v${nodeVersion}-win-x64`;
 const nodeArchiveName = `${nodeDistribution}.zip`;
@@ -118,6 +121,33 @@ async function downloadFile(url, destination) {
   }
   await pipeline(Readable.fromWeb(response.body), createWriteStream(partial));
   await rename(partial, destination);
+}
+
+async function installRipgrep() {
+  const archiveName = `${ripgrepDistribution}.zip`;
+  const archive = path.join(buildCacheDir, archiveName);
+  if (await hashFile(archive).catch(() => "") !== ripgrepArchiveSha256) {
+    console.log(`[runtime] downloading ripgrep ${ripgrepVersion}`);
+    await downloadFile(
+      `https://github.com/BurntSushi/ripgrep/releases/download/${ripgrepVersion}/${archiveName}`,
+      archive,
+    );
+    if (await hashFile(archive) !== ripgrepArchiveSha256) {
+      throw new Error(`ripgrep checksum mismatch: ${archive}`);
+    }
+  }
+  const temp = path.join(stageRoot, "ripgrep-extract");
+  await extract(archive, { dir: temp });
+  const destination = path.join(runtimeDir, "ripgrep");
+  await mkdir(destination, { recursive: true });
+  for (const file of ["rg.exe", "COPYING", "LICENSE-MIT", "UNLICENSE"]) {
+    await cp(path.join(temp, ripgrepDistribution, file), path.join(destination, file));
+  }
+  const version = execFileSync(path.join(destination, "rg.exe"), ["--version"], {
+    encoding: "utf8", windowsHide: true,
+  }).split(/\s+/)[1];
+  if (version !== ripgrepVersion) throw new Error(`Unexpected ripgrep version: ${version}`);
+  console.log(`[runtime] bundled ripgrep ${version}`);
 }
 
 async function installNodeRuntime() {
@@ -221,6 +251,7 @@ await cp(pythonBaseDir, runtimePythonDir, {
 });
 
 await installNodeRuntime();
+await installRipgrep();
 
 const uvExecutable = process.env.UV_EXE || "uv.exe";
 run(uvExecutable, [
@@ -248,6 +279,10 @@ run(runtimePython, [
     "import fastapi, lancedb, numpy, pip, psutil, pyarrow, xiaomei_brain",
     "import win32com.client",
     "from xiaomei_brain.cli.lifecycle import _build_restart_args",
+    "from xiaomei_brain.tools.builtin._grep import _rg_executable",
+    "from pathlib import Path",
+    "import sys",
+    "assert Path(_rg_executable()) == Path(sys.executable).parent.parent / 'ripgrep' / 'rg.exe'",
     "assert _build_restart_args('agent', ['--cli']) == ['agent']",
     "print('bundled runtime import check: ok')",
   ].join("; "),
@@ -302,6 +337,7 @@ const manifest = {
   agentVersion,
   pythonVersion: pythonInfo.version,
   nodeVersion,
+  ripgrepVersion,
   architecture: `x${pythonInfo.architecture}`,
   revision,
   embeddingBundled: false,
