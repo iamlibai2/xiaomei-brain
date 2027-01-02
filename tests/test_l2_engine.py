@@ -8,15 +8,140 @@ from xiaomei_brain.consciousness.l2_engine import L2Engine
 from xiaomei_brain.tools.registry import ToolRegistry
 
 
-def test_completed_conversations_remain_pending_per_person_and_session():
+def _conversation_state():
     consciousness = Consciousness.__new__(Consciousness)
     consciousness._last_interaction_user_id = ""
     consciousness._last_interaction_session_id = ""
     consciousness._intent_scope_lock = threading.Lock()
+    consciousness._intent_scope_version = 0
     consciousness._pending_intent_scopes = {}
     consciousness.self_image = SimpleNamespace(
         update_from_interaction=lambda *_args, **_kwargs: None,
     )
+    consciousness.agent = SimpleNamespace()
+    return consciousness
+
+
+def test_newer_completion_survives_wait_and_targeted_decisions():
+    for kind in (IntentType.WAIT, IntentType.WORK):
+        state = _conversation_state()
+        engine = L2Engine(state)
+        target = dict(user_id="alice", session_id="a")
+        state.on_user_interaction("进度？", "还没好", **target)
+        snapshot = engine._decision_scopes()
+        state.on_user_interaction("进度？", "已结束", **target)
+        decision = Intent(type=kind, priority=50, content="查看进度", params=target)
+        engine._finalize_decision_scopes(decision, snapshot)
+        remaining = engine._decision_scopes()
+        assert len(remaining) == 1 and remaining[0]["version"] != snapshot[0]["version"]
+        engine._finalize_decision_scopes(decision, remaining)
+        assert not state.pending_intent_scopes()
+
+
+def test_live_chat_progress_then_completion_are_distinct_from_history():
+    from xiaomei_brain.cognition import CognitiveSpace
+    from xiaomei_brain.consciousness.conscious_living import ConsciousLiving
+    from xiaomei_brain.consciousness.conversation_driver import ConversationDriver
+    from xiaomei_brain.consciousness.event_hub import EventHub
+    from xiaomei_brain.consciousness.living import LivingMessage
+    from xiaomei_brain.consciousness.turn_registry import ActiveTurnRegistry
+
+    state = _conversation_state()
+    parent = ConsciousLiving.__new__(ConsciousLiving)
+    parent.agent = state.agent
+    parent._active_turn_lock = threading.Lock()
+    parent._turn_registry = ActiveTurnRegistry()
+    hub = parent._event_hub = EventHub()
+    hub.subscribe(parent._turn_registry.handle_event)
+    engine = L2Engine(state)
+    space = parent.cognition = engine.cognition = CognitiveSpace(turn_progress=parent._turn_registry.snapshot)
+    hub.subscribe(space.observe_realtime)
+    msg = LivingMessage("整理草图", user_id="alice", session_id="a", turn_id="t")
+    rows = [
+        dict(role="user", content="之前的事"),
+        dict(role="user", content=msg.content, metadata='{"turn_id":"t"}'),
+        dict(role="user", content="下一个问题", metadata={"status": "queued"}),
+    ]
+    state.agent.conversation_db = SimpleNamespace(get_recent=lambda *args, **kw: rows)
+    ConversationDriver._deliver_message_start(parent, "a", "t")
+    parent.begin_active_turn(msg)
+    first = engine._decision_scopes()
+    assert first[0]["live_only"] and not state.pending_intent_scopes()
+    assert msg.content in engine._render_decision_scope_candidates(first)
+
+    state.on_user_interaction("之前的事", "好的", "alice", "a")
+    start = ConversationDriver._make_tool_event_callback("tool.start", "a", "t", parent)
+    done = ConversationDriver._make_tool_event_callback("tool.complete", "a", "t", parent)
+    start(1, "call1", "write", {"text": "私有参数"})
+    hub.publish("artifact.created", {"name": "未展示.svg"}, session_id="a", turn_id="t")
+    hub.publish("message.complete", {"status": "complete"}, session_id="a", turn_id="old")
+    assert not space.realtime_view("alice", "bob", "a")[0]
+    assert not space.realtime_view("alice", "alice", "b")[0]
+    scopes = engine._decision_scopes()
+    assert len(scopes) == 1 and not scopes[0].get("live_only")
+    prompt = engine._render_decision_scope_candidates(scopes)
+    assert "正在处理" in prompt and "write（执行中）" in prompt
+    assert prompt.count(msg.content) == 1 and "之前的事" in prompt
+    assert "未展示" not in prompt and "下一个问题" not in prompt and "私有参数" not in prompt
+    done(1, "call1", "write", 0.1, "内部工具结果")
+    prompt = engine._render_decision_scope_candidates(scopes)
+    assert "write（已执行）" in prompt and "内部工具结果" not in prompt
+
+    hub.publish("artifact.presented", {"name": "草图.svg"}, session_id="a", turn_id="t")
+    state.on_user_interaction(msg.content, "画好了", "alice", "a")
+    ConversationDriver._deliver_response(parent, "a", "t", "<THINK>内部内容</THINK>画好了")
+    rows.append(dict(role="user", content="改用蓝色", metadata=dict(
+        turn_id="extra", steered_into_turn_id="t", status="completed")))
+    rows.append(dict(role="assistant", content="画好了", metadata={"turn_id": "t"}))
+    assert space.realtime_key() is None
+    prompt = engine._render_decision_scope_candidates(engine._decision_scopes())
+    assert "本轮已结束" in prompt and "已登记到会话" in prompt and "草图.svg" in prompt
+    assert prompt.count("画好了") == 1 and prompt.count(msg.content) == 1
+    assert "改用蓝色" in prompt and "内部内容" not in prompt and "正在处理" not in prompt
+
+
+def test_live_scene_does_not_consume_a_displaced_or_later_turn():
+    from xiaomei_brain.cognition import CognitiveSpace
+    from xiaomei_brain.consciousness.living import LivingMessage
+
+    state = _conversation_state()
+    state.on_user_interaction("旧话题", "好的", "bob", "b")
+    engine = L2Engine(state)
+    engine.MAX_DECISION_SCOPES = 1
+    engine.cognition = CognitiveSpace()
+    engine.cognition.start_realtime("alice", LivingMessage("新话题", "alice", "a"))
+    snapshot = engine._decision_scopes()
+    assert snapshot == [dict(user_id="alice", session_id="a", live_only=True)]
+    state.on_user_interaction("新话题", "好的", "alice", "a")
+    engine._finalize_decision_scopes(Intent(type=IntentType.WAIT, priority=0, content=""), snapshot)
+    assert [s["user_id"] for s in state.pending_intent_scopes()] == ["alice", "bob"]
+
+
+def test_realtime_result_is_scoped_and_fades_even_when_interrupted_or_failed():
+    from xiaomei_brain.cognition import CognitiveSpace
+    from xiaomei_brain.cognition.activation import FADE_AFTER
+    from xiaomei_brain.consciousness.event_hub import DomainEvent
+    from xiaomei_brain.consciousness.living import LivingMessage
+
+    now = 0
+    space = CognitiveSpace(clock=lambda: now)
+    owner = "conversation:room"
+    for status, label in (("interrupted", "中断"), ("error", "出错")):
+        msg = LivingMessage("编排", "alice", "g")
+        space.start_realtime(owner, msg)
+        space.observe_realtime(DomainEvent("message.complete", {"status": status, "text": "非公开异常"},
+                                           "g", msg.turn_id))
+        assert space.realtime_key() is None
+        assert not space.realtime_view("alice", "alice", "g")[0]
+        assert not space.realtime_view(owner, "bob", "g")[0]
+        result, ids = space.realtime_view(owner, "alice", "g")
+        assert label in result and "非公开异常" not in result and ids == {msg.turn_id}
+        now += FADE_AFTER
+        assert space.realtime_view(owner, "alice", "g") == ("", set())
+
+
+def test_completed_conversations_remain_pending_per_person_and_session():
+    consciousness = _conversation_state()
 
     consciousness.on_user_interaction(
         "做一个 PPT",

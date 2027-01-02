@@ -14,9 +14,12 @@ from xiaomei_brain.base.message_utils import estimate_tokens
 
 from .activation import BACKGROUND_AFTER, FADE_AFTER, Activation, AttentionState, Focus, Snapshot
 from .observations import Observations, valid_ref
+from .realtime import RealtimeTurn
 
 if TYPE_CHECKING:
     from xiaomei_brain.activity.models import ActivityRun
+    from xiaomei_brain.consciousness.event_hub import DomainEvent
+    from xiaomei_brain.consciousness.living import LivingMessage
 
 logger = logging.getLogger(__name__)
 _PROMPT_BUDGET = 900
@@ -46,6 +49,7 @@ class _State:
     turn: int = 0
     last_turn_at: float | None = None
     last_input: str = ""
+    last_result: RealtimeTurn | None = None
 
     def recent(self, now: float) -> bool:
         return self.last_turn_at is not None and now - self.last_turn_at < BACKGROUND_AFTER
@@ -70,17 +74,22 @@ class _State:
 class CognitiveSpace:
     """One live Agent, with separate visibility for its own and shared encounters."""
 
-    def __init__(self, capacity: int = 64, *, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, capacity: int = 64, *, clock: Callable[[], float] = time.monotonic,
+                 turn_progress: Callable[[str], dict | None] | None = None):
         self._clock = clock
         self._own = _State()
         self._closed = False
         self._capacity = capacity
         self._states: OrderedDict[tuple[str, str], _State] = OrderedDict()
         self._lock = Lock()
+        self._turn_progress = turn_progress
+        self._live: tuple[tuple[str, str], RealtimeTurn] | None = None
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._live = None
+            self._turn_progress = None
             self._states.clear()
             self._own = _State()
 
@@ -126,6 +135,56 @@ class CognitiveSpace:
             return [key for key, scene in reversed(self._states.items())
                     if not scene.attention.paused and scene.attention.at(now).items]
 
+    def start_realtime(self, owner: str, msg: LivingMessage) -> None:
+        """Living admits one interactive Turn at a time, independently of three-turn review."""
+        if not (owner and msg.user_id and msg.session_id and msg.turn_id):
+            return
+        key = owner, msg.session_id
+        turn = RealtimeTurn(msg.user_id, msg.turn_id, (msg.content or "")[:800])
+        with self._lock:
+            if self._closed:
+                return
+            self._scene_for_chat(key)
+            self._live = key, turn
+
+    def observe_realtime(self, event: DomainEvent) -> None:
+        if event.name not in ("artifact.presented", "message.complete"):
+            return
+        with self._lock:
+            if not self._live:
+                return
+            key, turn = self._live
+            if (key[1], turn.turn_id) != (event.session_id, event.turn_id):
+                return
+            updated = turn.observe(event, self._clock())
+            if event.name == "message.complete":
+                self._live = None
+                if key in self._states:
+                    self._states[key].last_result = updated
+            else:
+                self._live = key, updated
+
+    def realtime_key(self) -> tuple[str, str] | None:
+        with self._lock:
+            return (self._live[1].person, self._live[0][1]) if self._live else None
+
+    def realtime_view(self, owner: str, person: str, session: str) -> tuple[str, set[str]]:
+        """Return a bounded view and the turns it already represents in this scene."""
+        key = owner, session
+        with self._lock:
+            live = self._live[1] if self._live and self._live[0] == key else None
+            scene = self._states.get(key)
+            last = scene.last_result if scene else None
+            progress = self._turn_progress
+        lines, seen = [], set()
+        if live and live.person == person:
+            lines.append(live.render(progress(session) if progress else None))
+            seen.add(live.turn_id)
+        if last and last.person == person and self._clock() - last.ended_at < FADE_AFTER:
+            lines.append(last.render())
+            seen.add(last.turn_id)
+        return "\n".join(lines), seen
+
     def for_action(self, owner: str, session_id: str) -> CognitiveTurn | None:
         """Read one existing scene without opening, renewing or switching it."""
         key = (owner, session_id)
@@ -156,15 +215,19 @@ class CognitiveSpace:
             scene.touch(f"activity:{run.id}", "活动", self._clock())
             return True
 
+    def _scene_for_chat(self, key: tuple[str, str]) -> _State:
+        state = self._states.setdefault(key, _State())
+        self._states.move_to_end(key)
+        if len(self._states) > self._capacity:
+            self._states.popitem(last=False)
+        return state
+
     def begin_chat(self, agent) -> CognitiveTurn | None:
         key = self._key(agent)
         with self._lock:
             if self._closed or not key:
                 return None
-            state = self._states.setdefault(key, _State())
-            self._states.move_to_end(key)
-            if len(self._states) > self._capacity:
-                self._states.popitem(last=False)
+            state = self._scene_for_chat(key)
             now = self._clock()
             return CognitiveTurn(self, key, state, self._continuation(key, state, now),
                                  now, getattr(agent, "turn_id", ""))

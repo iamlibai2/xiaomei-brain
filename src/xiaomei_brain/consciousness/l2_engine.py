@@ -13,6 +13,7 @@ Narrative Memory（NARR）已拆到 RoundScheduler._invoke_narrative_learn()。
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -523,7 +524,7 @@ class L2Engine:
     # ── 调用 1：意图决策 ─────────────────────────────────────
 
     def _decision_scopes(self) -> list[dict[str, Any]]:
-        """Return unreviewed Person+Session candidates, most recent first."""
+        """Include live work even before the first completed exchange."""
         getter = getattr(self._c, "pending_intent_scopes", None)
         if callable(getter):
             scopes = list(getter() or [])
@@ -531,25 +532,30 @@ class L2Engine:
             user_id = str(getattr(self._c, "_last_interaction_user_id", "") or "")
             session_id = str(getattr(self._c, "_last_interaction_session_id", "") or "")
             scopes = [{"user_id": user_id, "session_id": session_id}] if user_id and session_id else []
-        pending = [
+        candidates = [
             dict(scope) for scope in scopes
             if scope.get("user_id") and scope.get("session_id")
             and action_owner(self._c.agent, scope["user_id"], scope["session_id"])
         ][:self.MAX_DECISION_SCOPES]
-        if pending or self.cognition is None:
-            return pending
-
+        if self.cognition is None:
+            return candidates
+        live = self.cognition.realtime_key()
         # A quiet scene is not a second inbox. In particular a shared memory
         # owner is not an addressable Person; never guess a spokesperson.
-        people = {person.person_id for person in self._person_candidates()}
-        interested = []
-        for owner, session in self.cognition.decision_keys():
-            if owner not in people or action_owner(self._c.agent, owner, session) != owner:
-                continue
-            interested.append({"user_id": owner, "session_id": session, "focus_only": True})
-            if len(interested) >= self.MAX_DECISION_SCOPES:
-                break
-        return interested
+        if not candidates:
+            people = {person.person_id for person in self._person_candidates()}
+            for owner, session in self.cognition.decision_keys():
+                if (owner, session) == live or owner not in people:
+                    continue
+                if action_owner(self._c.agent, owner, session) != owner:
+                    continue
+                candidates.append({"user_id": owner, "session_id": session, "focus_only": True})
+                if len(candidates) >= self.MAX_DECISION_SCOPES:
+                    break
+        if live and not any((s["user_id"], s["session_id"]) == live for s in candidates):
+            if action_owner(self._c.agent, *live):
+                candidates.insert(0, {"user_id": live[0], "session_id": live[1], "live_only": True})
+        return candidates[:self.MAX_DECISION_SCOPES]
 
     def _pending_decisions(self, scopes: list[dict[str, Any]]) -> str:
         """Queue entries are not completion or delivery receipts."""
@@ -689,6 +695,7 @@ class L2Engine:
             "记忆索引中提到的查阅方式供执行时参考，此刻只可使用已提供的工具。"
             "分清不同人物与会话；不要把一个现场的内容用于另一个现场。"
             "对照队列、执行结果和交付回执，留意事情是否已经做过、正在做、仍缺条件，或有了新变化。"
+            "实时对话也可能正在做这件事。判断还需要什么，不必重复安排；工具执行过不代表整件事完成。"
             "完成不等于送达；没有记录也不证明没有做过。\n"
             "wait 等待；greet 问候；care 关心；express 表达；talk 交流；reflect 反思；sleep 睡眠。\n"
             "work 是一次性自主工作，可为自己或特定人物做。把能直接交给执行者的一件事写在 ACTION，"
@@ -876,6 +883,15 @@ class L2Engine:
                 )
                 if scene:
                     sections.append(scene)
+            represented = set()
+            if self.cognition is not None:
+                owner = action_owner(self._c.agent, user_id, session_id)
+                if owner:
+                    activity, represented = self.cognition.realtime_view(owner, user_id, session_id)
+                    if activity:
+                        sections.append(activity)
+            if scope.get("live_only"):
+                continue
             if scope.get("focus_only"):
                 sections.append("此前关注仍在，没有新的待审视对话。")
                 continue
@@ -898,6 +914,19 @@ class L2Engine:
             for message in messages:
                 role = str(message.get("role") or "")
                 if role not in {"user", "assistant"}:
+                    continue
+                metadata = message.get("metadata") or {}
+                if isinstance(metadata, str):
+                    try:
+                        metadata = json.loads(metadata)
+                    except ValueError:
+                        metadata = {}
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                # A separately submitted correction has its own turn_id. Only the
+                # initial request and public reply are in the realtime summary.
+                turn_id = str(metadata.get("turn_id") or "")
+                if turn_id in represented or metadata.get("status") in ("processing", "queued"):
                     continue
                 content = str(message.get("content") or "").strip()
                 content = re.sub(
@@ -942,23 +971,22 @@ class L2Engine:
         scopes: list[dict[str, Any]],
     ) -> None:
         """Consume only conversation candidates actually reviewed by L2."""
-        scopes = [scope for scope in scopes if not scope.get("focus_only")]
+        scopes = [scope for scope in scopes if not scope.get("focus_only") and not scope.get("live_only")]
         if not scopes or intent is None:
             return
-        if intent.type == IntentType.WAIT:
-            consume_all = getattr(self._c, "consume_intent_scopes", None)
-            if callable(consume_all):
-                consume_all(scopes)
-            return
-
         params = intent.params or {}
-        user_id = str(params.get("user_id") or "")
-        session_id = str(params.get("session_id") or "")
-        if not any((s["user_id"], s["session_id"]) == (user_id, session_id) for s in scopes):
-            return
-        consume_one = getattr(self._c, "consume_intent_scope", None)
-        if callable(consume_one):
-            consume_one(user_id, session_id)
+        target = (str(params.get("user_id") or ""), str(params.get("session_id") or ""))
+        if intent.type != IntentType.WAIT:
+            scopes = [s for s in scopes if (s["user_id"], s["session_id"]) == target]
+            if not scopes:
+                return
+        consume = getattr(self._c, "consume_intent_scopes", None)
+        if callable(consume):
+            consume(scopes)
+        elif intent.type != IntentType.WAIT:
+            consume_one = getattr(self._c, "consume_intent_scope", None)
+            if callable(consume_one):
+                consume_one(*target)
 
     def _prepare_intent_for_buffer(
         self,

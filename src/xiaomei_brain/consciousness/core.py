@@ -170,6 +170,7 @@ class Consciousness:
         self._last_interaction_user_id: str = ""
         self._last_interaction_session_id: str = ""
         self._intent_scope_lock = threading.Lock()
+        self._intent_scope_version = 0
         self._pending_intent_scopes: dict[tuple[str, str], dict[str, Any]] = {}
         self._running: bool = False
         self._l2_triggered_by_anomaly: str | None = None  # L1 异常类型 → L2，如 "desire_starvation_belonging"
@@ -1201,7 +1202,9 @@ class Consciousness:
             with self._intent_scope_lock:
                 # Reinsert to keep the dict ordered by latest completed turn.
                 self._pending_intent_scopes.pop(key, None)
+                self._intent_scope_version += 1
                 self._pending_intent_scopes[key] = {
+                    "version": self._intent_scope_version,
                     "user_id": key[0],
                     "session_id": key[1],
                     "last_user_message": str(user_message or "")[:1000],
@@ -1236,7 +1239,10 @@ class Consciousness:
                     str(scope.get("user_id") or ""),
                     str(scope.get("session_id") or ""),
                 )
-                self._pending_intent_scopes.pop(key, None)
+                # L2 can be in the model while another turn finishes in the same session.
+                current = self._pending_intent_scopes.get(key)
+                if current and current["version"] == scope.get("version"):
+                    self._pending_intent_scopes.pop(key)
 
     def on_wake(self) -> ConsciousnessReport:
         """苏醒时调用。

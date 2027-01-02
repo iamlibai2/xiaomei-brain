@@ -474,7 +474,8 @@ class ConsciousLiving(Living):
         from ..metacognition import GoalRunStorage
         goal_run_storage = GoalRunStorage(db_path)
 
-        self.cognition = CognitiveSpace()
+        self.cognition = CognitiveSpace(turn_progress=self._turn_registry.snapshot)
+        self._event_hub.subscribe(self.cognition.observe_realtime)
 
         # ConversationDriver: 对话驱动（消息路由、ReAct、RoundScheduler 后处理）
         # GoalManager 内嵌其中，负责目标全生命周期（意图分析、PACE 执行、确认）
@@ -2269,6 +2270,13 @@ class ConsciousLiving(Living):
                 )
         except Exception:
             logger.exception("[ModelService] failed to resume paused assignments")
+
+    def begin_active_turn(self, msg: LivingMessage, *, phase: str = "react") -> None:
+        super().begin_active_turn(msg, phase=phase)
+        from .context_pipeline import action_owner
+
+        owner = action_owner(self.agent, msg.user_id, msg.session_id)
+        self.cognition.start_realtime(owner, msg)
 
     def _handle_message(self, msg: LivingMessage) -> None:
         """处理消息：委托给 MessageGateway 做预处理（命令检测、身份解析、会话切换），
