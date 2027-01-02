@@ -393,11 +393,17 @@ class AutonomousBehaviorExecutor:
                 ),
                 delivery_target=session_id or person_id or "",
             )
-            return activity.id
         except Exception:
             # Observability must never prevent the Agent from acting.
             logger.exception("[AutonomousExecutor] Failed to create Activity")
             return ""
+        cognition = getattr(self._factory.agent_instance, "cognitive_space", None)
+        if cognition is not None:
+            try:
+                cognition.link_activity(activity, self._intent_id(item))
+            except Exception:
+                logger.exception("[AutonomousExecutor] Failed to link decision to %s", activity.id)
+        return activity.id
 
     def _start_activity(
         self,

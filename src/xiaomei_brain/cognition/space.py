@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from xiaomei_brain.base.message_utils import estimate_tokens
 
 from .activation import BACKGROUND_AFTER, FADE_AFTER, Activation, AttentionState, Focus, Snapshot
+from .autonomy import AutonomousView, Decision
 from .observations import Observations, valid_ref
 from .realtime import RealtimeTurn
 
@@ -75,7 +76,8 @@ class CognitiveSpace:
     """One live Agent, with separate visibility for its own and shared encounters."""
 
     def __init__(self, capacity: int = 64, *, clock: Callable[[], float] = time.monotonic,
-                 turn_progress: Callable[[str], dict | None] | None = None):
+                 turn_progress: Callable[[str], dict | None] | None = None,
+                 pending_intents: Callable[[], list[dict]] | None = None):
         self._clock = clock
         self._own = _State()
         self._closed = False
@@ -83,6 +85,8 @@ class CognitiveSpace:
         self._states: OrderedDict[tuple[str, str], _State] = OrderedDict()
         self._lock = Lock()
         self._turn_progress = turn_progress
+        self._pending_intents = pending_intents
+        self._decisions: OrderedDict[str, Decision] = OrderedDict()
         self._live: tuple[tuple[str, str], RealtimeTurn] | None = None
 
     def close(self) -> None:
@@ -90,6 +94,8 @@ class CognitiveSpace:
             self._closed = True
             self._live = None
             self._turn_progress = None
+            self._pending_intents = None
+            self._decisions.clear()
             self._states.clear()
             self._own = _State()
 
@@ -194,6 +200,66 @@ class CognitiveSpace:
                 return None
             view = CognitiveTurn(self, key, scene, {}, self._clock(), "", readonly=True)
             return view if view.previous.items or view.recall_cue(*key)[1] else None
+
+    def _decided(self) -> Iterator[Decision]:
+        # The queue is replaced on consumption. Read the live list each time.
+        if self._pending_intents is None:
+            return
+        for row in tuple(self._pending_intents() or ()):
+            if isinstance(row, dict) and row.get("intent_id"):
+                try:
+                    yield Decision.from_intent(row)
+                except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+                    logger.debug("Skipping malformed intent in cognitive projection", exc_info=True)
+
+    def link_activity(self, run: ActivityRun, intent_id: str) -> None:
+        """Keep only the dispatch-time decision when its queue entry goes away."""
+        with self._lock:
+            if self._closed or not intent_id:
+                return
+            decision = next((i for i in self._decided() if i.id == intent_id), None)
+            if not decision or (decision.scope, decision.person, decision.session) != (
+                run.scope_type, run.person_id or "", run.origin_session_id,
+            ):
+                return
+            self._decisions[run.id] = decision
+            if len(self._decisions) > self._capacity:
+                self._decisions.popitem(last=False)
+
+    def observe_activity(self, event: DomainEvent) -> None:
+        """Only the reference becomes active. Progress and receipts stay in Activity."""
+        if not event.name.startswith("activity."):
+            return
+        run = event.payload.get("activity") or {}
+        run_id = run.get("id")
+        with self._lock:
+            if self._closed or not run_id:
+                return
+            if run_id in self._decisions:
+                self._decisions.move_to_end(run_id)
+            elif not str(run.get("runtime_session_id") or "").startswith("autonomous:"):
+                return
+            scope, person = run.get("scope_type"), run.get("person_id")
+            if scope == "agent" and not person and run.get("scope_id") == "global":
+                self._own.touch(f"activity:{run_id}", "自主行动", self._clock())
+            elif scope in ("person", "session") and person:
+                for (owner, session), scene in self._states.items():
+                    if owner == person and (scope == "person" or session == run.get("origin_session_id")):
+                        scene.touch(f"activity:{run_id}", "自主行动", self._clock())
+
+    def autonomous_view(self, agent) -> AutonomousView:
+        """Read only the decisions visible in this conversation, without renewing them."""
+        key = self._key(agent)
+        with self._lock:
+            if self._closed or not key:
+                return AutonomousView()
+            person = agent.user_id
+            scope = person, key[1], key[0] != person
+            return AutonomousView(
+                *scope,
+                tuple(i for i in self._decided() if i.visible(*scope)),
+                {ref: i for ref, i in self._decisions.items() if i.visible(*scope)},
+            )
 
     def activate_activity(self, run: ActivityRun, agent=None) -> bool:
         """Accept a scoped runtime record, not an ID supplied in a model response."""

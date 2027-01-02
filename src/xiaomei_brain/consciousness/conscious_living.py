@@ -474,8 +474,12 @@ class ConsciousLiving(Living):
         from ..metacognition import GoalRunStorage
         goal_run_storage = GoalRunStorage(db_path)
 
-        self.cognition = CognitiveSpace(turn_progress=self._turn_registry.snapshot)
+        self.cognition = CognitiveSpace(
+            turn_progress=self._turn_registry.snapshot,
+            pending_intents=lambda: self.consciousness.self_image.intent.intent_buffer,
+        )
         self._event_hub.subscribe(self.cognition.observe_realtime)
+        self._event_hub.subscribe(self.cognition.observe_activity)
 
         # ConversationDriver: 对话驱动（消息路由、ReAct、RoundScheduler 后处理）
         # GoalManager 内嵌其中，负责目标全生命周期（意图分析、PACE 执行、确认）
@@ -607,6 +611,7 @@ class ConsciousLiving(Living):
         )
         self.agent.activity_service = self._activity_service
         agent_core.activity_service = self._activity_service
+        self.agent.cognitive_space = agent_core.cognitive_space = self.cognition
         interrupted_activities = self._activity_service.recover_interrupted()
         logger.info(
             "[ConsciousLiving] Activity service initialized (%d interrupted)",
