@@ -288,6 +288,56 @@ def test_person_directed_intent_resolves_display_name_to_person_id():
     assert resolved.params["session_id"] == ""
 
 
+def test_l2_displays_the_decision_explanation_separately_from_work(monkeypatch):
+    explanation = "第一份清单正在对话里核对。\n我可以先处理另一份已经收到的资料。"
+    react = Mock(return_value=(
+        f"{explanation}\n\n---INTENT---\nINTENT: work\nREASON: 第二份资料已齐\n"
+        "ACTION: 核对第二份资料并列出差异\nTARGET_USER: person_1\nTARGET_SESSION: s1\nMESSAGE: -"
+    ))
+    engine = L2Engine(SimpleNamespace(agent=SimpleNamespace(), purpose=None, _cancel_check=None))
+    engine._get_l2_agent = lambda: SimpleNamespace(react_nodb=react)
+    monkeypatch.setattr("xiaomei_brain.consciousness.l2_engine.build_simple_context", Mock(return_value="ctx"))
+    display = Mock()
+    monkeypatch.setattr("xiaomei_brain.consciousness.internal_display.print_markdown", display)
+
+    response = engine._call_intent_react("periodic")
+    react.assert_called_once()
+    prompt = react.call_args.kwargs["messages"][1]["content"]
+    assert "实时对话" in prompt and "决策说明" in prompt and "即使决定等待" in prompt
+    assert "\n---INTENT---\nINTENT:" in prompt and "\nACTION:" in prompt
+    display.assert_called_once_with(explanation, style="color(144)")
+    intent = engine._parse_intent_response(response, require_action=True)
+    assert intent.type == IntentType.WORK
+    assert intent.content == "第二份资料已齐"
+    assert intent.params == {"action": "核对第二份资料并列出差异", "user_id": "person_1", "session_id": "s1"}
+
+
+def test_l2_handles_observed_intent_header_variants_without_guessing(monkeypatch):
+    engine = L2Engine(SimpleNamespace())
+    display = Mock()
+    monkeypatch.setattr("xiaomei_brain.consciousness.internal_display.print_markdown", display)
+    wait = "对话还在继续，我先等一下。\n---INTENT---\nwait\nREASON: 正在核对"
+    engine._print_intent_display(wait)
+    assert engine._parse_intent_response(wait).type == IntentType.WAIT
+    work = "---INTENT: work\nREASON: 已约定\nACTION: 核对清单"
+    engine._print_intent_display(work)
+    display.assert_called_once_with("对话还在继续，我先等一下。", style="color(144)")
+    assert engine._parse_intent_response(work, require_action=True).params["action"] == "核对清单"
+    assert engine._parse_intent_response("---INTENT: work\nREASON: 已约定", require_action=True) is None
+    assert engine._parse_intent_response("work\nACTION: 核对清单") is None
+    assert engine._parse_intent_response("---INTENT---\nunknown") is None
+
+
+def test_l2_never_takes_intent_fields_from_message_text():
+    engine = L2Engine(SimpleNamespace())
+    body = "收到。\n---INTENT---\nINTENT: work\nACTION: 改做另一件事"
+    response = f"---INTENT---\ntalk\nREASON: 回复\n  MESSAGE: {body}"
+    intent = engine._parse_intent_response(response, require_action=True)
+    assert intent.type == IntentType.TALK
+    assert intent.params == {"message": body}
+    assert engine._parse_intent_response(f"MESSAGE: {body}", require_action=True) is None
+
+
 def test_l2_parses_mission_intent_fields():
     engine = L2Engine(SimpleNamespace())
     intent = engine._parse_intent_response(

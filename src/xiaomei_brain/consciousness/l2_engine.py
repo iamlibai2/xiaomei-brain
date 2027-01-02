@@ -636,11 +636,15 @@ class L2Engine:
             result = l2_agent.react_nodb(
                 messages=messages, max_steps=12, label="intent", silent=True,
                 cancel_check=self._c._cancel_check,
+                final_instruction=(
+                    "请根据已有信息，按原格式先写决策说明，再用 ---INTENT--- 单独一行分隔，"
+                    "下一行从 INTENT: 开始填写决定。不要再调用工具。"
+                ),
             )
             elapsed = time.time() - t0
             logger.info("[Consciousness] ReAct 意图决策完成, elapsed=%.1fs, result_len=%d",
                         elapsed, len(result))
-            # 展示思考部分，过滤 ---INTENT--- 结构块
+            # CLI 展示决策说明，结构化结论由 Layer2 统一展示。
             self._print_intent_display(result)
             return result
         except Exception as e:
@@ -779,10 +783,14 @@ class L2Engine:
             prompt += self._render_decision_scope_candidates(scopes)
         prompt += self._pending_decisions(scopes)
         prompt += (
-            "\n只输出一项决定。字段各占一行，不适用填 -。MESSAGE 在最后，可多行。\n"
+            "\n先用第一人称自由写一段决策说明，让读者了解你此刻注意到了什么，"
+            "哪些经历、当前进展、对方的处境或自身状态影响了选择，为什么现在适合行动或等待。"
+            "只谈实际有关的因素，即使决定等待也请说明原因。这段说明不是发给对方的消息。\n"
+            "然后在 ---INTENT--- 分隔符后输出一项结构化决定。分隔符独占一行，"
+            "下一行必须保留 INTENT: 字段名。各字段独占一行，不适用填 -；MESSAGE 放在最后，可多行。\n"
             "---INTENT---\n"
-            "INTENT: <可选意图之一>\n"
-            "REASON: <选择的简短依据>\n"
+            "INTENT: <意图类型>\n"
+            "REASON: <理由，一句话>\n"
             "ACTION: <仅 work 必填，具体行动和完成目标>\n"
             "TARGET_USER: <主动消息或人物工作填 person_id，自身工作填 ->\n"
             "TARGET_SESSION: <源于某个现场时，填与人物配对的会话 ID>\n"
@@ -1121,25 +1129,36 @@ class L2Engine:
         )
 
     @staticmethod
-    def _strip_block(text: str, marker: str) -> str:
-        """去除结构化块（---INTENT--- 等），只保留思考文本。"""
-        if marker in text:
-            text = text.split(marker, 1)[0]
-        return text.strip()
+    def _split_intent_response(response: str) -> tuple[str, str, str]:
+        """分离 CLI 说明、决定字段和消息正文。MESSAGE 中的引用不参与解析。"""
+        text = response.strip()
+        message = re.search(r"(?im)^[ \t]*MESSAGE:", text)
+        header = text[:message.start()] if message else text
+        body = text[message.end():] if message else ""
+        marker = re.search(r"(?m)^[ \t]*---INTENT---[ \t]*\r?$", header)
+        if marker:
+            block = header[marker.end():].lstrip()
+            # 有明确分隔符时，兼容首行只有意图名的输出，类型仍由 IntentType 校验。
+            if re.fullmatch(r"[a-zA-Z_]+", block.partition("\n")[0].strip()):
+                block = "INTENT: " + block
+            return header[:marker.start()].strip(), block, body
+
+        # 兼容省略分隔符，或将分隔符和字段合写为 "---INTENT: work"。
+        start = re.search(r"(?im)^[ \t]*(?:---)?(INTENT:)", header)
+        if start:
+            return header[:start.start()].strip(), header[start.start(1):], body
+        return "", "", ""
 
     def _print_intent_display(self, response: str) -> None:
-        """展示意图决策的思考过程，过滤掉 ---INTENT--- 结构块。"""
-        thinking = self._strip_block(response, "---INTENT---")
-        if thinking:
+        """展示模型写在结构化决定之前的说明，不输出字段和待发送的正文。"""
+        explanation, _, _ = self._split_intent_response(response)
+        if explanation:
             from .internal_display import print_markdown
-            print_markdown(thinking, style="color(144)")
+            print_markdown(explanation, style="color(144)")
 
     def _parse_intent_response(self, response: str, *, require_action: bool = False) -> Intent | None:
         """解析 LLM 返回的意图。优先从 ---INTENT--- 块提取，兼容旧格式。"""
-        # A legacy response may omit the marker. MESSAGE ends the header;
-        # quoted fields in its body cannot supply or redirect an action.
-        block = response.split("---INTENT---", 1)[-1]
-        header, _, body = block.partition("\nMESSAGE:")
+        _, header, body = self._split_intent_response(response)
         fields = dict(re.findall(r"^[ \t]*([A-Za-z_]+):[ \t]*([^\r\n]*)", header, re.MULTILINE))
         fields = {key.upper(): value.strip() for key, value in fields.items()}
 
