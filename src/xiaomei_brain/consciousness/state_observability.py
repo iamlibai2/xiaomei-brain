@@ -46,13 +46,11 @@ def project_body_state(self_image: Any) -> dict[str, Any]:
         ("expression", "表达欲", _context_number(getattr(body, "desire_expression", 0.5), 0.5)),
         ("survival", "生存欲", _context_number(getattr(body, "desire_survival", 0.3), 0.3)),
         ("significance", "存在感", _context_number(getattr(body, "desire_significance", 0.6), 0.6)),
-        # These four values are currently experimental signals in the v3
-        # context renderer. Project them unchanged so Desktop shows exactly
-        # what the Agent receives rather than inventing a second state model.
-        ("autonomy", "控制感", 0.85),
-        ("novelty", "新奇感", 0.20),
-        ("integrity", "一致性", 0.55),
-        ("aesthetics", "审美", 0.70),
+        # 暂停展示以下固定值，待接入真实信号并补齐 V3 的 DESIRE_LABELS 后再恢复。
+        # ("autonomy", "控制感", 0.85),
+        # ("novelty", "新奇感", 0.20),
+        # ("integrity", "一致性", 0.55),
+        # ("aesthetics", "审美", 0.70),
     )
     hormone_values = (
         ("dopamine", "多巴胺", _context_number(getattr(body, "dopamine", 0.5), 0.5)),
