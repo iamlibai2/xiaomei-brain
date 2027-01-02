@@ -10,19 +10,19 @@ import re
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from xiaomei_brain.execution.workspace import WorkspaceBroker, protected_host_roots
 
 from ..base import Tool
 from ..execution_context import current_tool_execution
+from . import _grep
+from ._grep import is_binary as _binary
 
 logger = logging.getLogger(__name__)
 
 MAX_READ_LINES = 2000
 MAX_READ_CHARS = 100_000
-MAX_FILE_BYTES = 2 * 1024 * 1024
-MAX_SEARCH_FILES = 10_000
 _output_base: str | None = None
 _PROTECTED_ROOTS = protected_host_roots()
 
@@ -172,16 +172,6 @@ def _display(path: Path) -> str:
         ).as_posix()
     except ValueError:
         return str(resolved)
-
-
-def _binary(data: bytes) -> bool:
-    if not data:
-        return False
-    if b"\x00" in data:
-        return True
-    sample = data[:4096]
-    controls = sum(byte < 9 or 13 < byte < 32 for byte in sample)
-    return controls / len(sample) > 0.1
 
 
 def read(path: str, offset: int = 1, limit: int = 500) -> dict[str, Any]:
@@ -450,31 +440,6 @@ def glob(pattern: str, path: str = ".", limit: int = 200) -> dict[str, Any]:
     return result
 
 
-def _grep_candidates(path: str, file_glob: str) -> tuple[Iterator[Path], str]:
-    error = _pattern_error(file_glob)
-    if error:
-        return iter(()), error
-    file_glob, path = _split_named_root_pattern(file_glob, path)
-    root, error = _resolve(path, exists=True)
-    if error:
-        return iter(()), error
-    assert root is not None
-    if root.is_file():
-        return iter((root,)), ""
-    if "/" not in file_glob and "\\" not in file_glob:
-        file_glob = f"**/{file_glob}"
-    iterator = (
-        Path(value)
-        for value in glob_module.iglob(
-            str(root / file_glob),
-            recursive=True,
-            include_hidden=True,
-        )
-        if Path(value).is_file()
-    )
-    return iterator, ""
-
-
 def grep(
     pattern: str,
     path: str = ".",
@@ -487,62 +452,33 @@ def grep(
     if output_mode not in {"content", "files_with_matches", "count"}:
         return {"error": "Error: invalid output_mode"}
     try:
-        expression = re.compile(pattern, re.IGNORECASE if case_insensitive else 0)
+        re.compile(pattern, re.IGNORECASE if case_insensitive else 0)
     except re.error as exc:
         return {"error": f"Error: invalid regular expression: {exc}"}
-    candidates, error = _grep_candidates(path, glob)
+    error = _pattern_error(glob)
     if error:
         return {"error": error}
-    context = min(20, max(0, int(context or 0)))
-    limit = min(2000, max(1, int(limit or 100)))
-    matches: list[dict[str, Any]] = []
-    counts: dict[str, int] = {}
-    files_seen = 0
-    for candidate in candidates:
-        files_seen += 1
-        if files_seen > MAX_SEARCH_FILES:
-            break
-        try:
-            if candidate.stat().st_size > MAX_FILE_BYTES:
-                continue
-            raw = candidate.read_bytes()
-        except OSError:
-            continue
-        if _binary(raw):
-            continue
-        lines = raw.decode("utf-8-sig", errors="replace").splitlines()
-        display = _display(candidate)
-        for index, line in enumerate(lines):
-            if not expression.search(line):
-                continue
-            counts[display] = counts.get(display, 0) + 1
-            if output_mode == "content" and len(matches) < limit:
-                start, end = max(0, index - context), min(len(lines), index + context + 1)
-                matches.append({
-                    "path": display,
-                    "line": index + 1,
-                    "content": line,
-                    "before": lines[start:index],
-                    "after": lines[index + 1:end],
-                })
-        if output_mode == "content" and len(matches) >= limit:
-            break
-        if output_mode == "files_with_matches" and len(counts) >= limit:
-            break
-    result: dict[str, Any] = {
-        "total_matches": sum(counts.values()),
-        "matched_files": len(counts),
-    }
-    if output_mode == "content":
-        result["matches"] = matches
-        result["truncated"] = result["total_matches"] > len(matches)
-    elif output_mode == "files_with_matches":
-        result["files"] = list(counts)[:limit]
-        result["truncated"] = len(counts) > limit
-    else:
-        result["counts"] = dict(list(counts.items())[:limit])
-        result["truncated"] = len(counts) > limit
-    return result
+    glob, path = _split_named_root_pattern(glob, path)
+    root, error = _resolve(path, exists=True)
+    if error:
+        return {"error": error}
+    assert root is not None
+    patterns, error = _expand_brace_patterns(glob)
+    if error:
+        return {"error": error}
+    if any(_pattern_error(p) or not Path(p).parts for p in patterns):
+        return {"error": "Error: invalid search glob"}
+    execution = current_tool_execution()
+    try:
+        return _grep.search(
+            root, patterns, pattern, case_insensitive, output_mode,
+            limit=min(2000, max(1, int(limit or 100))),
+            context=min(20, max(0, int(context or 0))),
+            protected=_PROTECTED_ROOTS, display=_display,
+            cancel=execution.cancel_check if execution else None,
+        )
+    except (OSError, ValueError) as exc:
+        return {"error": f"Error: {exc}"}
 
 
 def _tool(
@@ -615,7 +551,8 @@ glob_tool = _tool(
 )
 grep_tool = _tool(
     "grep",
-    "Search text contents with a regular expression anywhere below the current Agent workspace. inputs/ contains read-only inbound files.",
+    "在当前 Agent 工作区用正则搜索文本。默认跳过虚拟环境、依赖目录、.git 和缓存；"
+    "需要搜索这些目录时请用 path 或 glob 明确指定。超时时请缩小范围。inputs/ 为只读附件。",
     {
         "pattern": {"type": "string"},
         "path": {"type": "string", "default": "."},
