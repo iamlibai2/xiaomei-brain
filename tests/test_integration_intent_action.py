@@ -276,6 +276,64 @@ def test_inflight_intent_is_skipped_before_it_reaches_the_action_queue():
     assert dispatcher.process_queue() is False
 
 
+def _add_message(si, kind, person, message, *, priority=50, at=1, session=""):
+    si.contribute_intent({
+        "type": kind, "user_id": person, "session_id": session,
+        "params": {"message": message}, "priority": priority, "trigger_time": at,
+    })
+    return si.intent.intent_buffer[-1]["intent_id"]
+
+
+@pytest.mark.parametrize("kind", ["EXPRESS", "TALK", "CARE", "GREET"])
+def test_unreachable_recipient_does_not_block_other_people(kind):
+    _, si, dispatcher = _setup()
+    send = Mock(side_effect=[False, True])
+    dispatcher.inject_conscious_living(SimpleNamespace(
+        consciousness=SimpleNamespace(get_self_image=lambda: si),
+        _send_proactive=send, agent=None, drive=None,
+    ))
+    low = _add_message(si, kind, "a", "low", priority=60)
+    later = _add_message(si, kind, "a", "later", priority=70, at=3)
+    first = _add_message(si, kind, "a", "first", priority=70, at=2)
+    other = _add_message(si, kind, "b", "other", session="chat-b")
+
+    actions = dispatcher.tick(si)
+    assert [a.metadata["intent_id"] for a in actions] == [first, other]
+    assert dispatcher.process_queue()
+    assert [call.args for call in send.call_args_list] == [("first",), ("other",)]
+    assert [call.kwargs for call in send.call_args_list] == [
+        {"user_id": "a", "session_id": None},
+        {"user_id": "b", "session_id": "chat-b"},
+    ]
+    assert {i["intent_id"] for i in si.intent.intent_buffer} == {first, low, later}
+
+
+def test_proactive_cooldown_is_per_person_not_per_session_or_global():
+    _, si, dispatcher = _setup()
+    dispatcher._autonomous_executor = SimpleNamespace(submit=lambda _item: True)
+    _add_message(si, "EXPRESS", "a", "one", session="a1")
+    assert len(dispatcher.tick(si)) == 1
+    assert dispatcher.process_queue()
+    _add_message(si, "EXPRESS", "a", "two", priority=90, session="a2")
+    _add_message(si, "EXPRESS", "b", "other")
+    _add_message(si, "TALK", "a", "different")
+    assert {item.content for item in dispatcher.tick(si)} == {"other", "different"}
+    si.intent.urgent_intents.add("express")
+    assert {item.content for item in dispatcher.tick(si)} == {"other", "different"}
+
+
+def test_inflight_is_scoped_to_one_recipient_even_when_priority_changes():
+    _, si, dispatcher = _setup()
+    sending = _add_message(si, "EXPRESS", "a", "sending", priority=80)
+    dispatcher._autonomous_executor = SimpleNamespace(
+        has_inflight_intent=lambda candidate: candidate == sending,
+    )
+    _add_message(si, "EXPRESS", "b", "ready")
+    assert [item.content for item in dispatcher.tick(si)] == ["ready"]
+    _add_message(si, "EXPRESS", "a", "new", priority=90)
+    assert [item.content for item in dispatcher.tick(si)] == ["ready"]
+
+
 def test_cooldown_expires():
     drive, si, dispatcher = _setup()
     _push_intent(si, "GREET")

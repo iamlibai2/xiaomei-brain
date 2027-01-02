@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 _STOP = object()
 
 
+class ProactiveDeferred(Exception):
+    """This attempt must yield to the recipient's realtime conversation."""
+
+
 @dataclass(frozen=True)
 class _QueuedBehavior:
     item: Any
@@ -45,6 +49,7 @@ class AutonomousBehaviorExecutor:
         realtime_busy: Callable[[], bool] | None = None,
         model_failure_observer: Callable[[BaseException], None] | None = None,
         runtime_preparer: Callable[[Any, Any], None] | None = None,
+        idle_poll: Callable[[], None] | None = None,
     ) -> None:
         self._factory = AgentRuntimeFactory(agent_instance)
         self._execute = execute
@@ -55,6 +60,7 @@ class AutonomousBehaviorExecutor:
         self._realtime_busy = realtime_busy or (lambda: False)
         self._model_failure_observer = model_failure_observer
         self._runtime_preparer = runtime_preparer
+        self._idle_poll = idle_poll
         self._queue: queue.Queue[Any] = queue.Queue()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -144,7 +150,15 @@ class AutonomousBehaviorExecutor:
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
-            queued = self._queue.get()
+            try:
+                queued = self._queue.get(timeout=1.0 if self._idle_poll else None)
+            except queue.Empty:
+                if self._idle_poll and not self._stop_event.is_set():
+                    try:
+                        self._idle_poll()
+                    except Exception:
+                        logger.exception("[AutonomousExecutor] 清醒主动消息检查失败")
+                continue
             if queued is _STOP:
                 break
             if not isinstance(queued, _QueuedBehavior):
@@ -213,6 +227,11 @@ class AutonomousBehaviorExecutor:
                     activity_context,
                 )
                 self._finish_activity(activity_id, item, succeeded)
+            except ProactiveDeferred:
+                # Cancel only this queued attempt. The durable intent stays pending.
+                self._safe_activity_change(
+                    "cancel", activity_id, summary="暂缓发送，保留原主动消息意图",
+                )
             except FatalLLMError as exc:
                 # Fatal model errors inherit BaseException so they can escape
                 # the main ReAct loop. This worker must keep running: the

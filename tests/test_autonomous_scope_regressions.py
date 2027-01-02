@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 from xiaomei_brain.consciousness.action_dispatcher import ActionDispatcher, ActionExecutor
@@ -322,6 +323,7 @@ def test_wake_preserves_durable_intents(monkeypatch):
     living._load_consciousness = True
     living.consciousness = consciousness
     living._dispatcher = SimpleNamespace(tick=lambda _si: None, process_queue=lambda: None)
+    living._dispatch_lock = threading.Lock()
     living.drive = None
     living.body = None
 

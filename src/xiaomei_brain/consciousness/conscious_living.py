@@ -508,6 +508,9 @@ class ConsciousLiving(Living):
 
         # ActionDispatcher（统一动作分发）
         self._dispatcher = ActionDispatcher()
+        # 清醒时由后台线程检查消息，空闲和苏醒时由主线程调度。一次收集和提交不可交叉。
+        self._dispatch_lock = threading.Lock()
+        self._handling_person = ""
 
         boot_section("意识系统")
 
@@ -1081,7 +1084,11 @@ class ConsciousLiving(Living):
         boot_line("行为规则", "OK", f"{len(RULES)} 条规则")
         self._dispatcher.inject_conscious_living(self)
         self._dispatcher.inject_learn_engine(self._learn_engine)
-        self._dispatcher.enable_autonomous_execution(self.agent)
+        self._dispatcher.enable_autonomous_execution(
+            self.agent,
+            idle_poll=self._poll_awake_messages,
+            can_send_proactive=self._can_send_proactive,
+        )
 
         # 设置延迟绑定工具的依赖引用（工具已在 init_agent() 注册）
         self.agent._drive = self.drive
@@ -1810,6 +1817,32 @@ class ConsciousLiving(Living):
                 self.drive._pending_dream_after_reset = False
                 self._heartbeat_result = HEARTBEAT_DREAM
 
+    def _can_send_proactive(self, user_id: str) -> bool:
+        """只暂缓正在回复的那个人，不用全局 _chatting 阻塞其他收件人。"""
+        if not (
+            user_id and self.is_running and self._load_consciousness
+            and self.state in (LivingState.AWAKE, LivingState.IDLE)
+            and self._model_service_health.available
+            and not getattr(self.interoception, "sos", False)
+            and not self._token_sleep_reason()
+        ):
+            return False
+        with self._active_turn_lock:
+            active = self.active_turn_snapshot()
+            return user_id != self._handling_person and (not active or active["user_id"] != user_id)
+
+    def _poll_awake_messages(self) -> None:
+        """后台执行器空闲时检查；不改变生命状态、空闲计时或正在进行的对话。"""
+        if self.state != LivingState.AWAKE or not self.is_running or not self._load_consciousness:
+            return
+        with self._dispatch_lock:
+            if self.state != LivingState.AWAKE:
+                return
+            si = self.consciousness.get_self_image()
+            if si.intent.intent_buffer and self._dispatcher.tick(si, proactive_only=True):
+                if self._dispatcher.process_queue():
+                    self._dispatcher.display_action_summary()
+
     def _loop_idle(self) -> None:
         """IDLE 自主行为主循环。
 
@@ -1871,19 +1904,17 @@ class ConsciousLiving(Living):
             # 3. 消费意图队列
             if self._load_consciousness:
                 si = self.consciousness.get_self_image()
-                self._dispatcher.tick(si)
-
-                # 有动作才标记 WORKING，Layer2 在此期间跳过触发
-                if self._dispatcher._queue:
-                    self.consciousness._agent_state = "working"
-                    try:
-                        executed = self._dispatcher.process_queue()
-                    finally:
-                        self.consciousness._agent_state = "idle"
-                    if executed:
-                        self._dispatcher.display_action_summary()
-                else:
+                with self._dispatch_lock:
                     executed = False
+                    if self._dispatcher.tick(si):
+                        # 有动作才标记 WORKING，Layer2 在此期间跳过触发
+                        self.consciousness._agent_state = "working"
+                        try:
+                            executed = self._dispatcher.process_queue()
+                        finally:
+                            self.consciousness._agent_state = "idle"
+                        if executed:
+                            self._dispatcher.display_action_summary()
 
                 # 检查是否有 SLEEP 意图（agent 自己决定要睡了）
                 if self._has_sleep_intent(si):
@@ -2286,7 +2317,14 @@ class ConsciousLiving(Living):
     def _handle_message(self, msg: LivingMessage) -> None:
         """处理消息：委托给 MessageGateway 做预处理（命令检测、身份解析、会话切换），
         然后 ConversationDriver 做对话路由。"""
-        self._gateway.handle(msg, self)
+        # 覆盖 Gateway 预处理至正式建立 active turn 之间的空档。
+        with self._active_turn_lock:
+            self._handling_person = msg.user_id
+        try:
+            self._gateway.handle(msg, self)
+        finally:
+            with self._active_turn_lock:
+                self._handling_person = ""
 
     def _log_sos_event(self, event_type: str, content: str) -> None:
         """写入经验流：SOS / 恢复事件。"""
@@ -2373,8 +2411,9 @@ class ConsciousLiving(Living):
             # 同步状态后，由 ActionDispatcher 统一分发意图
             # Drive/Purpose 已在 SelfImage 构造时连接，无需手动同步
             si = self.consciousness.get_self_image()
-            self._dispatcher.tick(si)
-            self._dispatcher.process_queue()
+            with self._dispatch_lock:
+                self._dispatcher.tick(si)
+                self._dispatcher.process_queue()
 
         # 苏醒时能量恢复（睡眠恢复）
         if self.drive:

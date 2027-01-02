@@ -28,6 +28,7 @@ from xiaomei_brain.llm.usage import usage_context
 
 
 logger = logging.getLogger(__name__)
+_MESSAGE_INTENTS = {"TALK", "GREET", "CARE", "EXPRESS"}
 
 
 class ActionExecutor:
@@ -144,6 +145,8 @@ class ActionExecutor:
         # execution time, then use that same session for context and storage.
         target_user_id = item.metadata.get("user_id", "")
         target_session_id = item.metadata.get("session_id", "")
+        if self.dispatcher._needs_send_check(item):
+            self.dispatcher._check_recipient(item)
         cl = self.dispatcher._conscious_living
         router = getattr(cl, "_router", None) if cl else None
         if not target_session_id and target_user_id and router:
@@ -163,7 +166,10 @@ class ActionExecutor:
         # 执行前先记录要消费的 intent 类型
         intent_type_for_consume = item.metadata.get("intent_type", "") if item.source == "intent" else ""
 
-        # 目标用户 ID（多用户路由）
+        # 消息排队或生成正文期间，对方可能刚开始聊天。暂缓不消耗冷却或紧急标记。
+        if self.dispatcher._needs_send_check(item):
+            self.dispatcher._check_recipient(item)
+            self.dispatcher._mark_dispatched(item)
         delivered = self.dispatcher._send_proactive(
             content,
             user_id=target_user_id or None,
@@ -1400,8 +1406,8 @@ class ActionDispatcher:
         # 外部引用（由 ConsciousLiving 注入）
         self._conscious_living = None
 
-        # 冷却记录：key → 上次触发时间
-        self._cooldown: dict[str, float] = {}
+        # 主动消息按（规则，收件人）冷却；其他动作沿用规则键。
+        self._cooldown: dict[str | tuple[str, str], float] = {}
 
         # 是否已加载规则
         self._rules_loaded = False
@@ -1411,6 +1417,7 @@ class ActionDispatcher:
 
         # 长耗时自主行为由单独线程串行执行，Living 主线程只负责提交。
         self._autonomous_executor = None
+        self._can_send_proactive: Callable[[str], bool] | None = None
 
     # ── Public API ─────────────────────────────────────────
 
@@ -1420,7 +1427,7 @@ class ActionDispatcher:
         self._rules_loaded = True
         logger.info("[ActionDispatcher] 已加载 %d 条规则", len(rules))
 
-    def tick(self, self_image: SelfImage) -> list[ActionItem]:
+    def tick(self, self_image: SelfImage, *, proactive_only: bool = False) -> list[ActionItem]:
         """基于 SelfImage 状态，遍历规则，产出 ActionItem 列表。
 
         不执行，只收集。
@@ -1445,6 +1452,9 @@ class ActionDispatcher:
         low = energy < 0.3      # 低能量：禁止欲望/空闲驱动，只允许意图驱动
 
         for rule in self._rules:
+            template = rule.action_item
+            if proactive_only and not self._is_message(template):
+                continue
             if not rule.enabled():
                 continue
 
@@ -1457,75 +1467,58 @@ class ActionDispatcher:
             if not matched:
                 continue
 
-            # 能量门控：低能量时抑制主动行为
-            item = self._clone_action_item(rule.action_item)
-
-            # 注入 intent 中携带的 user_id 和预生成消息（供多用户路由和 PROACTIVE）
-            if item.source == "intent" and self_image:
-                intent_type = item.metadata.get("intent_type", "")
-                if intent_type:
-                    self_image.intent.intent_buffer = [
-                        normalize_intent_record(i) for i in self_image.intent.intent_buffer
-                    ]
-                    candidates = [
-                        i for i in self_image.intent.intent_buffer
-                        if i.get("type", "").upper() == intent_type.upper()
-                    ]
-                    candidates.sort(key=lambda i: (-int(i.get("priority", 50)), float(i.get("trigger_time", 0))))
-                    if candidates:
-                        selected = candidates[0]
-                        params = dict(selected.get("params") or {})
-                        item.metadata.update({
-                            "intent_id": selected.get("intent_id", ""),
-                            "scope_type": selected.get("scope_type", "agent"),
-                            "user_id": selected.get("user_id", ""),
-                            "session_id": selected.get("session_id", ""),
-                            "intent_params": params,
-                        })
-                        if item.action_type.value == "work":
-                            # Intent.content is REASON. Only fall back to ACTION
-                            # when the selected intent has no reason at all.
-                            reason = (selected.get("content") or "").strip()
-                            item.content = reason or params.get("action") or item.content
-                            item.reason = reason or item.reason
-                        else:
-                            msg = params.get("message", "")
-                            if msg and not item.content:
-                                item.content = msg
-                                item.reason = selected.get("content", "") or item.reason
-                intent_id = str(item.metadata.get("intent_id") or "")
-                is_inflight = getattr(
-                    self._autonomous_executor,
-                    "has_inflight_intent",
-                    None,
-                )
-                if intent_id and callable(is_inflight) and is_inflight(intent_id):
-                    logger.debug(
-                        "[ActionDispatcher] 意图已在执行，跳过重复匹配: %s",
-                        intent_id,
-                    )
-                    continue
-            if silent and item.action_type.value != "notify":
+            if silent and template.action_type.value != "notify":
                 logger.debug("[ActionDispatcher] 能量沉寂(%.2f)，跳过: %s", energy, rule.cooldown_key)
                 continue
-            if low and item.source in ("desire", "idle"):
+            if low and template.source in ("desire", "idle"):
                 logger.debug("[ActionDispatcher] 能量不足(%.2f)，跳过欲望/空闲行为: %s", energy, rule.cooldown_key)
                 continue
 
-            # 检查冷却
-            if not self._is_cooldown_ready(rule.cooldown_key, rule.cooldown_seconds):
-                # 欲望饥渴触发的紧急意图绕过冷却
-                intent_type = item.metadata.get("intent_type", "").lower()
-                urgent = set(getattr(self_image.intent, "urgent_intents", set()))
-                if intent_type and intent_type in urgent:
-                    logger.info("[ActionDispatcher] 紧急意图绕过冷却: %s", rule.cooldown_key)
-                else:
-                    logger.debug("[ActionDispatcher] 规则冷却中: %s", rule.cooldown_key)
+            groups = self._intent_groups(template, self_image)
+            for group in groups:
+                if group and self._group_inflight(group):
                     continue
+                if group and self._is_message(template):
+                    recipient = group[0]["user_id"]
+                    if proactive_only and not recipient:
+                        continue
+                    if self._can_send_proactive and not self._can_send_proactive(recipient):
+                        continue
+                item = self._clone_action_item(template)
+                if group:
+                    selected = group[0]
+                    params = dict(selected.get("params") or {})
+                    item.metadata.update({
+                        "intent_id": selected.get("intent_id", ""),
+                        "scope_type": selected.get("scope_type", "agent"),
+                        "user_id": selected.get("user_id", ""),
+                        "session_id": selected.get("session_id", ""),
+                        "intent_params": params,
+                    })
+                    if item.action_type.value == "work":
+                        # Intent.content is REASON. Only fall back to ACTION
+                        # when the selected intent has no reason at all.
+                        reason = (selected.get("content") or "").strip()
+                        item.content = reason or params.get("action") or item.content
+                        item.reason = reason or item.reason
+                    else:
+                        msg = params.get("message", "")
+                        if msg and not item.content:
+                            item.content = msg
+                            item.reason = selected.get("content", "") or item.reason
 
-            self._queue.append(item)
-            logger.info("[ActionDispatcher] 规则匹配: %s → %s (priority=%.2f)",
-                        rule.cooldown_key, item.reason, item.priority)
+                if not self._is_cooldown_ready(self._cooldown_key(item), rule.cooldown_seconds):
+                    # 紧急标记只记录类型，不能给同类型的多个收件人一起解除冷却。
+                    intent_type = item.metadata.get("intent_type", "").lower()
+                    urgent = getattr(self_image.intent, "urgent_intents", set())
+                    if len(groups) != 1 or not intent_type or intent_type not in urgent:
+                        logger.debug("[ActionDispatcher] 规则冷却中: %s", rule.cooldown_key)
+                        continue
+                    logger.info("[ActionDispatcher] 紧急意图绕过冷却: %s", rule.cooldown_key)
+
+                self._queue.append(item)
+                logger.info("[ActionDispatcher] 规则匹配: %s → %s (priority=%.2f)",
+                            rule.cooldown_key, item.reason, item.priority)
 
         # logger.info("[ActionDispatcher.tick] matched %d items", len(self._queue))
         return list(self._queue)
@@ -1552,18 +1545,9 @@ class ActionDispatcher:
                 else:
                     success = self._executor.execute(item)
                 if success:
-                    self._record_fired(item.cooldown_key)
-                    # Urgent means "dispatch immediately once", not "bypass
-                    # cooldown on every Living heartbeat until delivery".
-                    # The durable intent is still consumed only after the
-                    # behavior is actually delivered.
-                    if item.source == "intent":
-                        intent_type = str(
-                            item.metadata.get("intent_type") or ""
-                        ).lower()
-                        si = self._get_self_image()
-                        if intent_type and si and hasattr(si.intent, "urgent_intents"):
-                            si.intent.urgent_intents.discard(intent_type)
+                    # 可暂缓的消息由执行线程在实际尝试投递时记账，排队期间由 inflight 防重。
+                    if not self._needs_send_check(item):
+                        self._mark_dispatched(item)
                     self._last_executed.append(item)
                     executed = True
             except Exception as e:
@@ -1606,14 +1590,73 @@ class ActionDispatcher:
 
     # ── 内部 ─────────────────────────────────────────────
 
-    def _is_cooldown_ready(self, key: str, seconds: float) -> bool:
+    @staticmethod
+    def _is_message(item: ActionItem) -> bool:
+        return (item.source == "intent" and item.action_type.value == "proactive"
+                and item.metadata.get("intent_type") in _MESSAGE_INTENTS)
+
+    def _needs_send_check(self, item: ActionItem) -> bool:
+        return self._can_send_proactive is not None and self._is_message(item)
+
+    def _check_recipient(self, item: ActionItem) -> None:
+        if self._can_send_proactive and not self._can_send_proactive(item.metadata["user_id"]):
+            from .autonomous_executor import ProactiveDeferred
+            raise ProactiveDeferred()
+
+    def _mark_dispatched(self, item: ActionItem) -> None:
+        self._record_fired(self._cooldown_key(item))
+        if item.source == "intent":
+            intent_type = str(item.metadata.get("intent_type") or "").lower()
+            si = self._get_self_image()
+            if intent_type and si and hasattr(si.intent, "urgent_intents"):
+                si.intent.urgent_intents.discard(intent_type)
+
+    @staticmethod
+    def _intent_groups(template: ActionItem, self_image: SelfImage) -> list[list[dict]]:
+        """每组只调度队首。非意图规则直接执行一次模板动作。"""
+        intent_type = template.metadata.get("intent_type", "")
+        if template.source != "intent" or not intent_type:
+            return [[]]
+        # 后台读取不能整表覆盖 L2 刚追加或执行器刚消费的意图。旧记录只补稳定编号。
+        candidates = []
+        for entry in self_image.intent.intent_buffer:
+            if entry.get("type", "").upper() != intent_type.upper():
+                continue
+            candidate = normalize_intent_record(entry)
+            if not entry.get("intent_id"):
+                entry["intent_id"] = candidate["intent_id"]
+            candidates.append(candidate)
+        candidates.sort(key=lambda i: (-int(i.get("priority", 50)), float(i.get("trigger_time", 0))))
+        if template.action_type.value != "proactive":
+            return [candidates[:1]]
+
+        by_person: dict[str, list[dict]] = {}
+        for candidate in candidates:
+            by_person.setdefault(candidate["user_id"], []).append(candidate)
+        return list(by_person.values())
+
+    def _group_inflight(self, group: list[dict]) -> bool:
+        # 同一人可能在发送途中又产生更高优先级的消息，不能只检查新队首。
+        is_inflight = getattr(self._autonomous_executor, "has_inflight_intent", None)
+        return callable(is_inflight) and any(is_inflight(i["intent_id"]) for i in group)
+
+    @staticmethod
+    def _cooldown_key(item: ActionItem) -> str | tuple[str, str]:
+        # 保持 ActionItem 的原始规则键不变，活动记录也会用到它。
+        if item.source == "intent" and item.action_type.value == "proactive":
+            user_id = item.metadata.get("user_id")
+            if user_id and item.cooldown_key:
+                return item.cooldown_key, user_id
+        return item.cooldown_key
+
+    def _is_cooldown_ready(self, key: str | tuple[str, str], seconds: float) -> bool:
         """检查冷却是否已过"""
         if not key or seconds <= 0:
             return True
         last = self._cooldown.get(key, 0)
         return (time.time() - last) >= seconds
 
-    def _record_fired(self, key: str) -> None:
+    def _record_fired(self, key: str | tuple[str, str]) -> None:
         """记录动作已触发，更新冷却时间"""
         if key:
             self._cooldown[key] = time.time()
@@ -1660,11 +1703,15 @@ class ActionDispatcher:
         """注入 LearningEngine（替代本地学习方法的委托对象）"""
         self._executor._learn_engine = engine
 
-    def enable_autonomous_execution(self, agent_instance) -> None:
+    def enable_autonomous_execution(
+        self, agent_instance, *, idle_poll: Callable[[], None] | None = None,
+        can_send_proactive: Callable[[str], bool] | None = None,
+    ) -> None:
         """让自主动作离开 Living 的实时消息调度线程。"""
         from .autonomous_executor import AutonomousBehaviorExecutor
         if self._autonomous_executor is not None:
             return
+        self._can_send_proactive = can_send_proactive
         self._autonomous_executor = AutonomousBehaviorExecutor(
             agent_instance,
             self._executor.execute,
@@ -1686,6 +1733,7 @@ class ActionDispatcher:
                 else None
             ),
             runtime_preparer=self._prepare_autonomous_runtime,
+            idle_poll=idle_poll,
         )
         self._autonomous_executor.start()
 

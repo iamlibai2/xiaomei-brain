@@ -22,7 +22,9 @@ from xiaomei_brain.cognition import CognitiveSpace
 from xiaomei_brain.consciousness.action_dispatcher import ActionDispatcher, ActionExecutor
 from xiaomei_brain.consciousness.action_item import ActionItem, ActionType
 from xiaomei_brain.consciousness.autonomous_executor import AutonomousBehaviorExecutor
+from xiaomei_brain.consciousness.conscious_living import ConsciousLiving
 from xiaomei_brain.consciousness.intent import Intent, IntentType
+from xiaomei_brain.consciousness.living import Living, LivingMessage, LivingState
 from xiaomei_brain.consciousness.queue_storage import TaskQueueStorage
 from xiaomei_brain.consciousness.self_image_proxy import SelfImage
 from xiaomei_brain.llm.client import FatalLLMError, LLMCancelled
@@ -89,6 +91,120 @@ def test_runtime_factory_creates_isolated_mutable_state() -> None:
     assert first.tool_output_root == "C:/agent/workspace/outputs"
     assert first.session_id == "autonomous:test"
     assert first.turn_id == "turn_1"
+
+
+def _awake_living():
+    living = ConsciousLiving.__new__(ConsciousLiving)
+    Living.__init__(living, FakeAgentInstance())
+    living._running = living._load_consciousness = True
+    living.state = LivingState.AWAKE
+    living._dispatch_lock = threading.Lock()
+    living._handling_person = ""
+    living._model_service_health = SimpleNamespace(available=True)
+    living.drive = living.interoception = None
+    si = SelfImage()
+    living.consciousness = SimpleNamespace(get_self_image=lambda: si)
+    living._dispatcher = ActionDispatcher()
+    living._dispatcher.inject_conscious_living(living)
+    living._dispatcher.display_action_summary = Mock()
+    living._send_proactive = Mock(return_value=True)
+    return living, si
+
+
+def test_awake_worker_sends_to_other_person_during_realtime_turn():
+    living, si = _awake_living()
+    msg = LivingMessage("hi", user_id="a", session_id="a1")
+    Living.begin_active_turn(living, msg)
+    living._chatting = True
+    for user in ("a", "b"):
+        si.contribute_intent({"type": "talk", "user_id": user, "params": {"message": user}})
+    si.contribute_intent({"type": "work", "user_id": "b"})
+    si.contribute_intent({"type": "reflect"})
+    sent = threading.Event()
+    living._send_proactive.side_effect = lambda *args, **kwargs: sent.set() or True
+    dispatcher = living._dispatcher
+    dispatcher.enable_autonomous_execution(
+        living.agent, idle_poll=living._poll_awake_messages,
+        can_send_proactive=living._can_send_proactive,
+    )
+    try:
+        assert sent.wait(2.5)
+    finally:
+        dispatcher.stop_autonomous_execution()
+    living._send_proactive.assert_called_once_with("b", user_id="b", session_id=None)
+    assert [i["type"] for i in si.intent.intent_buffer] == ["talk", "work", "reflect"]
+    assert living._last_active == 0
+    assert ("intent_talk", "a") not in dispatcher._cooldown
+
+
+def test_proactive_deferred_after_queue_keeps_intent_and_does_not_start_cooldown(tmp_path):
+    living, si = _awake_living()
+    store = ActivityStore(tmp_path / "brain.db")
+    living._activity_service = ActivityService(store)
+    dispatcher = living._dispatcher
+    msg = LivingMessage("hi", user_id="a", session_id="a2")
+    living.agent._agent.take_pending_steers = lambda: []
+    si.contribute_intent({"type": "talk", "user_id": "a", "params": {"message": "hello"}}, urgent=True)
+    intent_id = si.intent.intent_buffer[0]["intent_id"]
+    dispatcher.enable_autonomous_execution(living.agent, can_send_proactive=living._can_send_proactive)
+    worker = dispatcher._autonomous_executor
+
+    def wait_done():
+        deadline = time.monotonic() + 2
+        while worker.has_inflight_intent(intent_id) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not worker.has_inflight_intent(intent_id)
+
+    try:
+        assert dispatcher.tick(si, proactive_only=True)
+        Living.begin_active_turn(living, msg)
+        assert dispatcher.process_queue()
+        wait_done()
+        living._send_proactive.assert_not_called()
+        assert store.list()[0].status is ActivityStatus.CANCELLED
+        assert store.list()[0].delivery_status != "failed"
+        assert si.intent.intent_buffer[0]["intent_id"] == intent_id
+        assert "talk" in si.intent.urgent_intents
+        assert ("intent_talk", "a") not in dispatcher._cooldown
+
+        living.end_active_turn(msg.turn_id)
+        living._poll_awake_messages()
+        wait_done()
+        living._send_proactive.assert_called_once_with("hello", user_id="a", session_id=None)
+        assert not si.intent.intent_buffer
+        assert not si.intent.urgent_intents
+        assert ("intent_talk", "a") in dispatcher._cooldown
+        living.state = LivingState.IDLE
+        assert not dispatcher.tick(si)
+    finally:
+        dispatcher.stop_autonomous_execution()
+
+
+def test_awake_poll_limits_messages_to_available_agent_and_explicit_recipients():
+    living, si = _awake_living()
+    dispatcher = living._dispatcher
+    dispatcher._can_send_proactive = living._can_send_proactive
+    submit = Mock(return_value=True)
+    dispatcher._autonomous_executor = SimpleNamespace(submit=submit)
+    for kind in ("talk", "greet", "care", "express", "work", "reflect", "alarm"):
+        si.contribute_intent({"type": kind, "user_id": "b", "params": {"message": kind}})
+    si.contribute_intent({"type": "talk"})
+    for state in (LivingState.SLEEPING, LivingState.DREAMING, LivingState.DORMANT, LivingState.IDLE):
+        living.state = state
+        living._poll_awake_messages()
+    living.state = LivingState.AWAKE
+    living.drive = SimpleNamespace(token_budget_daily=100, token_usage_today=100)
+    living._poll_awake_messages()
+    living.drive = None
+    living._model_service_health.available = False
+    living._poll_awake_messages()
+    living._model_service_health.available = True
+    living.interoception = SimpleNamespace(sos=True)
+    living._poll_awake_messages()
+    submit.assert_not_called()
+    living.interoception.sos = False
+    living._poll_awake_messages()
+    assert sorted(call.args[0].content for call in submit.call_args_list) == ["care", "express", "greet", "talk"]
 
 
 def test_autonomous_executor_is_non_blocking_and_serial() -> None:
