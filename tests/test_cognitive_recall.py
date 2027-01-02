@@ -22,7 +22,7 @@ def test_decision_reads_live_scene_and_real_receipts_after_wait(case):
     person = SimpleNamespace(person_id="alice", display_name="小林")
     people = SimpleNamespace(list_people=lambda **kw: [person], get_person=lambda _: person)
     run = SimpleNamespace(
-        runtime_session_id="autonomous:1", scope_type="session", person_id="alice",
+        id="run:1", runtime_session_id="autonomous:1", scope_type="session", person_id="alice",
         origin_session_id="a", source_type="intent", title="行程", status=SimpleNamespace(value="completed"),
         result_summary="已生成行程单", delivery_status="not_delivered", updated_at=123,
     )
@@ -51,6 +51,10 @@ def test_decision_reads_live_scene_and_real_receipts_after_wait(case):
     engine._finalize_decision_scopes(engine._parse_intent_response(result), scopes)
     c.consume_intent_scopes.assert_called_once_with(pending)
     pending.clear()
+    work = engine.cognition.begin_work("alice", "a")
+    assert "留意出发安排" in work.summary_prompt()
+    work.take_summary('{"summary":"核对了行程单","threads":[{"activity":1,"focus":"留意出发安排是否匹配首班车"}]}')
+    assert work.commit()
     scopes = engine._decision_scopes()
     assert scopes == [dict(user_id="alice", session_id="a", focus_only=True)]
     result = engine._call_intent_react("periodic", decision_scopes=scopes)
@@ -58,7 +62,7 @@ def test_decision_reads_live_scene_and_real_receipts_after_wait(case):
     c.consume_intent_scopes.assert_called_once()
     assert model.call_count == 2
     system, question = [m["content"] for m in model.call_args.kwargs["messages"]]
-    assert "留意出发安排" in system and "返程改到清晨。" in system
+    assert "留意出发安排是否匹配首班车" in system and "返程改到清晨。" in system
     assert "归属欲0%" in system and "控制感" not in system and "建议 reflect" not in question
     assert "已生成行程单" in system and "delivery=not_delivered" in system
     assert "联系客运站" in question and "其他人的工作" not in question

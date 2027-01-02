@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from collections import OrderedDict
@@ -33,7 +34,7 @@ _REVIEW = """
 
 【注意的变化，独立于记忆写入】
 {previous}
-这次交流之后，下次有什么值得格外留意？只写关注方向，不在这里再存事实、结论、对话摘要、待办或思考过程。此前关注过不等于事情属实，疑虑也不等于对方有疑问。短暂插话不必切换方向。
+{question}只写关注方向，不在这里再存事实、结论、对话摘要、待办或思考过程。此前关注过不等于事情属实，疑虑也不等于对方有疑问。短暂插话不必切换方向。
 在同一 JSON 顶层加 threads 数组，只写变化，无变化填 []。有值得延续的新关注时用 {{"activity":"new","focus":"下次值得留意的区别、联系或问题","refs":[]}}，可以没有编号线索。已有方向用整数 activity，省略字段表示保留。切回只写编号即可。最后选中的进入前景，其他退到背景。暂停用 {{"activity":"pause"}}，结束并释放用 {{"activity":编号,"done":true}}。
 refs 可选本批编号或该方向原有编号（至多 6 个）：{refs}。只关联确实有助于接续的材料，出现过不等于值得持续关注。不要把关注方向当作记忆来源。只输出一个 JSON 对象。"""
 
@@ -201,6 +202,22 @@ class CognitiveSpace:
             view = CognitiveTurn(self, key, scene, {}, self._clock(), "", readonly=True)
             return view if view.previous.items or view.recall_cue(*key)[1] else None
 
+    def begin_work(self, owner: str, session_id: str) -> CognitiveWork | None:
+        """Bind to the original scene, never to an autonomous runtime or delivery route."""
+        key = owner, session_id
+        with self._lock:
+            if self._closed or not owner:
+                return None
+            if key == ("global", ""):
+                scene = self._own
+            elif session_id and owner not in ("global", "system"):
+                scene = self._scene_for_chat(key)
+            else:
+                return None
+            if scene.attention.paused:
+                return None
+            return CognitiveWork(self, key, scene)
+
     def _decided(self) -> Iterator[Decision]:
         # The queue is replaced on consumption. Read the live list each time.
         if self._pending_intents is None:
@@ -337,8 +354,8 @@ class CognitiveSpace:
         return None
 
 
-class CognitiveReview:
-    """A review can replace only the exact attention state that its model saw."""
+class _AttentionUpdate:
+    """A model can revise only the directions available when its work started."""
 
     def __init__(self, space: CognitiveSpace, key: tuple[str, str], previous: AttentionState, refs: list[str]):
         self._space = space
@@ -347,16 +364,13 @@ class CognitiveReview:
         self.previous = previous.at(space._clock())
         self.refs = tuple(dict.fromkeys(r for r in refs if valid_ref(r)))[:24]
 
-    def prompt(self) -> str:
+    def _prompt(self, question: str) -> str:
         previous = [("前景：" if item == self.previous.current else "背景：") + item.render()
                     for item in self.previous.items]
-        return _REVIEW.format(previous="\n".join(previous) or "（无）", refs="、".join(self.refs) or "无")
+        return _REVIEW.format(question=question, previous="\n".join(previous) or "（无）",
+                              refs="、".join(self.refs) or "无")
 
-    def commit(self, changes: object) -> bool:
-        if not isinstance(changes, list):
-            logger.info("[Cognition] review missing or invalid threads; retained previous state")
-            return False
-        now = self._space._clock()
+    def _evolve(self, changes: list, now: float) -> tuple[AttentionState, int]:
         updated = self.previous.at(now)
         available = frozenset(self.refs)
         known = {a.id for a in self.previous.items}
@@ -370,23 +384,88 @@ class CognitiveReview:
             if revised is not updated:
                 accepted += 1
                 updated = revised
+        # Trim after all updates, so a late edit can still address the oldest item.
+        return replace(updated, items=updated.items[:_CAPACITY]), accepted
+
+
+class CognitiveReview(_AttentionUpdate):
+    def prompt(self) -> str:
+        return self._prompt("这次交流之后，下次有什么值得格外留意？")
+
+    def commit(self, changes: object) -> bool:
+        if not isinstance(changes, list):
+            logger.info("[Cognition] review missing or invalid threads; retained previous state")
+            return False
+        now = self._space._clock()
+        updated, accepted = self._evolve(changes, now)
         with self._space._lock:
             scene = self._space._states.get(self.key)
             if scene is None or scene.attention is not self._version:
                 logger.info("[Cognition] skipped stale review")
                 return False
-            # Trim only after all updates, so a late edit can still address the oldest item.
-            retained = updated.items[:_CAPACITY]
-            for item in retained:
+            for item in updated.items:
                 before = next((a.refs for a in self.previous.items if a.id == item.id), ())
                 for ref in item.refs:
                     contact = scene.contents.get(ref)
                     if ref not in before and (contact is None or now - contact.touched_at >= FADE_AFTER):
                         scene.touch(ref, "复盘关联", now)
-            scene.attention = replace(updated, items=retained)
+            scene.attention = updated
             if scene.attention != self.previous:
                 scene.last_selected = None
         logger.info("[Cognition] review applied=%d skipped=%d", accepted, len(changes) - accepted)
+        return True
+
+
+class CognitiveWork(_AttentionUpdate):
+    """A WORK run can change attention without creating a new dialogue turn."""
+
+    def __init__(self, space: CognitiveSpace, key: tuple[str, str], scene: _State):
+        super().__init__(space, key, scene.attention, [])
+        self._scene = scene
+        self._turn = scene.turn
+        self.observations = Observations()
+        self._changes: list = []
+
+    def summary_prompt(self) -> str:
+        self.refs = tuple(ref for ref, _ in self.observations.readings())
+        return (
+            "只输出一个 JSON 对象，summary 是原要求的简短工作摘要，threads 是可选的关注变化。"
+            "工作已做完不等于已交付，也不代表相关问题已解决。没有值得延续的关注变化就填 []。"
+            + self._prompt("这次工作后，之前关注的问题有哪些变化？有什么新问题值得留意？")
+        )
+
+    def take_summary(self, text: str) -> str:
+        """Keep attention changes out of the experience stream and public answer."""
+        raw = text.strip()
+        if raw.startswith("```"):
+            raw = raw.partition("\n")[2].removesuffix("```").strip()
+        if not raw.startswith("{"):
+            return raw
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            logger.info("[Cognition] invalid WORK summary; no attention changes")
+            return ""
+        if isinstance(data.get("threads"), list):
+            self._changes = data["threads"]
+        summary = data.get("summary")
+        return summary.strip() if isinstance(summary, str) else ""
+
+    def commit(self) -> bool:
+        now = self._space._clock()
+        updated, accepted = self._evolve(self._changes, now)
+        space = self._space
+        with space._lock:
+            scene = space._own if self.key == ("global", "") else space._states.get(self.key)
+            if (space._closed or scene is None or scene is not self._scene or scene.turn != self._turn
+                    or scene.attention is not self._version):
+                return False
+            for ref, source in self.observations.readings():
+                scene.touch(ref, source, now)
+            if accepted:
+                scene.attention = updated
+                scene.last_selected = None
+            self._scene = None
         return True
 
 
@@ -525,7 +604,7 @@ class CognitiveTurn:
         elif current and self._last_selected and self._last_selected != current:
             lines.append("上轮召回关联的关注方向（仅供接续）：" + direction(self._last_selected))
         elif current:
-            lines.append("上次复盘关注：" + direction(current))
+            lines.append("此前关注：" + direction(current))
         if self._continuation:
             lines.append("上轮查过的证据也关联到另一场私聊的关注点，补充的记忆不一定适用于本次。")
         if self._contacts and not integrated:

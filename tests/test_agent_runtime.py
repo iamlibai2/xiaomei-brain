@@ -3,6 +3,9 @@ from __future__ import annotations
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from xiaomei_brain.activity import (
     ActivityService,
@@ -15,9 +18,15 @@ from xiaomei_brain.agent.runtime import (
     AgentRuntimeFactory,
     IsolatedAgentProvider,
 )
-from xiaomei_brain.consciousness.action_dispatcher import ActionExecutor
+from xiaomei_brain.cognition import CognitiveSpace
+from xiaomei_brain.consciousness.action_dispatcher import ActionDispatcher, ActionExecutor
+from xiaomei_brain.consciousness.action_item import ActionItem, ActionType
 from xiaomei_brain.consciousness.autonomous_executor import AutonomousBehaviorExecutor
-from xiaomei_brain.llm.client import FatalLLMError
+from xiaomei_brain.consciousness.intent import Intent, IntentType
+from xiaomei_brain.consciousness.queue_storage import TaskQueueStorage
+from xiaomei_brain.consciousness.self_image_proxy import SelfImage
+from xiaomei_brain.llm.client import FatalLLMError, LLMCancelled
+from xiaomei_brain.llm.types import NormalizedResponse, ToolCall
 from xiaomei_brain.tools.base import Tool
 from xiaomei_brain.tools.registry import ToolRegistry
 
@@ -311,6 +320,117 @@ def test_autonomous_executor_projects_lifecycle_and_realtime_pause(tmp_path) -> 
     assert completed.delivery_status == "delivered"
     assert completed.delivery_target == "person_1"
     store.close()
+
+
+def test_work_updates_origin_attention_without_an_extra_request(monkeypatch):
+    space = CognitiveSpace()
+    scene = SimpleNamespace(user_id="alice", session_id="one", memory_scope_id="alice")
+    instance = FakeAgentInstance()
+    instance._agent.exp_stream = Mock()
+    instance.tools.register(Tool(
+        name="history_read", description="read", parameters={"type": "object", "properties": {}},
+        func=lambda: '{"ref":"source:6","text":"草图版本"}',
+    ))
+    runtime = AgentRuntimeFactory(instance).create(AgentRuntimeContext(
+        session_id="autonomous:work:9", turn_id="turn_9", user_id="alice", memory_scope_id="alice",
+    ))
+    runtime.llm.chat = Mock(side_effect=[
+        NormalizedResponse("", tool_calls=[ToolCall("a", "history_read", "{}")]),
+        NormalizedResponse("更新了图例。"),
+        NormalizedResponse('{"summary":"已核对草图。","threads":[{"activity":"new",'
+                           '"focus":"底图版本是否一致","refs":["source:6","m0:999"]}]}'),
+    ])
+    living = SimpleNamespace(
+        cognition=space, consciousness=SimpleNamespace(self_image=SelfImage()),
+        _send_proactive=Mock(return_value=True), drive=None, _inner_voice=None, agent=None,
+    )
+    dispatcher = ActionDispatcher()
+    dispatcher.inject_conscious_living(living)
+    monkeypatch.setattr("xiaomei_brain.consciousness.action_dispatcher.build_simple_context",
+                        lambda *args, **kwargs: "context")
+    item = ActionItem(ActionType.WORK, 0.6, "核对草图", "准备交付", "intent", "intent_work",
+                      metadata={"user_id": "alice", "session_id": "one", "scope_type": "session"})
+    assert ActionExecutor(dispatcher).execute(item, runtime=runtime)
+    assert runtime.llm.chat.call_count == 3
+    summary_request = runtime.llm.chat.call_args.kwargs["messages"][-1]["content"]
+    assert "更新了图例。" in summary_request and "source:6" in summary_request
+    living._send_proactive.assert_called_once_with("更新了图例。", user_id="alice", session_id="one")
+    runtime.exp_stream.log.assert_any_call(type="react_summary", content="已核对草图。", metadata={"label": "work"})
+    assert space.decision_keys() == [("alice", "one")]
+    assert "底图版本是否一致" in space.for_action("alice", "one").prompt(integrated=True)
+    assert space.begin_chat(scene).recall_cue("alice", "one") == ("底图版本是否一致", ("source:6",))
+    assert space.for_action("alice", "autonomous:work:9") is None
+    assert space.for_action("bob", "one") is None and not space.snapshot().current
+
+
+@pytest.mark.parametrize("stop_at", ["model", "before_send", "delivered"])
+def test_work_shutdown_respects_delivery_boundary(tmp_path, monkeypatch, stop_at):
+    path = tmp_path / "brain.db"
+    storage = TaskQueueStorage(str(path))
+    si = SelfImage()
+    si.intent._storage = storage
+    decision = Intent(IntentType.WORK, 55, "准备交付", params={
+        "action": "核对草图", "user_id": "alice", "session_id": "one",
+    }).to_dict()
+    si.contribute_intent(decision)
+    living = SimpleNamespace(
+        consciousness=SimpleNamespace(get_self_image=lambda: si, self_image=si),
+        _send_proactive=Mock(return_value=True), drive=Mock(), _inner_voice=Mock(), agent=None,
+        cognition=CognitiveSpace(),
+    )
+    dispatcher = ActionDispatcher()
+    dispatcher.inject_conscious_living(living)
+    monkeypatch.setattr("xiaomei_brain.consciousness.action_dispatcher.build_simple_context",
+                        lambda *args, **kwargs: "context")
+
+    def chat(_llm, **kwargs):
+        if stop_at == "model":
+            worker.stop()
+            raise LLMCancelled()
+        if "threads" in kwargs["messages"][-1]["content"]:
+            return NormalizedResponse('{"summary":"核对完毕","threads":[{"activity":"new","focus":"比较版本"}]}')
+        return SimpleNamespace(content="尺寸一致", reasoning="", tool_calls=[])
+
+    def publish(name, payload):
+        if (stop_at == "before_send" and name == "activity.progress"
+                and payload["activity"]["current_step"] == "completed"):
+            worker.stop()
+        if stop_at == "delivered" and name == "activity.delivery":
+            worker.stop()
+
+    monkeypatch.setattr(CloneableLLM, "chat", chat, raising=False)
+    service = ActivityService(ActivityStore(path), publish=publish)
+    worker = AutonomousBehaviorExecutor(FakeAgentInstance(), ActionExecutor(dispatcher).execute,
+                                        activity_service=service)
+    item = ActionItem(ActionType.WORK, 0.6, "核对草图", "准备交付", "intent", "intent_work",
+                      metadata={**si.intent.intent_buffer[0], "intent_type": "WORK"})
+    try:
+        assert worker.submit(item)
+        worker._thread.join(timeout=3)
+        assert not worker._thread.is_alive()
+        run, = service.store.list()
+        restored = SelfImage()
+        restored.intent._storage = storage
+        restored.intent.load_from_storage()
+        assert restored.intent.intent_buffer == si.intent.intent_buffer
+        if stop_at == "delivered":
+            assert living.cognition.decision_keys() == [("alice", "one")]
+            assert not restored.intent.intent_buffer
+            living._send_proactive.assert_called_once_with("尺寸一致", user_id="alice", session_id="one")
+            assert run.status == ActivityStatus.COMPLETED and run.delivery_status == "delivered"
+            assert run.result_summary == "尺寸一致"
+        else:
+            assert not living.cognition.decision_keys()
+            assert restored.intent.intent_buffer == [decision]
+            assert run.status == ActivityStatus.PAUSED and run.delivery_status == "pending"
+            assert run.pause_reason == PauseReason.AGENT_STOPPING.value
+            living._send_proactive.assert_not_called()
+            living.drive.on_desire_satisfied.assert_not_called()
+            living._inner_voice.on_task_done.assert_not_called()
+    finally:
+        worker.stop()
+        service.store.close()
+        storage.close()
 
 
 def test_isolated_provider_returns_runtime_and_delegates_identity() -> None:

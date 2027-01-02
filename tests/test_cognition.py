@@ -74,6 +74,61 @@ def test_readings_live_without_review_and_fade_without_another_chat():
     assert [a.ref for a in space.snapshot(scene).active] == ["source:1"]
 
 
+def test_work_readings_stand_on_their_own_without_guessing_a_focus():
+    space = CognitiveSpace()
+    work = space.begin_work("alice", "one")
+    work.observations.tool("history_read", '{"ref":"source:7","name":"目录"}', None)
+    work.observations.tool("memory_search", "- [m0:9] [event] 旁支", None, subject_ref="s:5")
+    work.observations.tool("memory_evidence", '{"memories":[{"ref":"m0:3","sources":[{"source":"message"}]}]}', None)
+    assert not space.snapshot(chat()).active
+    prompt = work.summary_prompt()
+    assert "m0:3" in prompt and "s:5" in prompt and "m0:9" not in prompt and "source:7" not in prompt
+    assert work.take_summary('{"threads": [') == ""
+    assert work.commit()
+    assert not work.commit()
+    focus, refs = space.begin_chat(chat()).recall_cue("alice", "one")
+    assert not focus and set(refs) == {"s:5", "m0:3"}
+    assert not space.decision_keys()
+    assert not space.begin_work("alice", "")
+    assert not space.snapshot(chat(session="other")).active
+
+
+def test_work_can_change_a_direction_but_not_override_newer_activity():
+    space = CognitiveSpace()
+    scene = chat()
+    turn = space.begin_chat(scene)
+    update(turn, activity="new", focus="版本差异")
+    work = space.begin_work(*turn.key)
+    assert "版本差异" in work.summary_prompt()
+    work.take_summary('{"threads":[{"activity":1,"focus":"缺少修订记录"}]}')
+    assert work.commit()
+    assert "缺少修订记录" in space.begin_chat(scene).prompt(integrated=True)
+    assert not work.commit()
+    for change in ("chat", "review", "close"):
+        late = space.begin_work(*turn.key)
+        late.take_summary('{"threads":[{"activity":1,"done":true}]}')
+        if change == "chat":
+            newer = space.begin_chat(scene)
+            newer.finish()
+            assert newer.commit()
+        elif change == "review":
+            update(turn, activity=1, focus="已经收到修订记录，留意版本")
+        else:
+            space.close()
+        before = space.snapshot(scene)
+        assert not late.commit()
+        assert space.snapshot(scene) == before
+
+
+def test_agent_own_work_never_becomes_personal_attention():
+    space = CognitiveSpace()
+    work = space.begin_work("global", "")
+    work.take_summary('{"threads":[{"activity":"new","focus":"仍有哪些方法可比较"}]}')
+    assert work.commit()
+    assert space.snapshot().current.focus == "仍有哪些方法可比较"
+    assert not space.snapshot(chat()).current and not space.decision_keys()
+
+
 def test_passive_decision_does_not_revive_or_extend_a_focus():
     now = 0
     space = CognitiveSpace(clock=lambda: now)
@@ -94,6 +149,7 @@ def test_passive_decision_does_not_revive_or_extend_a_focus():
     update(turn, activity="new", focus="明确搁置")
     update(turn, activity="pause")
     assert not space.decision_keys() and space.for_action(*turn.key) is None
+    assert space.begin_work(*turn.key) is None
     update(turn, activity=2)
     update(turn, activity=2, done=True)
     assert not space.decision_keys() and space.for_action(*turn.key) is None
@@ -427,7 +483,7 @@ def test_two_real_chat_turns_inherit_without_message_history(runtime):
     sent = agent.llm.chat_stream.call_args.args[0]
     assert sent[0]["role"] == "system"
     assert "核对修订的签收依据" in sent[0]["content"]
-    assert "上次复盘关注：" in sent[0]["content"]
+    assert "此前关注：" in sent[0]["content"]
     assert "## 记忆决策" in sent[0]["content"]
     assert "COGNITION" not in sent[0]["content"]
     assert all("核对修订的签收依据" not in m["content"] for m in sent[1:])

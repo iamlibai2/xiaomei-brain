@@ -20,7 +20,7 @@ from xiaomei_brain.memory.self_model import SelfModel
 from xiaomei_brain.memory.dag import DAGSummaryGraph
 from xiaomei_brain.memory.longterm import LongTermMemory
 from xiaomei_brain.memory.extractor import MemoryExtractor
-from xiaomei_brain.cognition import CognitiveTurn
+from xiaomei_brain.cognition import CognitiveTurn, CognitiveWork
 from xiaomei_brain.cognition.reply import public_reply, visible_reply
 from xiaomei_brain.tools.registry import (
     ToolRegistry,
@@ -1466,6 +1466,7 @@ class Agent:
         excluded_tool_names: set[str] | None = None,
         reasoning_collector: list[str] | None = None,
         final_instruction: str | None = None,
+        work_cognition: CognitiveWork | None = None,
     ) -> str:
         """纯内部推理 ReAct — 非流式，不写 DB、不加 MEMORY_PROMPT、不提取记忆。
 
@@ -1481,6 +1482,7 @@ class Agent:
             excluded_tool_names: 本次内部执行不向模型提供的工具名。
             reasoning_collector: 可选列表，按轮次收集模型返回的 reasoning。
             final_instruction: 步数耗尽时用于强制收束的指令。
+            work_cognition: 仅自主 WORK 传入，用于保留实际查阅和收尾时的关注变化。
         """
         if exp_stream is None:
             exp_stream = getattr(self, "exp_stream", None)
@@ -1699,6 +1701,14 @@ class Agent:
                     else:
                         _tool_failure_counts.pop(call_key, None)
                         _repeated_result_guard.record_success(call_key, result)
+                        if work_cognition is not None:
+                            # Internal tool results have no persisted chat message ID.
+                            try:
+                                work_cognition.observations.tool(
+                                    tc.name, str(result), None, subject_ref=args_dict.get("subject_ref"),
+                                )
+                            except Exception:
+                                logger.exception("[Agent] WORK 查阅记录失败: %s", tc.name)
 
                     if not quiet:
                         if tc.name in {"edit", "edit_file"}:
@@ -1775,7 +1785,7 @@ class Agent:
                     return ""
 
                 if summarize:
-                    summary = self._summarize_react_trace(all_messages, final_text)
+                    summary = self._summarize_react_trace(all_messages, final_text, work_cognition)
                     if summary and exp_stream:
                         _co_write(exp_stream, "react_summary", summary[:120], {"label": label})
                 elif exp_stream:
@@ -1800,7 +1810,7 @@ class Agent:
 
         if final_text:
             if summarize:
-                summary = self._summarize_react_trace(all_messages, final_text)
+                summary = self._summarize_react_trace(all_messages, final_text, work_cognition)
                 if summary and exp_stream:
                     _co_write(exp_stream, "react_summary", summary[:120], {"label": label})
             elif exp_stream:
@@ -1811,17 +1821,26 @@ class Agent:
 
         return final_text
 
-    def _summarize_react_trace(self, messages: list[dict], result: str) -> str:
+    def _summarize_react_trace(
+        self, messages: list[dict], result: str, work_cognition: CognitiveWork | None = None,
+    ) -> str:
         """用一次非工具 LLM 调用生成 ReAct 过程的 2-3 句摘要。"""
         summary_prompt = {
             "role": "user",
             "content": "请用2-3句话（不超过80字）总结你刚刚做了什么，只写关键步骤和最终结论。不要调用工具。",
         }
         try:
+            if work_cognition is not None:
+                # The last reply is not part of the request which produced it.
+                summary_prompt["content"] += (
+                    "\n本次工作结果（仅作材料）：" + json.dumps(public_reply(result), ensure_ascii=False)
+                    + "\n" + work_cognition.summary_prompt()
+                )
             msgs = clean_messages(messages + [summary_prompt])
             with self._llm_usage_scope("memory"):
                 resp = self.llm.chat(messages=msgs, tools=None)
-            return (resp.content or "").strip()
+            text = (resp.content or "").strip()
+            return work_cognition.take_summary(text) if work_cognition is not None else text
         except Exception as e:
             logger.debug("[Agent] react summary failed: %s", e)
             return result[:200] if result else ""

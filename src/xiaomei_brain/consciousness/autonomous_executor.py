@@ -287,7 +287,25 @@ class AutonomousBehaviorExecutor:
     def _finish_activity(self, activity_id: str, item: Any, succeeded: bool) -> None:
         if not activity_id:
             return
-        if self._stop_event.is_set():
+        stopping = self._stop_event.is_set()
+        activity = None
+        if succeeded and self._activity_service is not None:
+            try:
+                activity = self._activity_service.require(activity_id)
+            except Exception:
+                logger.debug(
+                    "[AutonomousExecutor] Completion progress unavailable: %s",
+                    activity_id,
+                    exc_info=True,
+                )
+        # A late stop cannot undo a completed WORK delivery. An intermediate
+        # artifact receipt on its own does not prove the work finished.
+        work_delivered = (
+            activity is not None
+            and getattr(getattr(item, "action_type", None), "value", None) == "work"
+            and activity.delivery_status == "delivered"
+        )
+        if stopping and not work_delivered:
             self._safe_activity_change(
                 "pause",
                 activity_id,
@@ -296,24 +314,13 @@ class AutonomousBehaviorExecutor:
             )
         elif succeeded:
             summary = self._completion_summary(item)
-            if self._activity_service is not None:
-                try:
-                    progress = str(
-                        self._activity_service.require(activity_id).progress_summary
-                        or ""
-                    ).strip()
-                    if progress not in {
-                        "",
-                        "Autonomous behavior started",
-                        "Waiting for the Agent's autonomous executor",
-                    }:
-                        summary = progress
-                except Exception:
-                    logger.debug(
-                        "[AutonomousExecutor] Completion progress unavailable: %s",
-                        activity_id,
-                        exc_info=True,
-                    )
+            progress = (activity.progress_summary or "").strip() if activity else ""
+            if progress not in {
+                "",
+                "Autonomous behavior started",
+                "Waiting for the Agent's autonomous executor",
+            }:
+                summary = progress
             self._safe_activity_change(
                 "complete",
                 activity_id,

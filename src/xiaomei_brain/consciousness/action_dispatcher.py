@@ -22,7 +22,7 @@ from ..prompts import CARE_PROMPT, EXPRESSION_PROMPT, GREETING_PROMPT, TALK_PROM
 if TYPE_CHECKING:
     from .action_item import ActionItem, ActionType
     from .self_image_proxy import SelfImage
-from xiaomei_brain.consciousness.context_pipeline import build_simple_context
+from xiaomei_brain.consciousness.context_pipeline import action_owner, build_simple_context
 from xiaomei_brain.consciousness.intent import normalize_intent_record
 from xiaomei_brain.llm.usage import usage_context
 
@@ -346,6 +346,14 @@ class ActionExecutor:
         # that session's private attention to the work.
         scope = item.metadata.get("scope_type", "agent")
         origin = item.metadata.get("session_id") if scope == "session" else None
+        person = item.metadata.get("user_id") if scope != "agent" else None
+        space = getattr(cl, "cognition", None)
+        work_cognition = None
+        if space is not None and (scope == "agent" or (person and origin)):
+            owner = action_owner(getattr(consciousness, "agent", None), person or "", origin or "")
+            # A personal tool runtime must never write its readings into a shared room.
+            if owner and owner == getattr(agent_core, "memory_scope_id", None):
+                work_cognition = space.begin_work(owner, origin or "")
 
         # 构建 system_prompt + 本轮执行输入。
         # 不伪造 assistant 历史，否则 DeepSeek 思考模式会要求该消息同时携带
@@ -354,9 +362,9 @@ class ActionExecutor:
             consciousness,
             mode="work",
             user_input=task_text,
-            user_id=item.metadata.get("user_id") if scope != "agent" else None,
+            user_id=person,
             session_id=origin,
-            cognitive_space=getattr(cl, "cognition", None),
+            cognitive_space=space,
         ) + WORK_INSTRUCTIONS_PROMPT.format()
         trigger_msg = (
             "（现在执行这一条已经确认归属的自主工作，不要改做其他人的任务。）\n"
@@ -379,8 +387,15 @@ class ActionExecutor:
             # 纯内部 ReAct（不污染对话历史，和 _do_alarm / L2 一致）
             # WORK 场景需要足够步数：写代码、调试等每次工具调用算一步
             _work_start = time.time()
-            result = agent_core.react_nodb(messages=messages, cancel_check=self._cancel_check(), max_steps=50, label="work",
-                                           exp_stream=es, summarize=True)
+            cancel_check = self._cancel_check()
+            result = agent_core.react_nodb(
+                messages=messages, cancel_check=cancel_check, max_steps=50, label="work",
+                exp_stream=es, summarize=True, work_cognition=work_cognition,
+            )
+            # react_nodb 取消和正常空回复都可能返回 ""，只依据取消信号判断。
+            if cancel_check and cancel_check():
+                logger.info("[ActionExecutor] WORK 已中断，保留原意图")
+                return False
 
             # 手动内存提取：提取 MEMORY 块，拿到干净文本用于输出
             clean_result = self._extract_work_memories(agent_core, result)
@@ -393,6 +408,16 @@ class ActionExecutor:
 
             # 输出（用去除 MEMORY 块后的干净文本）
             scope_type = item.metadata.get("scope_type", "agent")
+            # 提取记忆、写进度期间也可能关停。交付一旦成功，仍须消费意图，避免重发。
+            if cancel_check and cancel_check():
+                logger.info("[ActionExecutor] WORK 交付前中断，保留原意图")
+                return False
+            if work_cognition is not None:
+                # The work itself has finished. Delivery is a separate receipt.
+                try:
+                    work_cognition.commit()
+                except Exception:
+                    logger.exception("[ActionExecutor] WORK 关注更新失败，继续交付")
             if scope_type in ("session", "person") and clean_result:
                 delivered = cl._send_proactive(
                     clean_result,
