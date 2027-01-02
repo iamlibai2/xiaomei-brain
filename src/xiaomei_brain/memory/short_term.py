@@ -18,7 +18,8 @@ from xiaomei_brain.base.sqlite_store import SQLiteStore
 from .evolution import (Meaning, Revision, correct_episode, ensure_evolution_schema, reject_replay,
                         revise_belief, search_text)
 from .recall import (complete_window, expand, follow_beliefs, independent_episodes,
-                     object_order, prioritize, rank_roots, recall_focus, recall_threads, relevance, reply_only)
+                     object_order, prioritize, rank_chat_memories, rank_roots, recall_focus, recall_threads,
+                     relevance, reply_only)
 from .scope import MemoryScope, visible_sql
 from . import subjects
 
@@ -724,6 +725,26 @@ class ShortTermMemoryStore(SQLiteStore):
     def recall_focus(self, refs, recent, permanent, *, person_id, query, session_id, turn_id, before_id):
         return recall_focus(self._get_conn(), refs, recent, permanent, person_id=person_id, query=query,
                             session_id=session_id, turn_id=turn_id, before_id=before_id)
+
+    def rank_chat_memories(self, primary, focused, *, query, focus, channels, seeds):
+        """Use the same two vectors for expanded facets and direct matches. No new embeddings."""
+        vectors = {}
+        inputs = channels.get("query_vector"), channels.get("focus_vector")
+        if any(v is not None for v in inputs):
+            vectors = self._cached_vectors([m for m in primary + focused if m.get("memory_uid")
+                                            and m.get("memory_layer") == "short_term"])
+        matches = [{m["memory_uid"]: m["semantic_match"] for m in group
+                    if m.get("memory_uid") and "semantic_match" in m}
+                   for group in (channels.get("user", []), seeds + channels.get("focus", []))]
+
+        def semantic(row):
+            uid = row["memory_uid"]
+            cached = vectors.get(row["id"]) if row["memory_layer"] == "short_term" else None
+            return tuple(self._cosine_similarity(cached, vector) if cached and vector is not None
+                         else scores.get(uid, row.get("semantic_match", 0) if index == 0 else 0)
+                         for index, (vector, scores) in enumerate(zip(inputs, matches)))
+
+        return rank_chat_memories(primary, focused, query=query, focus=focus, semantic=semantic)
 
     def complete_window(self, recent, permanent, query, *, person_id=None, query_vector=None, subject_ref="",
                         include_calculated=False, session_id="", turn_id="", before_id=None, clues=None,

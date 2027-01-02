@@ -300,16 +300,18 @@ class CognitiveTurn:
         """Only presentation depends on the input; a cue cannot select itself."""
         if self._ambiguous or self._continuation:
             return []
-        if self._selected:
-            return candidates if self._selected == self.previous.current else []
-        if not self._named:
+        if self._selected == self.previous.current and self._selected:
             return candidates
-        # A different named topic takes precedence. A direct facet already
-        # opened by the question can still connect a more specific focus.
+        if not self._named and not self._selected:
+            return candidates
+        # A background direction may match a shared parent. Keep independent
+        # hits on objects the question also opened, never a directory alone.
         opened = self._named.union(obj["id"] for row in primary
+                                   if not row.get("directory_only") and row.get("nature") == "belief"
                                    for obj in row.get("subjects", ()) if obj.get("role") != "related")
         return [row for row in candidates
-                if any(obj["id"] in opened for obj in row.get("subjects", ()))]
+                if any(obj["id"] in opened and obj.get("role") != "related"
+                       for obj in row.get("subjects", ()))]
 
     def select(self, recent: list[dict], permanent: list[dict], roots: set[str], *,
                ambiguous: bool, named: set[str] | None = None) -> dict[str, int]:

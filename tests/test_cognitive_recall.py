@@ -391,7 +391,8 @@ def test_same_chat_input_only_reviewed_handles_supply_extra_facts(_execution, ca
     enhanced, shown = prompt([f"s:{winter}", "m0:1"])
     assert "核对两场安排" in base and "核对两场安排" in enhanced
     assert "冬展入场凭证待定" not in base and "此前思路补充" not in base
-    assert enhanced.index("夏展17点闭馆") < enhanced.index("【此前思路补充】")
+    assert enhanced.index("夏展17点闭馆") < enhanced.index("冬展入场凭证待定")
+    assert "两路召回" in enhanced and enhanced.count("夏展17点闭馆") == 1
     assert "思路 1 · 尚待核实" in enhanced and enhanced.count("冬展入场凭证待定") == 1
     assert primary == ["m0:1"] and shown == ["m0:1", "m0:2"]
 
@@ -456,7 +457,50 @@ def test_foreground_text_opens_only_its_named_object_even_without_search_seeds(c
     assert search("留意索道") == ["索道从北岸出发。"]
 
 
-def test_primary_rows_keep_their_budget_and_thread_rows_respect_layer_switches():
+def test_joint_window_uses_one_budget_and_keeps_overflow_handles():
+    from xiaomei_brain.memory.recall import rank_chat_memories
+
+    def fact(i):
+        return dict(id=i, memory_uid=str(i), memory_layer="short_term", content=f"记录{i}。" * 18,
+                    nature="belief", scope_type="person", scope_id="alice", created_at=1)
+
+    primary = [fact(1), fact(2)]
+    primary[0]["origin_ref"] = "msg:12"
+    primary[0]["discovered_via"] = "共同证据"
+    focused = [dict(fact(i), thread_id=1, focus_origin="s:2") for i in (1, 3, 4, 5, 6, 7, 8)]
+    scores = {1: (.83, .79), 2: (.26, .1), 8: (.24, .93)}
+    extra = rank_chat_memories(primary, focused, query="去哪里", focus="车站",
+                               semantic=lambda m: scores.get(m["id"], (.1, .2)))
+    mem = SimpleNamespace(short_term_memories=primary, recall_clues=extra)
+    shown = []
+    text = "\n".join(_render_memory_view(SimpleNamespace(memory=mem), budget=535, shown=shown))
+    assert [m["id"] for m in shown] == [1, 8]
+    assert text.count("[m0:1]") == 1 and "共同证据 msg:12" in text and "关注线索：s:2" in text
+    assert "两路召回" in text and "未展开（memory_evidence）：m0:2" in text
+    assert estimate_tokens(text) <= 535
+
+
+def test_joint_rank_distinguishes_tiers_and_keeps_only_a_directory_for_indirect_facets(case):
+    _, service, _ = case
+    recent = dict(id=1, memory_uid="recent", memory_layer="short_term", scope_type="person",
+                  scope_id="alice", content="北门施工", nature="belief", created_at=1, aspect="入口", subject="展厅")
+    older = dict(recent, memory_uid="older", memory_layer="long_term", content="南门可通行")
+    other = dict(older, id=2, memory_uid="other", focus_indirect=True, thread_id=1, content="已订场地",
+                 aspect="预定", subjects=[dict(id="s:2", name="展厅", role="primary")])
+    extra = service.short_term.rank_chat_memories(
+        [recent, older], [dict(older, thread_id=1, focus_origin="m1:1"), other],
+        query="如何进入", focus="核对路线", channels={"focus": [dict(older, semantic_match=.94)]}, seeds=[])
+    assert extra == [other] and other["directory_only"]
+    assert older["joint_hit"] and "joint_hit" not in recent
+    mem = SimpleNamespace(short_term_memories=[recent], important_memories=[older], recall_clues=extra)
+    shown = []
+    text = "\n".join(_render_memory_view(SimpleNamespace(memory=mem), shown=shown))
+    assert [m["memory_uid"] for m in shown] == ["older", "recent"]
+    assert "[m0:1]" in text and "[m1:1]" in text and "已订场地" not in text
+    assert "s:2 展厅" in text and "预定" in text
+
+
+def test_oversized_focus_does_not_block_other_rows_and_respects_layer_switches():
     primary = dict(id=3, memory_uid="first", content="本次问题的答复", nature="belief",
                    scope_type="person", scope_id="alice", created_at=1)
     related = dict(primary, thread_id=2, memory_layer="long_term", basis="inferred",

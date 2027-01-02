@@ -33,7 +33,6 @@ logger = logging.getLogger(__name__)
 # disconnect attention text from vector encoding and semantic recall. Narrative
 # memories still use the current user input and therefore remain in context.
 _ENABLE_ATTENTION_VECTOR_RECALL = False
-_FOCUS_SUPPLEMENT_LIMIT = 6
 
 _SEMANTIC_PREP_EXECUTOR = ThreadPoolExecutor(
     max_workers=2,
@@ -341,6 +340,7 @@ def refresh_memory_window(
 
     # 短期记忆复用本轮输入向量；没有向量时仍可独立按文本召回。
     foreground = []
+    seeds = []
     if short_term:
         try:
             vector = semantic.get("query_vector")
@@ -358,7 +358,6 @@ def refresh_memory_window(
 
         observe(short_term_memories, "short", short=True)
         if focus_query or focus_refs:
-            seeds = []
             if focus_query == user_input:
                 seeds = short_term_memories
             elif focus_query:
@@ -582,30 +581,33 @@ def refresh_memory_window(
     if user_input and session_id and cognition and short_term:
         try:
             thread_refs = cognition.thread_refs if cognition.key == (user_id, session_id) else {}
-            # Keep the primary path, including its provenance and relation chains, intact.
-            known = {m.get("memory_uid") for group in (short_term_memories, recalled_memories,
-                                                       important_memories, recall_clues)
-                     for m in group if not m.get("directory_only")}
-            candidates = cognition.focus_for_display(foreground, short_term_memories + recalled_memories)
+            primary = short_term_memories + recalled_memories + [
+                m for m in recall_clues if m.get("memory_uid") and not m.get("directory_only")
+                and m.get("belief_level") != "synthesis"]
+            candidates = cognition.focus_for_display(foreground, primary)
             if len(candidates) != len(foreground):
                 kept = {m["memory_uid"] for m in candidates}
                 observe([m for m in foreground if m["memory_uid"] not in kept], reason="other_focus")
-            if not candidates and thread_refs:
-                candidates = short_term.recall_threads(thread_refs, person_id=user_id, query=user_input)
-            observe([m for m in candidates if m["memory_uid"] in known], reason="covered")
-            supplements = [m for m in candidates if m["memory_uid"] not in known]
-            observe(supplements[_FOCUS_SUPPLEMENT_LIMIT:], reason="rank")
-            supplements = supplements[:_FOCUS_SUPPLEMENT_LIMIT]
             current = cognition.previous.current
-            for m in supplements:
-                if current and "focus_origin" in m:
+            if current:
+                for m in candidates:
                     m["thread_id"] = current.id
-            observe(supplements, "thread")
-            if supplements:
-                opened = {m["memory_uid"] for m in supplements}
+            if thread_refs and (not candidates or not current or current.id not in thread_refs):
+                reopened = short_term.recall_threads(thread_refs, person_id=user_id, query=user_input)
+                candidates = candidates + reopened
+            if candidates:
+                primary.extend(important_memories)
+                for group, layer in ((short_term_memories, "short_term"),
+                                     (recalled_memories + important_memories, "long_term")):
+                    for m in group:
+                        m["memory_layer"] = layer
+                extra = short_term.rank_chat_memories(
+                    primary, candidates, query=user_input, focus=focus_query, channels=semantic, seeds=seeds)
+                observe(extra, "thread")
+                opened = {m["memory_uid"] for m in extra}
                 recall_clues = [m for m in recall_clues
                                 if not m.get("directory_only") or m.get("memory_uid") not in opened]
-            recall_clues.extend(supplements)
+                recall_clues.extend(extra)
         except Exception:
             logger.warning("[MemoryWindow] 思路关联回查失败", exc_info=True)
     # ── 统一推入 SelfImage ──────────────────────────────

@@ -353,7 +353,9 @@ def recall_threads(conn, thread_refs, *, person_id, query):
         links, short, long = _attention_links(conn, owner, dict.fromkeys(refs, 1), "", "", None, now)
         ids = [sid for ref in links if (sid := subjects.resolve(conn, owner, ref)) is not None]
         for m in _focus_facets(conn, owner, ids, query, short, long, now):
-            result.setdefault(m["memory_uid"], dict(m, thread_id=activity, discovered_via=f"思路 {activity}"))
+            indirect = m["memory_uid"] not in links and subjects.primary_ref(m) not in refs
+            result.setdefault(m["memory_uid"], dict(m, thread_id=activity, focus_indirect=indirect,
+                                                    discovered_via=f"思路 {activity}"))
     return list(result.values())
 
 
@@ -382,10 +384,80 @@ def recall_focus(conn, refs, recent, permanent, *, person_id, query, session_id,
     ids = [sid for ref in links if (sid := subjects.resolve(conn, owner, ref)) is not None]
     items = _focus_facets(conn, owner, ids, query, short, long, now)
     for m in items:
-        link = links.get(m["memory_uid"]) or links.get(subjects.primary_ref(m))
-        m["focus_origin"] = link[1] if link and link[1] in refs else ""
+        direct = links.get(m["memory_uid"])
+        subject = subjects.primary_ref(m)
+        link = direct or links.get(subject)
+        # Opening a memory also opens its subject, not every other activity
+        # involving that subject. Keep the distinction for the joint window.
+        m["focus_indirect"] = not direct and subject not in weights
+        m["focus_origin"] = link[1] if link and link[1] in refs and not m["focus_indirect"] else ""
         m["discovered_via"] = "此前查阅 " + m["focus_origin"] if m["focus_origin"] else "关注方向"
     return items
+
+
+def rank_chat_memories(primary, focused, *, query, focus, semantic):
+    """Rank visible rows for this turn only. Retrieval scores include recency
+    and strength, so compare the two queries' actual matches instead.
+    """
+    def key(m):
+        return m["scope_type"], m["scope_id"], m["memory_uid"]
+
+    by_key = {}
+    for m in focused:
+        k = key(m)
+        if k not in by_key or by_key[k].get("focus_indirect"):
+            by_key[k] = m
+    pool = {}
+    for row in primary:
+        if not row.get("memory_uid") or row.get("directory_only"):
+            continue
+        k = key(row)
+        if k in pool:
+            continue
+        pool[k] = row
+        if k in by_key:
+            other = by_key.pop(k)
+            if other.get("focus_indirect"):
+                continue
+            for field in ("focus_origin", "thread_id"):
+                if field in other:
+                    row[field] = other[field]
+            row["joint_hit"] = True
+    # The person, document or another endpoint of a lookup may span many
+    # unrelated activities. Don't promote those facets just to fill the budget.
+    opened = {subjects.primary_ref(m) for m in pool.values() if m.get("origin_ref")} - {None}
+    for k, row in by_key.items():
+        if row.get("focus_indirect") and subjects.primary_ref(row) not in opened and not row.get("disputed"):
+            incoming, prior = semantic(row)
+            if not (_question_hit(dict(row, semantic_match=incoming), query)
+                    or _question_hit(dict(row, semantic_match=prior), focus)):
+                row["directory_only"] = True
+                continue
+        pool[k] = row
+
+    def priority(entry):
+        k, row = entry
+        incoming, prior = semantic(row)
+        current = max(relevance(query, row), incoming)
+        attended = max(relevance(focus, row), prior) if focus else 0
+        origin = row.get("focus_origin") or row.get("attention_ref")
+        # A direct reference is more specific than another facet of its object.
+        exact = origin and origin == evidence.memory_ref(row["id"], short=row["memory_layer"] == "short_term")
+        linked = bool(origin or row.get("thread_id"))
+        joint = bool(row.get("joint_hit"))
+        # Either route can win. Agreement and a live reference break close
+        # matches; neither can displace an explicit request for an aspect.
+        requested = bool(row.get("aspect") and _compact(row["aspect"]) in text and k not in by_key)
+        strength = max(current, 0.8 * attended) + 0.1 * min(current, attended)
+        strength += 0.05 * joint + 0.03 * linked + 0.05 * bool(exact)
+        return requested, strength, current, k not in by_key, row.get("nature") == "belief"
+
+    text = _compact(query)
+    ordered = [m for _, m in sorted(pool.items(), key=priority, reverse=True)]
+    # Don't separate alternatives or promote a supporting episode over its conclusion.
+    for index, m in enumerate(prioritize(ordered)):
+        m["window_rank"] = index
+    return list(by_key.values())
 
 
 def object_order(items: list[dict], ids: list[int], query: str, *, seeds=False) -> list[dict]:

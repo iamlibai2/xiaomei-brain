@@ -795,8 +795,16 @@ def _memory_body(si, *, short, long, shown, budget):
     clues = [m for m in clues if m.get("belief_level") != "synthesis"]
     if not items and not clues:
         return overviews
-    supplements = [m for m in clues if m.get("thread_id") or "focus_origin" in m]
-    clues = [m for m in clues if not m.get("thread_id") and "focus_origin" not in m]
+    competing = any(m.get("thread_id") or "focus_origin" in m for m in items + clues)
+    if competing:
+        # Directory entries and source handles aren't facts. All other rows share
+        # one rank, including memories found via the original evidence.
+        candidates = [m for m in clues if m.get("memory_uid") and not m.get("directory_only")]
+        clues = [m for m in clues if not m.get("memory_uid") or m.get("directory_only")]
+        items = ordered_memories(
+            recent + [m for m in candidates if m["memory_layer"] == "short_term"],
+            permanent + [m for m in candidates if m["memory_layer"] == "long_term"])
+        items.sort(key=lambda m: m.get("window_rank", float("inf")))
     title = "对象记忆" if short and long else ("短期记忆" if short else "长期记忆")
     prefix = [f"\n<{title}>", "以下为摘要，经历不等于现状，未决事项不可定论。用 memory_evidence 按 m0/m1 编号核实原话。"]
     suffix = f"</{title}>"
@@ -813,13 +821,13 @@ def _memory_body(si, *, short, long, shown, budget):
     skipped = []
     # Reserve space only for actual leads. An episode found by both retrieval
     # paths has its source attached to the original row, not a second copy.
-    episodes = [m for m in items + clues if m.get("nature") == "event" and m.get("origin_ref")]
+    episodes = [] if competing else [m for m in items + clues if m.get("nature") == "event" and m.get("origin_ref")]
     clues = [m for m in clues if m.get("nature") != "event"]
     highlighted = []
     updates = episode_lines(episodes, budget=remaining // 3, shown=highlighted)
     if updates:
         remaining -= estimate_tokens("\n".join(updates)) + 2
-    reserve = min(145, remaining // 4) if clues else 0
+    reserve = min(145, remaining // 4) if clues or competing else 0
     remaining -= reserve
 
     def add(block, heading, line, row):
@@ -846,12 +854,39 @@ def _memory_body(si, *, short, long, shown, budget):
         if primary_ref(m):
             m = dict(m, subjects=related, subject=None)
         label = _meaning_label(m)
-        if short and long and (origin := m.get("attention_ref")):
+        if m.get("origin_ref"):
+            label += f'；{m.get("discovered_via", "原话")} {m["origin_ref"]}'
+        if short and long and (origin := m.get("attention_ref") or m.get("focus_origin")):
             label += "；关注线索：" + origin
         return label
 
+    def route(m):
+        if not short or not long:
+            return ""
+        if m.get("joint_hit"):
+            return "两路召回 · "
+        if m.get("thread_id"):
+            return f"此前思路补充 · 思路 {m['thread_id']} · "
+        return "此前查阅 · " if "focus_origin" in m else ""
+
+    def add_episode(item):
+        is_event = item.get("nature") == "event"
+        targets = set(item.get("conclusions", ()))
+        if is_event and targets and targets <= selected.keys():
+            if len(targets) > 1 or any(item["content"] == selected[uid] for uid in targets):
+                observe([item], reason="covered")
+                return
+        heading = "【联想到的经历】相似不代表同一事项，是否适用于本次需结合上下文判断。" if is_event else ""
+        if is_event and item.get("origin_ref"):
+            heading = "【尚未归纳的经历线索】可能补充或修正认知；同一原话不代表同一对象。"
+        line = f"- {ref_for(item)}[{route(item)}{detail(item)}；{_format_memory_time(item)}] {item['content']}"
+        if not add(heading, heading, line, item):
+            skipped.append(item)
+
     for item in items:
         if item.get("nature") != "belief":
+            if competing:
+                add_episode(item)
             continue
         ref = ref_for(item)
         primary = primary_ref(item)
@@ -866,7 +901,7 @@ def _memory_body(si, *, short, long, shown, budget):
         state = _memory_groups([item])[0][0]
         observe([item], section=state)
         when = _format_memory_time(item)
-        line = f"- {ref}[{state} · {detail(item)}；{when}] {item['content']}"
+        line = f"- {ref}[{route(item)}{state} · {detail(item)}；{when}] {item['content']}"
         if not add(key, heading, line, item):
             skipped.append(item)
             continue
@@ -883,42 +918,25 @@ def _memory_body(si, *, short, long, shown, budget):
         add("history", "【历史认知（已失效）】", line, row)
     remaining += reserve
     extra = []
-    hints = clue_lines(clues, budget=remaining, omitted=skipped, shown=extra)
+    hints = []
+    if competing and skipped:
+        refs = [ref_for(row).strip("[] ") for row in skipped[:5]]
+        while refs:
+            pointer = "未展开（memory_evidence）：" + "、".join(refs)
+            if estimate_tokens(pointer) + 2 <= remaining:
+                hints.append(pointer)
+                break
+            refs.pop()
+    hints.extend(clue_lines(clues, budget=remaining - estimate_tokens("".join(hints)) - 2,
+                            omitted=skipped, shown=extra))
     if hints:
         remaining -= estimate_tokens("\n".join(hints)) + 2
         blocks["clues"] = ("", [(line, None) for line in hints])
         selected.update((m["memory_uid"], m["content"]) for m in extra)
-    for item in items:
-        if item.get("nature") == "belief" or item.get("origin_ref"):
-            continue
-        is_event = item.get("nature") == "event"
-        # Keep episodes that add context about an earlier version. Do not repeat
-        # a transcript-like summary of several claims or an identical statement.
-        targets = set(item.get("conclusions", ()))
-        if is_event and targets and targets <= selected.keys():
-            if len(targets) > 1 or any(item["content"] == selected[uid] for uid in targets):
-                observe([item], reason="covered")
-                continue
-        heading = "【联想到的经历】相似不代表同一事项，是否适用于本次需结合上下文判断。" if is_event else ""
-        line = f"- {ref_for(item)}[{detail(item)}；{_format_memory_time(item)}] {item['content']}"
-        add("events" if is_event else "other", heading, line, item)
-
-    # Never reserve space at the expense of this turn's recall or evidence.
-    if supplements:
-        seen = set(selected)
-        seen.update(m.get("memory_uid") for m in highlighted)
-        heading = "【此前思路补充】由此前关注或查阅独立找回，仅供接续，不代表与本轮问题有关。"
-        for item in supplements:
-            if item["memory_uid"] in seen:
-                continue
-            state = _memory_groups([item])[0][0]
-            observe([item], section=state)
-            source = f"思路 {item['thread_id']}" if item.get("thread_id") else "此前查阅"
-            origin = f"；关注线索：{item['focus_origin']}" if item.get("focus_origin") else ""
-            line = (f"- {ref_for(item)}[{source} · {state} · {_meaning_label(item)}{origin}；"
-                    f"{_format_memory_time(item)}] {item['content']}")
-            if add("threads", heading, line, item):
-                seen.add(item["memory_uid"])
+    if not competing:
+        for item in items:
+            if item.get("nature") != "belief" and not item.get("origin_ref"):
+                add_episode(item)
 
     lines = prefix + notices
     if omitted and not notices:
